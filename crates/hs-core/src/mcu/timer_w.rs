@@ -19,7 +19,9 @@ pub struct TimerW {
     output: u8,
     seen: u8,
     last: u64,
+    module: bool,
     gate: bool,
+    standby_irq: bool,
     at: Time,
     clear_at: Option<Time>,
     capture_before: [u16; 4],
@@ -41,7 +43,9 @@ impl Default for TimerW {
             output: 0,
             seen: 0,
             last: 0,
+            module: false,
             gate: false,
+            standby_irq: false,
             at: Time::ZERO,
             clear_at: None,
             capture_before: [0xffff; 4],
@@ -286,7 +290,11 @@ impl TimerW {
         self.interrupt_with_enable(0)
     }
     pub(crate) fn interrupt_with_enable(&self, retained: u8) -> bool {
-        self.status & (self.enable | retained) & 0x8f != 0
+        if self.module {
+            self.status & (self.enable | retained) & 0x8f != 0
+        } else {
+            self.standby_irq
+        }
     }
     pub fn read(&mut self, address: u16) -> u8 {
         if address == 0xf0f3 {
@@ -366,6 +374,18 @@ impl TimerW {
         now: Time,
         clocks: &Clocks,
     ) -> Result<(), Error> {
+        if !matches!(address, 0xf0f0..=0xf0f5) {
+            return Err(Error::Unsupported {
+                component: "Timer W",
+                detail: "TCNT and GR registers require 16-bit accesses (§10.3.7–8)",
+                address,
+            });
+        }
+        // §5.4, §10.7.4: byte control and status writes require the module clock.
+        // Ignoring them in module standby keeps TIERW/TSRW frozen until TWCKSTP=1.
+        if !self.module {
+            return Ok(());
+        }
         self.sync(now, clocks)?;
         let old_clock = self.running() && !self.uses_external() && clocks.high(now, self.tap());
         let old_internal = !self.uses_external();
@@ -378,20 +398,12 @@ impl TimerW {
             } // Output level settings apply immediately (§10.3.2).
             0xf0f2 => self.enable = value | 0x70,
             0xf0f3 => {
-                if self.gate {
-                    self.status &= !(self.seen & !value);
-                    self.seen &= value;
-                    self.status |= 0x70;
-                }
-            } // §10.7.4: pending status cannot be cleared in module standby.
-            0xf0f4..=0xf0f5 => self.io[usize::from(address - 0xf0f4)] = value | 0x88,
-            _ => {
-                return Err(Error::Unsupported {
-                    component: "Timer W",
-                    detail: "TCNT and GR registers require 16-bit accesses (§10.3.7–8)",
-                    address,
-                })
+                self.status &= !(self.seen & !value);
+                self.seen &= value;
+                self.status |= 0x70;
             }
+            0xf0f4..=0xf0f5 => self.io[usize::from(address - 0xf0f4)] = value | 0x88,
+            _ => unreachable!(),
         }
         // §10.7: switching internal inputs from low to high is itself an
         // increment pulse. Reset/gating and external synchronization are
@@ -409,21 +421,39 @@ impl TimerW {
         self.last = clocks.ticks(now, self.tap());
         Ok(())
     }
-    pub fn set_gate(&mut self, gate: bool, now: Time, clocks: &Clocks) -> Result<(), Error> {
-        if self.gate == gate {
+    pub fn set_power(
+        &mut self,
+        module: bool,
+        clock_gate: bool,
+        now: Time,
+        clocks: &Clocks,
+    ) -> Result<(), Error> {
+        let gate = module && clock_gate;
+        if self.module == module && self.gate == gate {
             return Ok(());
         }
         self.sync(now, clocks)?;
-        self.gate = gate;
-        self.last = clocks.ticks(now, self.tap());
-        if let Some(wait) = &mut self.input_next {
-            if gate {
-                wait.resume(now, clocks)?;
-            } else {
-                wait.pause(now, clocks)?;
-            }
+        // §10.7.4: an interrupt already asserted on entering module standby stays
+        // asserted until standby is canceled; no new request arises while stopped.
+        if self.module && !module {
+            self.standby_irq = self.status & self.enable & 0x8f != 0;
+        } else if !self.module && module {
+            self.standby_irq = false;
         }
-        self.schedule_input(now, clocks)
+        self.module = module;
+        if self.gate != gate {
+            self.gate = gate;
+            self.last = clocks.ticks(now, self.tap());
+            if let Some(wait) = &mut self.input_next {
+                if gate {
+                    wait.resume(now, clocks)?;
+                } else {
+                    wait.pause(now, clocks)?;
+                }
+            }
+            self.schedule_input(now, clocks)?;
+        }
+        Ok(())
     }
     pub fn deadline(&self, clocks: &Clocks) -> Result<Option<Time>, Error> {
         let count = if self.running() && !self.uses_external() && clocks.available(self.tap()) {
@@ -456,6 +486,8 @@ impl TimerW {
                 && self.enable & 0x70 == 0x70
                 && self.status & 0x70 == 0x70
                 && self.io.iter().all(|v| v & 0x88 == 0x88)
+                && (!self.gate || self.module)
+                && (!self.standby_irq || !self.module)
                 && self.seen & !0x8f == 0
                 && self.last.checked_add(65536).is_some(),
             "invalid Timer W progress",
