@@ -118,6 +118,15 @@ Mid-transfer serial changes, IIC defect collision windows, comparator settling, 
 some timer reconfiguration phases use circuit interpretations where manuals specify
 only a software sequence. Their reasoning belongs beside each affected mechanism.
 
+Timer W distinguishes module standby (`CKSTPR2.TWCKSTP = 0`) from active clock
+gating. Entering module standby latches any already-asserted interrupt request
+(REJ09B0152-0300 §10.7 item 4) so it stays asserted until standby is canceled;
+byte control and status writes (`0xF0F0`–`0xF0F5`, including `TIERW` and `TSRW`)
+are ignored while stopped so inactive standby writes cannot raise a spurious
+interrupt before software re-enables and clears the timer (as in `pw`'s
+`BeepLoadScore` after `IrFinish`). Sixteen-bit `TCNT`/`GR` word accesses remain
+addressable for bus-width diagnostics.
+
 Infrared input represents incident optical levels at specified times. The host defines
 the channel between devices and delivers those levels through the
 [connection API](api.md#connect-devices).

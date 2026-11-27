@@ -193,9 +193,9 @@ impl Mcu {
             now,
             &self.clocks,
         );
-        self.timer_w.set_gate(
-            self.control.gate2 & 0x40 != 0
-                && self.control.stabilizing_from.is_none()
+        self.timer_w.set_power(
+            self.control.gate2 & 0x40 != 0,
+            self.control.stabilizing_from.is_none()
                 && (main || (sub && (self.timer_w.uses_watch() || self.timer_w.uses_external()))),
             now,
             &self.clocks,
