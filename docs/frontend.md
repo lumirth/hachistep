@@ -16,18 +16,22 @@ cargo run --manifest-path desktop/Cargo.toml -p hs-desktop --release --locked
 ```
 
 Firmware must be a raw 49,152-byte image; EEPROM images must contain 65,536 bytes.
-The first firmware you open becomes the default. It is copied into application
-storage and used by new windows. Change it in **Settings → General**.
-Existing sessions retain their firmware. Recent EEPROMs remember their firmware's
-SHA-256 identity; a missing image is resolved from retained copies or located again.
+The first firmware you open becomes the default for new windows. Change it in
+**Settings → General**. Recent EEPROMs remember their last firmware and read it from
+disk when opened.
+
+For firmware development, **File → Reload Firmware** (`Cmd/Ctrl+R`) re-reads the active
+firmware and cold-boots the walker without losing its live EEPROM. **File → Change Firmware…**
+and dragging a firmware file onto an open window swap firmware in place, and
+**File → Auto-Reload Firmware** (or `--watch-firmware`) reloads automatically when the
+file changes on disk.
 
 EEPROM changes stay in memory until Save EEPROM or Save EEPROM As. A new EEPROM
 starts untitled; closing a modified session offers Save, Don't Save, or Cancel.
-Hardware calibration, status, and programmed flash live in its adjacent `.hachistep`
-companion.
-Keep that companion with the EEPROM. `.hachistep.backup` retains the previous
-committed hardware image, and `.hachistep.pending` allows recovery after an
-interrupted commit.
+Saving writes only the 65,536-byte EEPROM. If firmware modifies on-chip flash, M95512
+status bits, or BMA150 calibration, hachistep saves that extra state in an adjacent
+`.hachistep` file. Swapping or rebuilding firmware replaces flash while keeping the
+EEPROM, status, and calibration.
 
 State slots 1–10 live in `<eeprom>.states/`. The selected slot is remembered per
 EEPROM. Loading a state pauses emulation and can be undone. Locally linked captures include
@@ -35,21 +39,23 @@ both machines and their optical queues. Connect the same two EEPROMs in the same
 order before loading a linked state. Untitled EEPROMs can use state files; numbered
 slots become available after the EEPROM is saved.
 
-The **System** menu controls playback, walking, and state slots. F1–F10 load slots;
-Shift+F1 through Shift+F10 save them. **Quick Slot** chooses the slot for Quick Save and Quick Load.
-**Settings → Hotkeys** changes emulator shortcuts and held controls.
+The **System** menu controls playback, mute, walking, and save states (**Quick Save**,
+**Quick Load**, and the **Save States** submenu). F1–F10 load slots; Shift+F1 through
+Shift+F10 save them. **Settings → Hotkeys** changes emulator shortcuts and held controls.
 
-Palette, LCD contrast, status bar, speed, fast-forward rate, walking pace, and mute
-are remembered per EEPROM. **Settings → General** sets playback defaults for new
-windows. Hold W to walk, or enable **System → Walk**.
+LCD contrast, status bar, speed, fast-forward rate, walking pace, and mute are remembered
+per EEPROM. **Settings → General** sets playback defaults for new windows. Hold W to walk,
+or enable **System → Walk**.
 
-**Settings → Display** manages palettes, including the editable included palettes.
-Its **More** menu imports palettes, copies one or all, and restores the included
-set. Import and Copy All use one `Name|FFFFFF|AAAAAA|555555|000000` record per line.
-The four colors run from background to foreground.
+**View → Palettes…** opens the Palettes window to browse palettes live, edit two- or
+four-shade palettes inline, import or export `.txt` files and clipboard text
+(`Name|PANEL|INK` or `Name|PANEL|LIGHT|DARK|INK`, background to foreground, compatible
+with stickwalker), and opt an individual EEPROM into its own palette instead of
+following the global default. **Settings → Display** sets appearance, LCD margin,
+default palette, and automatic screen wake.
 
 **View → Apply LCD Contrast** applies the firmware's contrast setting. Turn it off
-to see the palette colors directly. The palette editor offers the same choice for
+to see the palette colors directly. The Palettes window offers the same toggle for
 its live preview.
 
 Infrared connections require 100% speed. Pausing, resetting, or closing a player
@@ -93,7 +99,7 @@ hacks that retain the retail driver and the standard Pokéwalker protocol. It re
 unrecognized drivers. The connection installs a temporary adapter in game RAM.
 Reset the game to remove the adapter.
 
-Launch firmware and an EEPROM directly:
+Launch firmware and an EEPROM directly (add `--watch-firmware` to reload on rebuild):
 
 ```sh
 cargo run --manifest-path desktop/Cargo.toml -p hs-desktop --release --locked -- --firmware firmware.bin --eeprom alice.bin

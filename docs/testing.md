@@ -7,7 +7,22 @@ exposes a genuine behavioral gap.
 
 CI runs the full diagnostic suite from a pinned hachiware revision when core or
 adapter code changes. Each run retains its results in the `hachiware` artifact.
-Desktop changes get native builds on macOS, Windows, and Linux.
+Desktop changes get native builds and headless end-to-end session tests on macOS,
+Windows, and Linux.
+
+## Check desktop sessions
+
+Run the headless desktop and runtime end-to-end tests without retail firmware:
+
+```sh
+cargo test --manifest-path desktop/Cargo.toml --workspace --locked
+```
+
+These tests execute synthetic H8/300H guest programs through `hs-runtime` and GPUI's
+`TestAppContext` to verify firmware reload, lazy `.hachistep` companions, save states
+and undo, palette live sync and per-walker overrides, sleeping-screen auto-wake, and
+menu bar dropdown clamping. OS-native popups, live audio output, and melonDS links
+remain verified directly on each platform.
 
 ## Check hardware behavior
 

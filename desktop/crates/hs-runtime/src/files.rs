@@ -20,6 +20,10 @@ pub(crate) enum Job {
         firmware: PathBuf,
         eeprom: Option<PathBuf>,
     },
+    ReadFirmware {
+        id: Id,
+        firmware: PathBuf,
+    },
     Commit {
         id: Id,
         image: Persistent,
@@ -54,6 +58,11 @@ pub(crate) enum Reply {
         firmware: Arc<Vec<u8>>,
         path: Option<PathBuf>,
         slots: [Option<u64>; 10],
+    },
+    FirmwareLoaded {
+        id: Id,
+        firmware: Arc<Vec<u8>>,
+        path: PathBuf,
     },
     Saved {
         id: Id,
@@ -143,6 +152,21 @@ pub(crate) fn start() -> (Files, Receiver<Reply>) {
                                 path,
                                 slots,
                             })
+                        })(),
+                    ),
+                    Job::ReadFirmware { id, firmware: path } => (
+                        id,
+                        "Reload firmware",
+                        (|| {
+                            let firmware = Arc::new(storage::read(&path)?);
+                            ensure!(
+                                firmware.len() == 49_152,
+                                "Firmware must contain 49,152 bytes"
+                            );
+                            if let Some((_, active)) = bindings.get_mut(&id) {
+                                *active = firmware.clone();
+                            }
+                            Ok(Reply::FirmwareLoaded { id, firmware, path })
                         })(),
                     ),
                     Job::Commit { id, image } => (

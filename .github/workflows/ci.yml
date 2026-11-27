@@ -112,6 +112,7 @@ jobs:
       - if: runner.os != 'Linux' && (needs.changes.outputs.core == 'true' || github.event_name == 'workflow_dispatch')
         run: cargo check --workspace --all-targets --all-features --locked
       - run: cargo clippy --manifest-path desktop/Cargo.toml --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --manifest-path desktop/Cargo.toml --workspace --locked
       - if: needs.changes.outputs.package == 'true'
         uses: ./.github/actions/package
       - if: needs.changes.outputs.package != 'true'

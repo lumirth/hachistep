@@ -1,14 +1,16 @@
 use crate::{
     commands::{self, Intent},
     settings::{self, Preferences},
-    Desktop,
+    theme, Desktop,
 };
 use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
         h_flex,
+        input::{InputEvent, InputState, NumberInput},
         kbd::Kbd,
         menu::{DropdownMenu, PopupMenuItem},
+        radio::RadioGroup,
         switch::Switch,
         v_flex, ActiveTheme, Selectable, Sizable, ThemeStyled,
     },
@@ -21,9 +23,6 @@ pub(crate) fn open(cx: &mut App) {
 }
 pub(crate) fn open_controls(cx: &mut App) {
     cx.defer(|cx| open_section(Some(Section::Controls), cx));
-}
-pub(crate) fn open_display(cx: &mut App) {
-    cx.defer(|cx| open_section(Some(Section::Display), cx));
 }
 fn open_section(section: Option<Section>, cx: &mut App) {
     if let Some((handle, view)) = cx.global::<Desktop>().preferences_window.clone() {
@@ -73,10 +72,10 @@ enum Section {
 impl Section {
     fn height(self) -> f32 {
         match self {
-            Self::General => 430.,
-            Self::Display => 430.,
-            Self::Controls => 290.,
-            Self::Hotkeys => 600.,
+            Self::General => 380.,
+            Self::Display => 300.,
+            Self::Controls => 260.,
+            Self::Hotkeys => 630.,
         }
     }
     fn name(self) -> &'static str {
@@ -152,7 +151,7 @@ pub(crate) struct Settings {
     binding_focus: Option<FocusHandle>,
     feedback_focus: FocusHandle,
     error: Option<String>,
-    palettes: Entity<crate::palettes::Editor>,
+    margin: Entity<InputState>,
     firmware_error: Option<String>,
     target: Option<WeakEntity<crate::player::PlayerView>>,
     pad_sequence: u64,
@@ -165,11 +164,24 @@ impl Settings {
         focus.focus(window, cx);
         let release = cx.on_release(|_, cx| {
             cx.global_mut::<Desktop>().preferences_window = None;
-            cx.global_mut::<Desktop>().palette_preview = None;
             cx.refresh_windows();
         });
-        let palettes = cx.new(|cx| crate::palettes::Editor::new(window, cx));
-        let mut subscriptions = vec![release];
+        let margin = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(cx.global::<Desktop>().preferences.lcd_margin.to_string())
+                .min(0.)
+                .max(128.)
+                .step(1.)
+        });
+        let margin_sub =
+            cx.subscribe_in(&margin, window, |view, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Ok(value @ 0..=128) = input.read(cx).value().parse::<u16>() {
+                        view.update(|p| p.lcd_margin = value, cx);
+                    }
+                }
+            });
+        let mut subscriptions = vec![release, margin_sub];
         let target = cx.global::<Desktop>().active_player.clone();
         subscriptions.push(cx.observe_window_activation(window, |view, window, cx| {
             view.cancel_binding(cx);
@@ -229,7 +241,7 @@ impl Settings {
             binding_focus: None,
             feedback_focus: cx.focus_handle(),
             error: None,
-            palettes,
+            margin,
             firmware_error: None,
             target,
             pad_sequence: 0,
@@ -592,12 +604,6 @@ impl Settings {
                             .child(self.key_button(Capture::Gamepad(ix), window, cx))
                     }),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Select a binding, then press the key or gamepad button."),
-            )
             .into_any_element()
     }
     fn hotkeys(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -648,9 +654,11 @@ impl Settings {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "F1–F10 load slots. Shift-F1–F10 save slots. Backspace clears a shortcut.",
-                    ),
+                    .child(if cfg!(target_os = "macos") {
+                        "F1–F10 load save slots; Shift+F1–F10 save them. Press Delete while recording to clear."
+                    } else {
+                        "F1–F10 load save slots; Shift+F1–F10 save them. Press Backspace while recording to clear."
+                    }),
             )
             .child(
                 Button::new("restore-hotkeys")
@@ -691,7 +699,7 @@ impl Settings {
                 return;
             };
             if let Some(path) = paths.first() {
-                let result = crate::firmware::Firmware::retain(path);
+                let result = crate::firmware::Firmware::from_path(path.clone());
                 let _ = view.update(cx, |view, cx| match result {
                     Ok(firmware) => {
                         view.firmware_error = None;
@@ -714,17 +722,37 @@ impl Settings {
             .child(
                 v_flex()
                     .gap_3()
-                    .child(crate::theme::settings_heading("Firmware", cx))
+                    .child(crate::theme::settings_heading("Default firmware", cx))
                     .child(
                         h_flex()
                             .gap_3()
+                            .items_center()
                             .child(
-                                div().flex_1().min_w_0().child(
-                                    p.default_firmware
-                                        .as_ref()
-                                        .map(|firmware| firmware.name.clone())
-                                        .unwrap_or_else(|| "None selected".into()),
-                                ),
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div().truncate().child(
+                                            p.default_firmware
+                                                .as_ref()
+                                                .map(crate::firmware::Firmware::name)
+                                                .unwrap_or_else(|| "None selected".into()),
+                                        ),
+                                    )
+                                    .when_some(
+                                        p.default_firmware
+                                            .as_ref()
+                                            .and_then(crate::firmware::Firmware::path),
+                                        |col, path| {
+                                            col.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(path.display().to_string()),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
                                 Button::new("default-firmware")
@@ -749,8 +777,6 @@ impl Settings {
                                 )
                             }),
                     )
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                        .child("New walkers use this firmware. Existing EEPROMs remember the firmware they last used."))
                     .when_some(self.firmware_error.clone(), |root, error| {
                         root.child(div().text_sm().text_color(cx.theme().danger).child(error))
                     }),
@@ -803,8 +829,6 @@ impl Settings {
                             ),
                     ),
             )
-            .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                .child("These defaults apply to new walkers. Change an open walker's settings in the System menu."))
             .when_some(
                 cx.global::<Desktop>()
                     .windows
@@ -826,6 +850,145 @@ impl Settings {
                             ),
                     )
                 },
+            )
+            .into_any_element()
+    }
+    fn display(&self, cx: &Context<Self>) -> AnyElement {
+        let p = &cx.global::<Desktop>().preferences;
+        let current_name = p
+            .palettes
+            .iter()
+            .find(|saved| saved.id == p.palette_id)
+            .map(|saved| saved.name.clone())
+            .unwrap_or_else(|| "Custom".into());
+        let current_colors = p.palette;
+        let palettes = p.palettes.clone();
+        let active_id = p.palette_id.clone();
+        let owner = cx.weak_entity();
+        v_flex()
+            .gap_4()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_4()
+                    .child("Appearance")
+                    .child(
+                        RadioGroup::horizontal("appearance")
+                            .children(["System", "Light", "Dark"])
+                            .selected_index(Some(p.appearance))
+                            .on_change(cx.listener(|view, value, _, cx| {
+                                view.update(|p| p.appearance = *value, cx);
+                                theme::apply(*value, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_4()
+                    .child("LCD margin")
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().w_24().child(NumberInput::new(&self.margin).small()))
+                            .child(div().text_sm().child("px")),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_4()
+                            .child("Wake sleeping screen")
+                            .child(
+                                Switch::new("wake-on-interact")
+                                    .accessibility_label("Wake sleeping screen automatically")
+                                    .checked(p.wake_on_interact)
+                                    .on_change(cx.listener(|view, wake: &bool, _, cx| {
+                                        view.update(|p| p.wake_on_interact = *wake, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "Wakes the walker when you click the screen or change palettes.",
+                            ),
+                    ),
+            )
+            .child(component::separator::Separator::horizontal())
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child("Default palette")
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Button::new("default-palette-picker")
+                                    .small()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                crate::palettes::swatches(current_colors)
+                                                    .w_12()
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(current_name),
+                                    )
+                                    .dropdown_menu(move |mut menu, _, _| {
+                                        for saved in &palettes {
+                                            let id = saved.id.clone();
+                                            let owner = owner.clone();
+                                            let checked = saved.id == active_id;
+                                            menu = menu.item(
+                                                PopupMenuItem::new(saved.name.clone())
+                                                    .checked(checked)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = owner.update(cx, |view, cx| {
+                                                            view.update(
+                                                                |p| p.select_palette(&id),
+                                                                cx,
+                                                            );
+                                                            let players: Vec<_> = cx
+                                                                .global::<Desktop>()
+                                                                .windows
+                                                                .iter()
+                                                                .filter_map(|w| w.view.upgrade())
+                                                                .collect();
+                                                            for player in players {
+                                                                player.update(cx, |p, cx| {
+                                                                    if p.palette_override()
+                                                                        .is_none()
+                                                                    {
+                                                                        p.wake_if_asleep(cx);
+                                                                    }
+                                                                    p.install_menu(cx);
+                                                                });
+                                                            }
+                                                        });
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    }),
+                            )
+                            .child(
+                                Button::new("customize-palettes")
+                                    .small()
+                                    .label("Customize…")
+                                    .on_click(|_, _, cx| crate::palettes::open(cx)),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -881,7 +1044,7 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.section {
-            Section::Display => self.palettes.clone().into_any_element(),
+            Section::Display => self.display(cx),
             Section::Controls => self.controls(window, cx),
             Section::General => self.general(cx),
             Section::Hotkeys => self.hotkeys(window, cx),

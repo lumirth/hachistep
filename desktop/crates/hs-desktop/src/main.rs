@@ -5,10 +5,13 @@
 extern crate gpui_kit as gpui;
 mod about;
 mod commands;
+#[cfg(test)]
+mod e2e;
 mod firmware;
 mod instruments;
 mod lcd;
 mod macos;
+mod menu_bar;
 mod palettes;
 mod player;
 mod preferences;
@@ -67,12 +70,13 @@ struct Desktop {
     disabled_commands: Vec<commands::Intent>,
     menu: Option<commands::MenuState>,
     preferences_window: Option<(AnyWindowHandle, WeakEntity<preferences::Settings>)>,
+    palettes_window: Option<(AnyWindowHandle, WeakEntity<palettes::PalettesWindow>)>,
     tools: BTreeMap<(hs_runtime::Id, tools::Kind), AnyWindowHandle>,
     tool_bounds: BTreeMap<(hs_runtime::Id, tools::Kind), Bounds<Pixels>>,
     about_window: Option<AnyWindowHandle>,
     tcp_options: BTreeMap<hs_runtime::Id, tools::TcpOptions>,
     melon_ports: BTreeMap<hs_runtime::Id, u16>,
-    palette_preview: Option<(String, lcd::Palette)>,
+    palette_preview: Option<palettes::PalettePreview>,
 }
 impl Global for Desktop {}
 
@@ -94,8 +98,14 @@ fn options(title: &str, width: f32, height: f32) -> WindowOptions {
 
 enum Launch {
     Firmware(PathBuf),
-    Files(settings::Recent),
-    Blank(PathBuf),
+    Files {
+        pair: settings::Recent,
+        watch_firmware: bool,
+    },
+    Blank {
+        firmware: PathBuf,
+        watch_firmware: bool,
+    },
 }
 
 fn new_window(cx: &mut App, launch: Option<Launch>) {
@@ -103,10 +113,16 @@ fn new_window(cx: &mut App, launch: Option<Launch>) {
 }
 
 fn create_window(cx: &mut App, launch: Option<Launch>) {
-    let (firmware, files, blank) = match launch {
-        Some(Launch::Firmware(firmware)) => (Some(firmware), None, None),
-        Some(Launch::Files(pair)) => (None, Some(pair), None),
-        Some(Launch::Blank(firmware)) => (Some(firmware.clone()), None, Some(firmware)),
+    let (firmware, files, blank, watch_firmware) = match launch {
+        Some(Launch::Firmware(firmware)) => (Some(firmware), None, None, false),
+        Some(Launch::Files {
+            pair,
+            watch_firmware,
+        }) => (None, Some(pair), None, watch_firmware),
+        Some(Launch::Blank {
+            firmware,
+            watch_firmware,
+        }) => (Some(firmware.clone()), None, Some(firmware), watch_firmware),
         None => (
             cx.global::<Desktop>()
                 .preferences
@@ -115,22 +131,25 @@ fn create_window(cx: &mut App, launch: Option<Launch>) {
                 .and_then(firmware::Firmware::path),
             None,
             None,
+            false,
         ),
     };
     let runtime = cx.global::<Desktop>().runtime.clone();
+    let margin = f32::from(cx.global::<Desktop>().preferences.lcd_margin) * 2.;
+    let chrome = theme::player_chrome(theme::FONT_SIZE, false);
     let mut window_options = options(
         "hachistep",
-        384. + f32::from(cx.global::<Desktop>().preferences.lcd_margin) * 2.,
-        256. + f32::from(cx.global::<Desktop>().preferences.lcd_margin) * 2.
-            + f32::from(theme::player_chrome(theme::FONT_SIZE, false)),
+        384. + margin,
+        256. + margin + f32::from(chrome),
     );
-    if cfg!(target_os = "macos") {
-        window_options.window_min_size = Some(size(
-            px(96. + f32::from(cx.global::<Desktop>().preferences.lcd_margin) * 2.),
-            px(64. + f32::from(cx.global::<Desktop>().preferences.lcd_margin) * 2.)
-                + theme::player_chrome(theme::FONT_SIZE, false),
-        ));
-    }
+    window_options.window_min_size = if cfg!(target_os = "macos") {
+        Some(size(px(96. + margin), px(64. + margin) + chrome))
+    } else {
+        Some(size(
+            px((288. + margin).max(288.)),
+            px(192. + margin) + chrome,
+        ))
+    };
     if cx.global::<Desktop>().windows.is_empty() {
         if let Some([x, y, width, height]) = cx
             .global::<Desktop>()
@@ -206,6 +225,9 @@ fn create_window(cx: &mut App, launch: Option<Launch>) {
                 handle,
                 view: view.downgrade(),
             });
+            if watch_firmware {
+                view.update(cx, |view, _| view.set_auto_reload(true));
+            }
             if let Some(pair) = files {
                 view.update(cx, |view, cx| view.open_pair(pair, cx));
             } else if let Some(firmware) = blank {
@@ -284,12 +306,6 @@ fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
                                 .as_ref()
                                 .and_then(firmware::Firmware::path)
                                 .unwrap_or_else(|| "firmware.bin".into()),
-                            firmware_hash: cx
-                                .global::<Desktop>()
-                                .preferences
-                                .default_firmware
-                                .as_ref()
-                                .map(|f| f.hash.clone()),
                             eeprom: path,
                         }),
                         cx,
@@ -309,6 +325,7 @@ pub(crate) fn application_action(intent: &commands::Intent, cx: &mut App) {
         Intent::NewWindow => new_window(cx, None),
         Intent::Quit => quit(cx),
         Intent::Settings => preferences::open(cx),
+        Intent::Palettes => palettes::open(cx),
         Intent::About => about::open(cx),
         Intent::Hide => cx.hide(),
         Intent::HideOthers => cx.hide_other_apps(),
@@ -408,13 +425,15 @@ fn close_players(cx: &mut App) {
 fn main() {
     let mut firmware = None;
     let mut eeprom = None;
+    let mut watch_firmware = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(argument) = args.next() {
         match argument.to_str() {
             Some("--firmware") => firmware = args.next().map(PathBuf::from),
             Some("--eeprom") => eeprom = args.next().map(PathBuf::from),
+            Some("--watch-firmware") => watch_firmware = true,
             Some("--help") => {
-                println!("hachistep [--firmware FILE --eeprom FILE]");
+                println!("hachistep [--firmware FILE [--eeprom FILE]] [--watch-firmware]");
                 return;
             }
             _ => {
@@ -423,15 +442,18 @@ fn main() {
             }
         }
     }
-    let pair = match (firmware, eeprom) {
-        (Some(firmware), Some(eeprom)) => Some(settings::Recent {
-            firmware_hash: firmware::identify(&firmware).ok(),
+    let launch = match (firmware, eeprom) {
+        (Some(firmware), Some(eeprom)) => Some(Launch::Files {
+            pair: settings::Recent { firmware, eeprom },
+            watch_firmware,
+        }),
+        (Some(firmware), None) => Some(Launch::Blank {
             firmware,
-            eeprom,
+            watch_firmware,
         }),
         (None, None) => None,
-        _ => {
-            eprintln!("Use --firmware and --eeprom together.");
+        (None, Some(_)) => {
+            eprintln!("Pass --firmware FILE together with --eeprom FILE.");
             std::process::exit(2);
         }
     };
@@ -468,6 +490,7 @@ fn main() {
             disabled_commands: Vec::new(),
             menu: None,
             preferences_window: None,
+            palettes_window: None,
             about_window: None,
             tools: BTreeMap::new(),
             tool_bounds: BTreeMap::new(),
@@ -522,7 +545,7 @@ fn main() {
         *open_context.borrow_mut() = Some(cx.to_async());
         let paths = initial_files.take();
         if paths.is_empty() {
-            create_window(cx, pair.clone().map(Launch::Files));
+            create_window(cx, launch);
         } else {
             open_paths(paths, cx);
         }

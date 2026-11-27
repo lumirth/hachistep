@@ -1,6 +1,5 @@
 use anyhow::{ensure, Context, Result};
 use borsh::{BorshDeserialize, BorshSerialize};
-use fs2::FileExt;
 use hs_core::{Images, Machine};
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,14 +9,44 @@ use std::{
 };
 
 const IMAGE_LIMIT: u64 = 16 * 1024 * 1024;
+const LEGACY_COMPANION_MAGIC: &[u8; 8] = b"HSTEPnv1";
+const COMPANION_MAGIC: &[u8; 8] = b"HSTEPnv2";
+// Factory defaults from BMA150::new (registers 0x0b..=0x1d).
+const DEFAULT_SENSOR_NV: [u8; 19] = [
+    3, 20, 150, 160, 150, 0, 0, 162, 13, 0x0e, 0x80, 0, 0, 0, 0, 128, 128, 128, 0,
+];
 
-#[derive(Clone, BorshSerialize, BorshDeserialize)]
+#[derive(Clone)]
 pub(crate) struct Persistent {
     pub firmware_origin: [u8; 32],
     pub flash: Vec<u8>,
     pub eeprom: Vec<u8>,
     pub status: u8,
     pub sensor: Vec<u8>,
+}
+
+#[derive(Clone, BorshSerialize, BorshDeserialize)]
+struct Companion {
+    firmware_origin: [u8; 32],
+    flash: Option<Vec<u8>>,
+    status: u8,
+    sensor: Vec<u8>,
+}
+
+#[derive(Clone, BorshSerialize, BorshDeserialize)]
+struct LegacyPersistent {
+    firmware_origin: [u8; 32],
+    flash: Vec<u8>,
+    eeprom: Vec<u8>,
+    status: u8,
+    sensor: Vec<u8>,
+}
+
+#[derive(BorshSerialize, BorshDeserialize)]
+struct LegacyTransaction {
+    previous_eeprom: [u8; 32],
+    previous_companion: Option<[u8; 32]>,
+    next: LegacyPersistent,
 }
 
 impl Persistent {
@@ -31,36 +60,52 @@ impl Persistent {
         }
     }
 
-    pub fn machine(&self, firmware: &[u8]) -> Result<Machine> {
-        ensure!(
-            self.firmware_origin == hash(firmware),
-            "EEPROM companion belongs to different firmware"
-        );
+    fn companion(&self) -> Option<Companion> {
+        let flash_changed = hash(&self.flash) != self.firmware_origin;
+        let sensor_changed = self.sensor.as_slice() != DEFAULT_SENSOR_NV;
+        (flash_changed || self.status != 0 || sensor_changed).then(|| Companion {
+            firmware_origin: self.firmware_origin,
+            flash: flash_changed.then(|| self.flash.clone()),
+            status: self.status,
+            sensor: self.sensor.clone(),
+        })
+    }
+}
+
+impl Companion {
+    fn machine(&self, firmware: &[u8], eeprom: &[u8]) -> Result<Machine> {
+        // Re-flash with the supplied firmware bytes when the image on disk changed;
+        // preserve guest self-programmed flash only when the origin still matches.
+        let active_flash = match &self.flash {
+            Some(flash) if self.firmware_origin == hash(firmware) => flash.as_slice(),
+            _ => firmware,
+        };
         Ok(Machine::new(Images {
-            firmware: &self.flash,
-            eeprom: &self.eeprom,
+            firmware: active_flash,
+            eeprom,
             eeprom_status: self.status,
             sensor_nonvolatile: Some(&self.sensor),
         })?)
     }
-
-    fn companion(&self) -> Result<Vec<u8>> {
-        pack(b"HSTEPnv1", self)
-    }
 }
 
-#[derive(BorshSerialize, BorshDeserialize)]
-struct Transaction {
-    previous_eeprom: [u8; 32],
-    previous_companion: Option<[u8; 32]>,
-    next: Persistent,
+fn decode_companion(bytes: &[u8]) -> Result<Companion> {
+    if bytes.len() >= 8 && &bytes[..8] == COMPANION_MAGIC {
+        return unpack(COMPANION_MAGIC, bytes);
+    }
+    let legacy: LegacyPersistent = unpack(LEGACY_COMPANION_MAGIC, bytes)?;
+    let flash_changed = hash(&legacy.flash) != legacy.firmware_origin;
+    Ok(Companion {
+        firmware_origin: legacy.firmware_origin,
+        flash: flash_changed.then_some(legacy.flash),
+        status: legacy.status,
+        sensor: legacy.sensor,
+    })
 }
 
 pub(crate) struct Binding {
     pub path: PathBuf,
     expected: [u8; 32],
-    companion: Option<[u8; 32]>,
-    previous: Option<Persistent>,
 }
 
 pub(crate) fn hash(bytes: &[u8]) -> [u8; 32] {
@@ -132,28 +177,12 @@ impl Binding {
             file.write_all(&[0xff; 65_536])?;
             file.sync_all()?;
         }
+        recover_legacy_pending(&path)?;
         let eeprom = read(&path)?;
         ensure!(eeprom.len() == 65_536, "EEPROM must contain 65,536 bytes");
         let companion_path = adjacent(&path, ".hachistep");
-        let companion = optional(&companion_path)?;
-        let mut binding = Self {
-            path,
-            expected: hash(&eeprom),
-            companion: companion.as_deref().map(hash),
-            previous: None,
-        };
-        if adjacent(&binding.path, ".hachistep.pending").exists() {
-            let _lock = lock(&binding.path)?;
-            binding.recover()?;
-        }
-        let eeprom = read(&binding.path)?;
         let machine = match optional(&companion_path)? {
-            Some(bytes) => {
-                let mut saved: Persistent = unpack(b"HSTEPnv1", &bytes)?;
-                ensure!(saved.eeprom == eeprom, "EEPROM and companion do not match");
-                saved.eeprom = eeprom;
-                saved.machine(firmware)?
-            }
+            Some(bytes) => decode_companion(&bytes)?.machine(firmware, &eeprom)?,
             None => Machine::new(Images {
                 firmware,
                 eeprom: &eeprom,
@@ -161,65 +190,28 @@ impl Binding {
                 sensor_nonvolatile: None,
             })?,
         };
-        binding.previous = Some(Persistent::capture(&machine, hash(firmware)));
+        let binding = Self {
+            path,
+            expected: hash(&eeprom),
+        };
         Ok((binding, machine))
     }
 
-    fn recover(&mut self) -> Result<()> {
-        if let Some(bytes) = optional(&adjacent(&self.path, ".hachistep.pending"))? {
-            let transaction: Transaction = unpack(b"HSTEPtx1", &bytes)?;
-            let next_companion = transaction.next.companion()?;
-            let current = hash(&read(&self.path)?);
-            let companion = optional(&adjacent(&self.path, ".hachistep"))?
-                .as_deref()
-                .map(hash);
-            ensure!(
-                current == transaction.previous_eeprom || current == hash(&transaction.next.eeprom),
-                "EEPROM changed outside hachistep during a pending write"
-            );
-            ensure!(
-                companion == transaction.previous_companion
-                    || companion == Some(hash(&next_companion)),
-                "EEPROM companion changed outside hachistep during a pending write"
-            );
-            atomic(&self.path, &transaction.next.eeprom)?;
-            atomic(&adjacent(&self.path, ".hachistep"), &next_companion)?;
-            self.expected = hash(&transaction.next.eeprom);
-            self.companion = Some(hash(&next_companion));
-            fs::remove_file(adjacent(&self.path, ".hachistep.pending"))?;
-            self.previous = Some(transaction.next);
-        }
-        Ok(())
-    }
-
     pub fn commit(&mut self, next: Persistent) -> Result<()> {
-        let _lock = lock(&self.path)?;
-        self.recover()?;
         let current = read(&self.path)?;
-        let companion = optional(&adjacent(&self.path, ".hachistep"))?;
         ensure!(
-            hash(&current) == self.expected && companion.as_deref().map(hash) == self.companion,
+            hash(&current) == self.expected,
             "EEPROM changed outside hachistep. Use Save EEPROM As to keep this session"
         );
-        let previous = match companion {
-            Some(bytes) => bytes,
-            None => self
-                .previous
-                .as_ref()
-                .context("Missing previous EEPROM image")?
-                .companion()?,
-        };
-        atomic(&adjacent(&self.path, ".hachistep.backup"), &previous)?;
-        let transaction = Transaction {
-            previous_eeprom: self.expected,
-            previous_companion: self.companion,
-            next,
-        };
-        atomic(
-            &adjacent(&self.path, ".hachistep.pending"),
-            &pack(b"HSTEPtx1", &transaction)?,
-        )?;
-        self.recover()
+        atomic(&self.path, &next.eeprom)?;
+        let companion_path = adjacent(&self.path, ".hachistep");
+        if let Some(companion) = next.companion() {
+            atomic(&companion_path, &pack(COMPANION_MAGIC, &companion)?)?;
+        } else if companion_path.exists() {
+            let _ = fs::remove_file(&companion_path);
+        }
+        self.expected = hash(&next.eeprom);
+        Ok(())
     }
 
     pub fn save_as(&mut self, path: &Path, next: Persistent, firmware: &[u8]) -> Result<()> {
@@ -233,16 +225,29 @@ impl Binding {
     }
 }
 
-fn lock(path: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(adjacent(path, ".hachistep.lock"))?;
-    file.try_lock_exclusive()
-        .context("EEPROM is being saved by another player")?;
-    Ok(file)
+fn recover_legacy_pending(path: &Path) -> Result<()> {
+    let pending = adjacent(path, ".hachistep.pending");
+    let Some(bytes) = optional(&pending)? else {
+        return Ok(());
+    };
+    let transaction: LegacyTransaction = unpack(b"HSTEPtx1", &bytes)?;
+    let current = hash(&read(path)?);
+    if current == transaction.previous_eeprom || current == hash(&transaction.next.eeprom) {
+        atomic(path, &transaction.next.eeprom)?;
+        let next = Persistent {
+            firmware_origin: transaction.next.firmware_origin,
+            flash: transaction.next.flash,
+            eeprom: transaction.next.eeprom,
+            status: transaction.next.status,
+            sensor: transaction.next.sensor,
+        };
+        let companion_path = adjacent(path, ".hachistep");
+        if let Some(companion) = next.companion() {
+            atomic(&companion_path, &pack(COMPANION_MAGIC, &companion)?)?;
+        }
+    }
+    let _ = fs::remove_file(pending);
+    Ok(())
 }
 
 fn optional(path: &Path) -> Result<Option<Vec<u8>>> {

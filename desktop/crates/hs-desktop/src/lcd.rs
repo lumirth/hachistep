@@ -1,6 +1,36 @@
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn linear_table() -> &'static [f32; 256] {
+    static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let v = i as f32 / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    })
+}
+
+fn blend(a: u32, b: u32, amount: f32) -> u32 {
+    let table = linear_table();
+    let srgb = |v: f32| {
+        if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1. / 2.4) - 0.055
+        }
+    };
+    [16, 8, 0].into_iter().fold(0, |color, shift| {
+        let ca = table[((a >> shift) & 255) as usize];
+        let cb = table[((b >> shift) & 255) as usize];
+        color | ((srgb(ca + (cb - ca) * amount) * 255.).round() as u32) << shift
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Palette {
@@ -55,29 +85,6 @@ pub(crate) const PRESETS: [(&str, Palette); 8] = [
     ),
 ];
 
-fn blend(a: u32, b: u32, amount: f32) -> u32 {
-    let linear = |v: f32| {
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let srgb = |v: f32| {
-        if v <= 0.0031308 {
-            v * 12.92
-        } else {
-            1.055 * v.powf(1. / 2.4) - 0.055
-        }
-    };
-    [16, 8, 0].into_iter().fold(0, |color, shift| {
-        let channel = |c| linear(((c >> shift) & 255u32) as f32 / 255.);
-        color
-            | ((srgb(channel(a) + (channel(b) - channel(a)) * amount) * 255.).round() as u32)
-                << shift
-    })
-}
-
 impl Palette {
     pub fn shades(self) -> [u32; 4] {
         let [light, dark] = self.middle.unwrap_or_else(|| {
@@ -100,23 +107,24 @@ impl Palette {
         }
         self
     }
+    pub fn color_for(self, shades: [u32; 4], drive: u8, contrast: u8, raw: bool) -> u32 {
+        let strength = (f32::from(drive) / 255.
+            * if raw {
+                1.
+            } else {
+                0.5 + f32::from(contrast) / 63.
+            })
+        .min(1.);
+        if self.middle.is_none() {
+            return blend(self.panel, self.ink, strength);
+        }
+        let position = strength * 3.;
+        let ix = (position as usize).min(2);
+        blend(shades[ix], shades[ix + 1], position - ix as f32)
+    }
     pub fn colors(self, contrast: u8, raw: bool) -> [u32; 256] {
         let shades = self.shades();
-        std::array::from_fn(|drive| {
-            let strength = (drive as f32 / 255.
-                * if raw {
-                    1.
-                } else {
-                    0.5 + f32::from(contrast) / 63.
-                })
-            .min(1.);
-            if self.middle.is_none() {
-                return blend(self.panel, self.ink, strength);
-            }
-            let position = strength * 3.;
-            let ix = (position as usize).min(2);
-            blend(shades[ix], shades[ix + 1], position - ix as f32)
-        })
+        std::array::from_fn(|drive| self.color_for(shades, drive as u8, contrast, raw))
     }
 }
 
@@ -136,7 +144,7 @@ pub(crate) fn display(
     raw: bool,
     palette: Palette,
 ) -> impl IntoElement {
-    let colors = palette.colors(contrast, raw);
+    let shades = palette.shades();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -147,28 +155,39 @@ pub(crate) fn display(
             if scale < 1. {
                 return;
             }
+            let mut cache = [None::<u32>; 256];
             let origin = point(
                 px((f32::from(bounds.origin.x) * dpi + (width - 96. * scale) / 2.).floor() / dpi),
                 px((f32::from(bounds.origin.y) * dpi + (height - 64. * scale) / 2.).floor() / dpi),
             );
             let block = scale / dpi;
-            for y in 0..64 {
+            let mut y = 0;
+            while y < 64 {
+                let row = &pixels[y * 96..(y + 1) * 96];
+                let mut end_y = y + 1;
+                while end_y < 64 && &pixels[end_y * 96..(end_y + 1) * 96] == row {
+                    end_y += 1;
+                }
+                let run_h = (end_y - y) as f32 * block;
                 let mut x = 0;
                 while x < 96 {
-                    let value = pixels[y * 96 + x];
+                    let value = row[x];
                     let mut end = x + 1;
-                    while end < 96 && pixels[y * 96 + end] == value {
+                    while end < 96 && row[end] == value {
                         end += 1;
                     }
+                    let color = *cache[usize::from(value)]
+                        .get_or_insert_with(|| palette.color_for(shades, value, contrast, raw));
                     window.paint_quad(fill(
                         Bounds::new(
                             origin + point(px(x as f32 * block), px(y as f32 * block)),
-                            size(px((end - x) as f32 * block), px(block)),
+                            size(px((end - x) as f32 * block), px(run_h)),
                         ),
-                        rgb(colors[usize::from(value)]),
+                        rgb(color),
                     ));
                     x = end;
                 }
+                y = end_y;
             }
         },
     )
