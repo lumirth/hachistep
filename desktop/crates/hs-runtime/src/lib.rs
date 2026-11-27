@@ -118,6 +118,7 @@ pub enum Command {
         firmware: PathBuf,
         eeprom: Option<PathBuf>,
     },
+    ReloadFirmware(PathBuf),
     Buttons(Buttons),
     Focus(bool),
     Release,
@@ -211,6 +212,7 @@ pub enum Completion {
     SavedState(PathBuf),
     LoadedState,
     UndidLoad,
+    ReloadedFirmware(PathBuf),
     Written(PathBuf),
 }
 
@@ -780,6 +782,13 @@ impl Worker {
                 })?;
                 return Ok(());
             }
+            Command::ReloadFirmware(firmware) => {
+                ensure!(self.sessions.contains_key(&id), "Open firmware first");
+                self.forget_undo(id);
+                self.disconnect(id)?;
+                self.jobs.send(Job::ReadFirmware { id, firmware })?;
+                return Ok(());
+            }
             Command::RetryAudio => return self.restart_audio(),
             Command::GamepadMapping(mapping) => {
                 if self.mapping != mapping {
@@ -809,6 +818,7 @@ impl Worker {
             }
             Command::UndoLoadState => {
                 self.undo_load(id)?;
+                self.publish();
                 self.view(id, |view| {
                     view.error = None;
                     view.completed(Completion::UndidLoad);
@@ -842,6 +852,21 @@ impl Worker {
                     session.closing = true;
                 } else {
                     self.jobs.send(Job::Close(id))?;
+                }
+                return Ok(());
+            }
+            Command::Release => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.release();
+                }
+                return Ok(());
+            }
+            Command::Buttons(buttons) => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    if !session.paused {
+                        session.keyboard = buttons;
+                        session.queue_buttons();
+                    }
                 }
                 return Ok(());
             }
@@ -966,13 +991,6 @@ impl Worker {
         }
         let session = self.sessions.get_mut(&id).context("Open firmware first")?;
         match command {
-            Command::Buttons(buttons) => {
-                if !session.paused {
-                    session.keyboard = buttons;
-                    session.queue_buttons();
-                }
-            }
-            Command::Release => session.release(),
             Command::Reset => {
                 session.release();
                 session.fast = false;
@@ -1165,6 +1183,49 @@ impl Worker {
                     }),
                 }
             }
+            Reply::FirmwareLoaded { id, firmware, path } => {
+                let result = (|| -> Result<String> {
+                    let session = self.sessions.get_mut(&id).context("Player closed")?;
+                    let eeprom = session.machine.eeprom().to_vec();
+                    let status = session.machine.eeprom_status();
+                    let sensor = session.machine.sensor_nonvolatile();
+                    let machine = Machine::new(hs_core::Images {
+                        firmware: &firmware,
+                        eeprom: &eeprom,
+                        eeprom_status: status,
+                        sensor_nonvolatile: Some(&sensor),
+                    })?;
+                    let identity = storage::hash(&firmware)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    session.machine = machine;
+                    session.firmware = firmware;
+                    session.release();
+                    session.fast = false;
+                    session.turbo_toggle = false;
+                    session.inputs.clear();
+                    session.reset_release = None;
+                    session.emitting = false;
+                    session.activity.clear();
+                    session.motion_samples.clear();
+                    session.next_motion = Time::ZERO;
+                    session.reanchor();
+                    session.clear_audio(self.sound.rate)?;
+                    Ok(identity)
+                })();
+                match result {
+                    Ok(identity) => {
+                        self.publish();
+                        self.view(id, |view| {
+                            view.firmware = identity;
+                            view.error = None;
+                            view.completed(Completion::ReloadedFirmware(path));
+                        });
+                    }
+                    Err(error) => self.view(id, |view| view.error = Some(format!("{error:#}"))),
+                }
+            }
             Reply::Saved { id, path, slots } => {
                 if let Some(session) = self.sessions.get_mut(&id) {
                     session.saving = false;
@@ -1221,8 +1282,11 @@ impl Worker {
                     .restore(id, capture)
                     .err()
                     .map(|error| format!("{error:#}"));
-                self.view(id, |view| view.error = error);
+                if error.is_none() {
+                    self.publish();
+                }
                 self.view(id, |view| {
+                    view.error = error;
                     if view.error.is_none() {
                         view.completed(Completion::LoadedState);
                     }

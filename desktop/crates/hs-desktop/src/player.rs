@@ -1,6 +1,7 @@
 use crate::{
     commands::{self, Intent},
     lcd,
+    menu_bar::MenuBar,
     settings::{self, Recent},
     theme, Desktop,
 };
@@ -8,7 +9,6 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonRounded, ButtonVariants},
         h_flex,
-        menu::AppMenuBar,
         status_bar::StatusBar,
         v_flex, ActiveTheme, Sizable, WindowExt,
     },
@@ -24,6 +24,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub(crate) enum FileCommand {
     Firmware,
+    ChangeFirmware,
     Eeprom,
     SaveEepromAs,
     SaveState,
@@ -52,9 +53,15 @@ impl Closing {
 }
 
 pub(crate) struct PlayerView {
+    entity_id: EntityId,
     player: Player,
     presentation: Presentation,
     firmware: Option<PathBuf>,
+    auto_reload: bool,
+    firmware_stamp: Option<(std::time::SystemTime, u64)>,
+    watch_seen: Option<(std::time::SystemTime, u64, Instant)>,
+    last_watch_check: Instant,
+    last_wake: Option<Instant>,
     new_after_firmware: bool,
     requested: Option<Recent>,
     options: settings::WalkerPreferences,
@@ -69,7 +76,7 @@ pub(crate) struct PlayerView {
     pending_layout: Option<(bool, u16, Size<Pixels>)>,
     error: Option<String>,
     last_error: Option<String>,
-    menu_bar: Entity<AppMenuBar>,
+    menu_bar: Entity<MenuBar>,
     menu_state: Option<commands::MenuState>,
     closing: Closing,
     _subscriptions: Vec<Subscription>,
@@ -99,8 +106,12 @@ impl PlayerView {
                 }
             })
     }
-    pub fn presentation(&self) -> &Presentation {
+    pub(crate) fn presentation(&self) -> &Presentation {
         &self.presentation
+    }
+    #[cfg(test)]
+    pub(crate) fn refresh_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh(window, cx);
     }
     pub fn new(
         player: Player,
@@ -179,8 +190,14 @@ impl PlayerView {
         })
         .detach();
         Self {
+            entity_id: cx.entity_id(),
             player,
             presentation: Presentation::default(),
+            auto_reload: false,
+            firmware_stamp: firmware.as_deref().and_then(crate::firmware::stamp),
+            watch_seen: None,
+            last_watch_check: Instant::now(),
+            last_wake: None,
             new_after_firmware: false,
             firmware,
             requested: None,
@@ -196,7 +213,7 @@ impl PlayerView {
             pending_layout: None,
             error: None,
             last_error: None,
-            menu_bar: AppMenuBar::new(cx),
+            menu_bar: MenuBar::new(cx),
             menu_state: None,
             closing: Closing::Open,
             _subscriptions: vec![activated, lost, focused, release, appearance, bounds],
@@ -231,12 +248,12 @@ impl PlayerView {
                 self.player = player;
                 self.pending = None;
                 self.firmware = Some(firmware.clone());
+                self.firmware_stamp = crate::firmware::stamp(&firmware);
+                self.watch_seen = None;
                 if let Some(eeprom) = eeprom {
-                    cx.global_mut::<Desktop>().preferences.remember(Recent {
-                        firmware_hash: crate::firmware::identify(&firmware).ok(),
-                        firmware,
-                        eeprom,
-                    });
+                    cx.global_mut::<Desktop>()
+                        .preferences
+                        .remember(Recent { firmware, eeprom });
                     crate::save_preferences(cx);
                 }
                 let mapping = cx
@@ -248,6 +265,10 @@ impl PlayerView {
                 self.focus.focus(window, cx);
                 self.player.send(Command::Focus(window.is_window_active()));
                 self.error = None;
+                self.last_error = None;
+                if self.notice.as_ref().is_some_and(|(_, _, err)| *err) {
+                    self.notice = None;
+                }
                 self.apply_options(window, cx);
             } else if let Some(error) = view.error {
                 player.send(Command::Close);
@@ -330,9 +351,52 @@ impl PlayerView {
                         }
                     }
                     Completion::UndidLoad => "Undid the state load".into(),
+                    Completion::ReloadedFirmware(path) => {
+                        self.firmware = Some(path.clone());
+                        self.firmware_stamp = crate::firmware::stamp(path);
+                        self.watch_seen = None;
+                        if let Some(eeprom) = presentation.eeprom.clone() {
+                            cx.global_mut::<Desktop>().preferences.remember(Recent {
+                                firmware: path.clone(),
+                                eeprom,
+                            });
+                            crate::save_preferences(cx);
+                        } else {
+                            cx.global_mut::<Desktop>()
+                                .preferences
+                                .remember_firmware(path.clone());
+                            crate::save_preferences(cx);
+                        }
+                        format!("Reloaded {}", settings::filename(path))
+                    }
                     Completion::Written(path) => format!("Saved {}", settings::filename(path)),
                 };
                 self.notify(message, false, cx);
+            }
+        }
+        if self.auto_reload
+            && presentation.ready
+            && self.last_watch_check.elapsed() >= Duration::from_millis(200)
+        {
+            self.last_watch_check = Instant::now();
+            if let Some(path) = self.firmware.clone() {
+                if let Some(current) = crate::firmware::stamp(&path) {
+                    if self.firmware_stamp != Some(current) && current.1 == 49_152 {
+                        let now = Instant::now();
+                        match self.watch_seen {
+                            Some((m, l, since)) if m == current.0 && l == current.1 => {
+                                if now.duration_since(since) >= Duration::from_millis(120) {
+                                    self.firmware_stamp = Some(current);
+                                    self.watch_seen = None;
+                                    self.reload_firmware(path, cx);
+                                }
+                            }
+                            _ => self.watch_seen = Some((current.0, current.1, now)),
+                        }
+                    } else if self.firmware_stamp == Some(current) {
+                        self.watch_seen = None;
+                    }
+                }
             }
         }
         if self
@@ -344,6 +408,7 @@ impl PlayerView {
             cx.notify();
         }
         let changed = self.presentation.pixels != presentation.pixels
+            || self.presentation.display_enabled != presentation.display_enabled
             || self.presentation.ready != presentation.ready
             || self.presentation.paused != presentation.paused
             || self.presentation.walking != presentation.walking
@@ -364,7 +429,6 @@ impl PlayerView {
         if self.presentation.eeprom != presentation.eeprom {
             if let (Some(firmware), Some(eeprom)) = (&self.firmware, &presentation.eeprom) {
                 cx.global_mut::<Desktop>().preferences.remember(Recent {
-                    firmware_hash: crate::firmware::identify(firmware).ok(),
                     firmware: firmware.clone(),
                     eeprom: eeprom.clone(),
                 });
@@ -491,20 +555,20 @@ impl PlayerView {
     }
 
     fn menu(&self, cx: &App) -> commands::MenuState {
+        let preferences = &cx.global::<Desktop>().preferences;
+        let override_id = self
+            .palette_override()
+            .filter(|id| preferences.palette_named(id).is_some());
         commands::MenuState::new(
             &self.presentation,
             self.options.raw,
             self.status,
             self.scale,
-            &cx.global::<Desktop>().preferences,
+            preferences,
             self.selected_slot(cx),
         )
-        .with_palette(self.palette_id().filter(|id| {
-            cx.global::<Desktop>()
-                .preferences
-                .palette_named(id)
-                .is_some()
-        }))
+        .with_firmware(self.firmware.is_some(), self.auto_reload)
+        .with_palette(override_id, &preferences.palette_id)
     }
 
     fn selected_slot(&self, cx: &App) -> u8 {
@@ -658,18 +722,19 @@ impl PlayerView {
         }
     }
     pub fn palette(&self, cx: &App) -> lcd::Palette {
-        let preferences = &cx.global::<Desktop>().preferences;
-        let id = self
-            .options
-            .palette
-            .as_deref()
-            .filter(|id| preferences.palette_named(id).is_some())
-            .unwrap_or(&preferences.palette_id);
-        if let Some((preview, colors)) = &cx.global::<Desktop>().palette_preview {
-            if preview == id {
-                return *colors;
+        self.palette_for(self.entity_id, cx)
+    }
+    pub(crate) fn palette_for(&self, entity_id: EntityId, cx: &App) -> lcd::Palette {
+        if let Some(preview) = cx.global::<Desktop>().palette_preview {
+            let applies = match preview.target {
+                Some(id) => id == entity_id,
+                None => self.options.palette.is_none(),
+            };
+            if applies {
+                return preview.colors;
             }
         }
+        let preferences = &cx.global::<Desktop>().preferences;
         self.options
             .palette
             .as_deref()
@@ -679,8 +744,67 @@ impl PlayerView {
     pub(crate) fn raw_display(&self) -> bool {
         self.options.raw
     }
-    pub(crate) fn palette_id(&self) -> Option<&str> {
+    pub(crate) fn palette_override(&self) -> Option<&str> {
         self.options.palette.as_deref()
+    }
+    pub(crate) fn set_palette_override(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.options.palette = id;
+        self.remember_options(cx);
+        self.wake_if_asleep(cx);
+        self.install_menu(cx);
+        cx.notify();
+    }
+    pub(crate) fn set_auto_reload(&mut self, enabled: bool) {
+        self.auto_reload = enabled;
+        self.watch_seen = None;
+        if enabled {
+            self.firmware_stamp = self.firmware.as_deref().and_then(crate::firmware::stamp);
+        }
+    }
+    pub(crate) fn reload_firmware(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Err(error) = crate::firmware::validate(&path) {
+            self.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        self.release();
+        self.error = None;
+        self.player.send(Command::ReloadFirmware(path));
+        cx.notify();
+    }
+    pub(crate) fn wake_if_asleep(&mut self, cx: &mut Context<Self>) {
+        if !cx.global::<Desktop>().preferences.wake_on_interact
+            || !self.presentation.ready
+            || self.presentation.display_enabled
+            || self.presentation.paused
+            || self.presentation.is_connection_active()
+            || self.buttons != Buttons::RELEASED
+            || self
+                .last_wake
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+        {
+            return;
+        }
+        self.last_wake = Some(Instant::now());
+        self.player.send(Command::Buttons(Buttons {
+            left: false,
+            center: true,
+            right: false,
+        }));
+        let player = self.player.clone();
+        cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            cx.update(|cx| {
+                let buttons = view
+                    .upgrade()
+                    .map(|view| view.read(cx).buttons)
+                    .unwrap_or(Buttons::RELEASED);
+                player.send(Command::Buttons(buttons));
+            });
+        })
+        .detach();
     }
     pub fn open_pair(&mut self, pair: Recent, cx: &mut Context<Self>) {
         self.requested = Some(pair);
@@ -697,27 +821,14 @@ impl PlayerView {
                     &pair.eeprom
                 };
                 if firmware {
-                    let found = crate::firmware::identify(path).ok();
-                    if found.is_some()
-                        && (pair.firmware_hash.is_none() || found == pair.firmware_hash)
-                    {
-                        continue;
-                    }
-                    if let Some(path) = pair
-                        .firmware_hash
-                        .as_deref()
-                        .and_then(crate::firmware::retained)
-                    {
-                        pair.firmware = path;
+                    if crate::firmware::validate(path).is_ok() {
                         continue;
                     }
                 } else if path.is_file() {
                     continue;
                 }
                 let filename = settings::filename(path);
-                let title = if firmware && path.exists() {
-                    "Firmware changed"
-                } else if firmware {
+                let title = if firmware {
                     "Firmware not found"
                 } else {
                     "EEPROM not found"
@@ -758,25 +869,14 @@ impl PlayerView {
                     return;
                 };
                 if firmware {
-                    let found = crate::firmware::identify(&path);
-                    match found {
-                        Ok(hash)
-                            if pair
-                                .firmware_hash
-                                .as_ref()
-                                .is_none_or(|expected| *expected == hash) =>
-                        {
-                            pair.firmware = path
-                        }
-                        _ => {
-                            let _ = view.update(cx, |view, cx| {
-                                view.error =
-                                    Some("Choose the firmware used with this EEPROM.".into());
-                                cx.notify();
-                            });
-                            return;
-                        }
+                    if let Err(error) = crate::firmware::validate(&path) {
+                        let _ = view.update(cx, |view, cx| {
+                            view.error = Some(error.to_string());
+                            cx.notify();
+                        });
+                        return;
                     }
+                    pair.firmware = path;
                 } else {
                     pair.eeprom = path;
                 }
@@ -784,9 +884,7 @@ impl PlayerView {
             let _ = cx.update(|_, cx| {
                 view.update(cx, |view, cx| {
                     for recent in &mut cx.global_mut::<Desktop>().preferences.recent {
-                        if recent.firmware == old_firmware
-                            && recent.firmware_hash == pair.firmware_hash
-                        {
+                        if recent.firmware == old_firmware {
                             recent.firmware = pair.firmware.clone();
                         }
                         if recent.eeprom == old_eeprom {
@@ -808,28 +906,22 @@ impl PlayerView {
         cx: &mut Context<Self>,
     ) {
         self.release();
-        let firmware = if cx
+        if let Err(error) = crate::firmware::validate(&firmware) {
+            self.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        if cx
             .global::<Desktop>()
             .preferences
             .default_firmware
             .is_none()
         {
-            match crate::firmware::Firmware::retain(&firmware) {
-                Ok(retained) => {
-                    let path = retained.path().unwrap();
-                    cx.global_mut::<Desktop>().preferences.default_firmware = Some(retained);
-                    crate::save_preferences(cx);
-                    path
-                }
-                Err(error) => {
-                    self.error = Some(error.to_string());
-                    cx.notify();
-                    return;
-                }
+            if let Ok(default) = crate::firmware::Firmware::from_path(firmware.clone()) {
+                cx.global_mut::<Desktop>().preferences.default_firmware = Some(default);
+                crate::save_preferences(cx);
             }
-        } else {
-            firmware
-        };
+        }
         let canonical = eeprom.as_ref().and_then(|path| path.canonicalize().ok());
         let existing: Vec<_> = cx
             .global::<Desktop>()
@@ -855,12 +947,14 @@ impl PlayerView {
             crate::new_window(
                 cx,
                 Some(match eeprom {
-                    Some(eeprom) => crate::Launch::Files(Recent {
-                        firmware_hash: crate::firmware::identify(&firmware).ok(),
+                    Some(eeprom) => crate::Launch::Files {
+                        pair: Recent { firmware, eeprom },
+                        watch_firmware: false,
+                    },
+                    None => crate::Launch::Blank {
                         firmware,
-                        eeprom,
-                    }),
-                    None => crate::Launch::Blank(firmware),
+                        watch_firmware: false,
+                    },
                 }),
             );
             return;
@@ -890,6 +984,17 @@ impl PlayerView {
             Intent::NewWindow => crate::new_window(cx, None),
             Intent::Quit => crate::quit(cx),
             Intent::OpenFirmware => self.choose(FileCommand::Firmware, window, cx),
+            Intent::ChangeFirmware => self.choose(FileCommand::ChangeFirmware, window, cx),
+            Intent::ReloadFirmware => {
+                if let Some(path) = self.firmware.clone() {
+                    self.reload_firmware(path, cx);
+                }
+            }
+            Intent::AutoReloadFirmware => {
+                let next = !self.auto_reload;
+                self.set_auto_reload(next);
+                self.install_menu(cx);
+            }
             Intent::OpenEeprom => self.choose(FileCommand::Eeprom, window, cx),
             Intent::Hide
             | Intent::HideOthers
@@ -898,10 +1003,35 @@ impl PlayerView {
             | Intent::Zoom
             | Intent::BringAll => {}
             Intent::Palette(ref id) => {
-                self.options.palette = id.clone();
-                self.remember_options(cx);
+                match id {
+                    None => {
+                        self.options.palette = None;
+                        self.remember_options(cx);
+                    }
+                    Some(id) if self.options.palette.is_some() => {
+                        self.options.palette = Some(id.clone());
+                        self.remember_options(cx);
+                    }
+                    Some(id) => {
+                        cx.global_mut::<Desktop>().preferences.select_palette(id);
+                        crate::save_preferences(cx);
+                        let players: Vec<_> = cx
+                            .global::<Desktop>()
+                            .windows
+                            .iter()
+                            .filter_map(|w| w.view.upgrade())
+                            .filter(|view| view.entity_id() != self.entity_id)
+                            .collect();
+                        for player in players {
+                            player.update(cx, |view, cx| view.install_menu(cx));
+                        }
+                        cx.refresh_windows();
+                    }
+                }
+                self.wake_if_asleep(cx);
+                self.install_menu(cx);
             }
-            Intent::EditPalettes => crate::preferences::open_display(cx),
+            Intent::Palettes => crate::palettes::open(cx),
             Intent::ClearRecents => {
                 let preferences = &mut cx.global_mut::<Desktop>().preferences;
                 preferences.recent.clear();
@@ -1099,7 +1229,10 @@ impl PlayerView {
         self.release();
         let open = matches!(
             operation,
-            FileCommand::Firmware | FileCommand::Eeprom | FileCommand::LoadState
+            FileCommand::Firmware
+                | FileCommand::ChangeFirmware
+                | FileCommand::Eeprom
+                | FileCommand::LoadState
         );
         let directory = self
             .presentation
@@ -1112,6 +1245,7 @@ impl PlayerView {
             let receiver = if open {
                 let prompt = match operation {
                     FileCommand::Firmware => "Open Firmware",
+                    FileCommand::ChangeFirmware => "Change Firmware",
                     FileCommand::Eeprom => "Open EEPROM",
                     _ => "Load State",
                 };
@@ -1164,39 +1298,48 @@ impl PlayerView {
         cx: &mut Context<Self>,
     ) {
         match operation {
-            FileCommand::Firmware => {
+            FileCommand::ChangeFirmware => {
                 if !path.is_file() {
-                    self.choose(FileCommand::Firmware, _window, cx);
+                    self.choose(FileCommand::ChangeFirmware, _window, cx);
                     return;
                 }
-                if let Err(error) = crate::firmware::identify(&path) {
+                if let Err(error) = crate::firmware::validate(&path) {
                     self.error = Some(error.to_string());
                     return;
                 }
                 cx.global_mut::<Desktop>()
                     .preferences
                     .remember_firmware(path.clone());
-                let path = if cx
+                crate::save_preferences(cx);
+                if self.presentation.ready {
+                    self.reload_firmware(path, cx);
+                } else {
+                    self.firmware = Some(path.clone());
+                    self.firmware_stamp = crate::firmware::stamp(&path);
+                }
+            }
+            FileCommand::Firmware => {
+                if !path.is_file() {
+                    self.choose(FileCommand::Firmware, _window, cx);
+                    return;
+                }
+                if let Err(error) = crate::firmware::validate(&path) {
+                    self.error = Some(error.to_string());
+                    return;
+                }
+                cx.global_mut::<Desktop>()
+                    .preferences
+                    .remember_firmware(path.clone());
+                if cx
                     .global::<Desktop>()
                     .preferences
                     .default_firmware
                     .is_none()
                 {
-                    match crate::firmware::Firmware::retain(&path) {
-                        Ok(retained) => {
-                            let path = retained.path().unwrap();
-                            cx.global_mut::<Desktop>().preferences.default_firmware =
-                                Some(retained);
-                            path
-                        }
-                        Err(error) => {
-                            self.error = Some(error.to_string());
-                            return;
-                        }
+                    if let Ok(default) = crate::firmware::Firmware::from_path(path.clone()) {
+                        cx.global_mut::<Desktop>().preferences.default_firmware = Some(default);
                     }
-                } else {
-                    path
-                };
+                }
                 crate::save_preferences(cx);
                 if self.presentation.ready {
                     crate::new_window(cx, Some(crate::Launch::Firmware(path)));
@@ -1205,6 +1348,7 @@ impl PlayerView {
                         pending.send(Command::Close);
                     }
                     self.firmware = Some(path.clone());
+                    self.firmware_stamp = crate::firmware::stamp(&path);
                     if std::mem::take(&mut self.new_after_firmware) {
                         self.open_image(path, None, cx);
                     }
@@ -1214,7 +1358,6 @@ impl PlayerView {
                 if let Some(firmware) = self.firmware.clone() {
                     self.open_pair(
                         Recent {
-                            firmware_hash: crate::firmware::identify(&firmware).ok(),
                             firmware,
                             eeprom: path,
                         },
@@ -1224,7 +1367,6 @@ impl PlayerView {
                     self.requested = Some(Recent {
                         firmware: PathBuf::from("firmware.bin"),
                         eeprom: path,
-                        firmware_hash: None,
                     });
                 }
             }
@@ -1276,17 +1418,7 @@ impl PlayerView {
     }
     fn empty(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let preferences = &cx.global::<Desktop>().preferences;
-        let firmware_name = self.firmware.as_ref().map(|path| {
-            preferences
-                .default_firmware
-                .as_ref()
-                .filter(|firmware| {
-                    path.file_stem()
-                        .is_some_and(|stem| stem == firmware.hash.as_str())
-                })
-                .map(|firmware| firmware.name.clone())
-                .unwrap_or_else(|| settings::filename(path))
-        });
+        let firmware_name = self.firmware.as_deref().map(settings::filename);
         let recent = preferences.recent.clone();
         let compact = window.viewport_size().height < window.rem_size() * 18.;
         v_flex()
@@ -1497,9 +1629,18 @@ impl Render for PlayerView {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .key_context("EmulatorCommands")
-            .on_drop(cx.listener(|_, files: &ExternalPaths, _, cx| {
-                let paths = files.0.to_vec();
-                cx.defer(move |cx| crate::open_paths(paths, cx));
+            .on_drop(cx.listener(|view, files: &ExternalPaths, _, cx| {
+                let mut rest = Vec::new();
+                for path in files.0.iter().cloned() {
+                    if view.presentation.ready && crate::firmware::validate(&path).is_ok() {
+                        view.reload_firmware(path, cx);
+                    } else {
+                        rest.push(path);
+                    }
+                }
+                if !rest.is_empty() {
+                    cx.defer(move |cx| crate::open_paths(rest, cx));
+                }
             }))
             .on_action(cx.listener(|view, action: &Intent, window, cx| {
                 view.execute(action.clone(), window, cx)
@@ -1543,7 +1684,12 @@ impl Render for PlayerView {
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|view, _, window, cx| view.focus.focus(window, cx)),
+                        cx.listener(|view, _, window, cx| {
+                            view.focus.focus(window, cx);
+                            if view.presentation.ready {
+                                view.wake_if_asleep(cx);
+                            }
+                        }),
                     )
                     .when(loaded, |display| {
                         display.on_mouse_down(
@@ -1552,7 +1698,7 @@ impl Render for PlayerView {
                                 view.release();
                                 view.focus.focus(window, cx);
                                 let items = view.menu(cx).context();
-                                commands::native(items).show(event.position, window, cx);
+                                crate::macos::show_context_menu(items, event.position, window, cx);
                             }),
                         )
                     })
@@ -1747,8 +1893,12 @@ impl Render for PlayerView {
                                                     * (if compact { 3.5 } else { 5. } + 0.75),
                                             window.viewport_size().height,
                                         );
-                                        commands::native(view.menu(cx).speeds())
-                                            .show(at, window, cx);
+                                        crate::macos::show_context_menu(
+                                            view.menu(cx).speeds(),
+                                            at,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                         }),

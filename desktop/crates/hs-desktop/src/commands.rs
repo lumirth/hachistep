@@ -12,6 +12,9 @@ pub(crate) enum Intent {
     Zoom,
     BringAll,
     OpenFirmware,
+    ChangeFirmware,
+    ReloadFirmware,
+    AutoReloadFirmware,
     OpenEeprom,
     NewEeprom,
     RecentEeprom(crate::settings::Recent),
@@ -36,7 +39,7 @@ pub(crate) enum Intent {
     CopyScreen,
     Larger,
     Smaller,
-    EditPalettes,
+    Palettes,
     Screenshot,
     Close,
     Quit,
@@ -149,6 +152,7 @@ pub(crate) fn bind(cx: &mut App) {
 
 pub(crate) fn init(cx: &mut App) {
     use gpui_kit::component::WindowExt;
+    crate::menu_bar::init(cx);
     bind(cx);
     let actions: Vec<_> = shortcuts()
         .into_iter()
@@ -210,6 +214,13 @@ pub(crate) fn shortcuts() -> Vec<Shortcut> {
             Intent::Pause,
         ),
         ("reset", "System", "Reset", String::new(), Intent::Reset),
+        (
+            "reload-firmware",
+            "System",
+            "Reload firmware",
+            format!("{modifier}-r"),
+            Intent::ReloadFirmware,
+        ),
         (
             "fast-forward",
             "System",
@@ -278,6 +289,8 @@ fn item(name: &str, intent: Intent) -> MenuItem {
 #[derive(Clone, PartialEq)]
 pub(crate) struct MenuState {
     ready: bool,
+    has_firmware: bool,
+    auto_reload: bool,
     paused: bool,
     walking: bool,
     cadence: u16,
@@ -297,7 +310,8 @@ pub(crate) struct MenuState {
     recent: Vec<crate::settings::Recent>,
     recent_firmware: Vec<std::path::PathBuf>,
     palettes: Vec<(String, String)>,
-    palette_id: Option<String>,
+    active_palette_id: String,
+    palette_override: bool,
     selected_slot: u8,
     bindings: Vec<String>,
 }
@@ -313,6 +327,8 @@ impl MenuState {
     ) -> Self {
         Self {
             ready: frame.ready,
+            has_firmware: false,
+            auto_reload: false,
             paused: frame.paused,
             walking: frame.walking,
             cadence: frame.cadence,
@@ -336,13 +352,24 @@ impl MenuState {
                 .iter()
                 .map(|p| (p.id.clone(), p.name.clone()))
                 .collect(),
-            palette_id: None,
+            active_palette_id: preferences.palette_id.clone(),
+            palette_override: false,
             selected_slot,
             bindings: shortcuts()
                 .iter()
                 .map(|shortcut| shortcut.key(preferences))
                 .collect(),
         }
+    }
+    pub fn with_firmware(mut self, has_firmware: bool, auto_reload: bool) -> Self {
+        self.has_firmware = has_firmware;
+        self.auto_reload = auto_reload;
+        self
+    }
+    pub fn with_palette(mut self, override_id: Option<&str>, default_id: &str) -> Self {
+        self.palette_override = override_id.is_some();
+        self.active_palette_id = override_id.unwrap_or(default_id).to_owned();
+        self
     }
     pub fn install(&self, cx: &mut App) {
         if cx.global::<crate::Desktop>().menu.as_ref() == Some(self) {
@@ -420,7 +447,7 @@ impl MenuState {
         };
         format!("Slot {slot} · {suffix}")
     }
-    fn state_menu(&self, load: bool) -> MenuItem {
+    fn state_slots(&self, load: bool) -> MenuItem {
         let mut items = Vec::new();
         if !self.has_eeprom {
             items.push(self.info("Save the EEPROM to use slots"));
@@ -437,50 +464,53 @@ impl MenuState {
                 .disabled(!self.ready || (load && self.slots[usize::from(slot - 1)].is_none()))
             }));
         }
-        items.push(MenuItem::separator());
-        items.push(self.active(
-            if load {
-                "Load from File…"
+        MenuItem::submenu(
+            Menu::new(if load {
+                "Load from Slot"
             } else {
-                "Save to File…"
-            },
-            if load {
-                Intent::LoadState
-            } else {
-                Intent::SaveState
-            },
-        ));
-        MenuItem::submenu(Menu::new(if load { "Load State" } else { "Save State" }).items(items))
+                "Save to Slot"
+            })
+            .items(items),
+        )
     }
     fn quick_states(&self) -> Vec<MenuItem> {
+        let states_submenu = MenuItem::submenu(
+            Menu::new("Save States").disabled(!self.ready).items([
+                self.state_slots(false),
+                self.state_slots(true),
+                MenuItem::submenu(
+                    Menu::new("Quick Slot")
+                        .disabled(!self.ready || !self.has_eeprom)
+                        .items((1..=10).map(|slot| {
+                            item(&format!("Slot {slot}"), Intent::SelectSlot(slot))
+                                .checked(slot == self.selected_slot)
+                        })),
+                ),
+                MenuItem::separator(),
+                self.active("Save to File…", Intent::SaveState),
+                self.active("Load from File…", Intent::LoadState),
+                MenuItem::separator(),
+                self.active("Undo Load State", Intent::UndoLoadState)
+                    .disabled(!self.ready || !self.can_undo),
+            ]),
+        );
         vec![
             self.active(
-                &format!("Quick Save to Slot {}", self.selected_slot),
+                &format!("Quick Save (Slot {})", self.selected_slot),
                 Intent::SaveSelectedState,
             )
             .disabled(!self.ready || !self.has_eeprom),
             self.active(
-                &format!("Quick Load from Slot {}", self.selected_slot),
+                &format!("Quick Load (Slot {})", self.selected_slot),
                 Intent::LoadSelectedState,
             )
             .disabled(!self.ready || self.slots[usize::from(self.selected_slot - 1)].is_none()),
-            self.state_menu(false),
-            self.state_menu(true),
-            MenuItem::submenu(
-                Menu::new("Quick Slot")
-                    .disabled(!self.ready || !self.has_eeprom)
-                    .items((1..=10).map(|slot| {
-                        item(&format!("Slot {slot}"), Intent::SelectSlot(slot))
-                            .checked(slot == self.selected_slot)
-                    })),
-            ),
-            self.active("Undo Load State", Intent::UndoLoadState)
-                .disabled(!self.ready || !self.can_undo),
+            states_submenu,
         ]
     }
     fn scale_menu(&self) -> MenuItem {
         MenuItem::submenu(
-            Menu::new("Display Scale").disabled(!self.ready).items(
+            Menu::new("Scale").disabled(!self.ready).items(
                 [
                     self.active("Larger", Intent::Larger),
                     self.active("Smaller", Intent::Smaller),
@@ -547,28 +577,16 @@ impl MenuState {
         }
         items
     }
-    pub fn with_palette(mut self, id: Option<&str>) -> Self {
-        self.palette_id = id.map(str::to_owned);
-        self
-    }
     fn palette_menu(&self) -> MenuItem {
-        MenuItem::submenu(
-            Menu::new("Palette").disabled(!self.ready).items(
-                [
-                    item("Use Default", Intent::Palette(None)).checked(self.palette_id.is_none()),
-                    MenuItem::separator(),
-                ]
-                .into_iter()
-                .chain(self.palettes.iter().map(|(id, name)| {
-                    item(name, Intent::Palette(Some(id.clone())))
-                        .checked(self.palette_id.as_ref() == Some(id))
-                }))
-                .chain([
-                    MenuItem::separator(),
-                    item("Edit Palettes…", Intent::EditPalettes),
-                ]),
-            ),
-        )
+        let mut items = Vec::new();
+        if self.palette_override {
+            items.push(item("Follow Default", Intent::Palette(None)));
+            items.push(MenuItem::separator());
+        }
+        items.extend(self.palettes.iter().map(|(id, name)| {
+            item(name, Intent::Palette(Some(id.clone()))).checked(self.active_palette_id == *id)
+        }));
+        MenuItem::submenu(Menu::new("Palette").disabled(!self.ready).items(items))
     }
     fn playback(&self) -> Vec<MenuItem> {
         vec![
@@ -581,16 +599,6 @@ impl MenuState {
                     .disabled(!self.ready)
                     .items(self.speeds()),
             ),
-        ]
-    }
-    fn inputs(&self) -> Vec<MenuItem> {
-        vec![
-            self.active("Walk", Intent::ToggleWalking)
-                .checked(self.walking),
-            self.pace_menu(),
-            self.active("Infrared…", Intent::Tool(crate::tools::Kind::Infrared)),
-            self.active("Disconnect", Intent::Disconnect)
-                .disabled(!self.ready || !self.connected),
         ]
     }
     fn menus(&self) -> Vec<Menu> {
@@ -607,15 +615,22 @@ impl MenuState {
                     .items(recent),
             ),
             MenuItem::separator(),
-            item("Close Window", Intent::Close),
+            item("Reload Firmware", Intent::ReloadFirmware)
+                .disabled(!self.ready || !self.has_firmware),
+            self.active("Change Firmware…", Intent::ChangeFirmware),
+            item("Auto-Reload Firmware", Intent::AutoReloadFirmware)
+                .checked(self.auto_reload)
+                .disabled(!self.ready || !self.has_firmware),
+            MenuItem::separator(),
             self.active("Save EEPROM", Intent::SaveEeprom)
                 .disabled(!self.ready || !self.modified || self.saving),
             self.active("Save EEPROM As…", Intent::SaveEepromAs)
                 .disabled(!self.ready || self.saving),
-            self.active("Revert EEPROM to Saved…", Intent::RevertEeprom)
+            self.active("Revert to Saved…", Intent::RevertEeprom)
                 .disabled(!self.ready || !self.has_eeprom || !self.modified || self.saving),
             MenuItem::separator(),
             self.active("Save Screenshot…", Intent::Screenshot),
+            item("Close Window", Intent::Close),
         ];
         let mut tools = vec![
             self.active("Walking…", Intent::Tool(crate::tools::Kind::Motion)),
@@ -631,16 +646,19 @@ impl MenuState {
             MenuItem::separator(),
         ];
         system.extend(self.playback().into_iter().skip(1));
-        system.extend(self.inputs().into_iter().take(2));
+        system.push(self.active("Mute", Intent::Mute).checked(self.muted));
+        system.push(MenuItem::separator());
+        system.push(
+            self.active("Walk", Intent::ToggleWalking)
+                .checked(self.walking),
+        );
+        system.push(self.pace_menu());
         system.push(MenuItem::separator());
         system.extend(self.quick_states());
-        system.extend([
-            MenuItem::separator(),
-            self.active("Mute", Intent::Mute).checked(self.muted),
-        ]);
-        let mut menus = vec![
-            Menu::new("File").items(files),
-            Menu::new("Edit").items([
+
+        let mut menus = vec![Menu::new("File").items(files)];
+        if cfg!(target_os = "macos") {
+            menus.push(Menu::new("Edit").items([
                 MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
                 MenuItem::os_action("Redo", input::Redo, OsAction::Redo),
                 MenuItem::separator(),
@@ -648,24 +666,23 @@ impl MenuState {
                 MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
                 MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
                 MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
-            ]),
+            ]));
+        }
+        menus.extend([
             Menu::new("System").items(system),
             Menu::new("View").items([
                 self.scale_menu(),
-                self.active("Fit Window to Scale", Intent::Fit),
+                self.active("Fit Window", Intent::Fit),
+                MenuItem::separator(),
                 self.palette_menu(),
+                item("Palettes…", Intent::Palettes),
                 self.active("Apply LCD Contrast", Intent::Raw)
                     .checked(!self.raw),
                 MenuItem::separator(),
-                self.active(
-                    if self.status {
-                        "Hide Status Bar"
-                    } else {
-                        "Show Status Bar"
-                    },
-                    Intent::Status,
-                ),
-                item("Enter Full Screen", Intent::Fullscreen),
+                self.active("Copy Screen", Intent::CopyScreen),
+                self.active("Status Bar", Intent::Status)
+                    .checked(self.status),
+                item("Full Screen", Intent::Fullscreen),
             ]),
             Menu::new("Tools").items(tools),
             Menu::new("Help").items([
@@ -674,7 +691,7 @@ impl MenuState {
                 MenuItem::separator(),
                 item("Report a Problem", Intent::Report),
             ]),
-        ];
+        ]);
         if cfg!(target_os = "macos") {
             menus.insert(
                 0,
@@ -715,7 +732,15 @@ impl MenuState {
         items.push(MenuItem::separator());
         items.extend(self.quick_states());
         items.push(MenuItem::separator());
-        items.extend(self.inputs());
+        items.push(
+            self.active("Walk", Intent::ToggleWalking)
+                .checked(self.walking),
+        );
+        items.push(self.pace_menu());
+        items.push(self.active("Infrared…", Intent::Tool(crate::tools::Kind::Infrared)));
+        if self.connected {
+            items.push(self.active("Disconnect Infrared", Intent::Disconnect));
+        }
         items.extend([
             self.active("Mute", Intent::Mute).checked(self.muted),
             MenuItem::separator(),
@@ -724,6 +749,7 @@ impl MenuState {
             MenuItem::separator(),
             self.scale_menu(),
             self.palette_menu(),
+            item("Palettes…", Intent::Palettes),
             MenuItem::separator(),
             self.active("Reset", Intent::Reset),
         ]);
@@ -731,6 +757,7 @@ impl MenuState {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn native(
     items: impl IntoIterator<Item = MenuItem>,
 ) -> gpui_kit::component::native_menu::NativeMenu {

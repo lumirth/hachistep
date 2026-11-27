@@ -13,8 +13,6 @@ use std::{
 pub(crate) struct Recent {
     pub firmware: PathBuf,
     pub eeprom: PathBuf,
-    #[serde(default)]
-    pub firmware_hash: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -43,6 +41,7 @@ pub(crate) struct Preferences {
     pub palette: crate::lcd::Palette,
     pub palette_id: String,
     pub lcd_margin: u16,
+    pub wake_on_interact: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_palette: Option<crate::lcd::Palette>,
     pub palettes: Vec<SavedPalette>,
@@ -72,6 +71,7 @@ impl Default for Preferences {
             palette: crate::lcd::Palette::default(),
             palette_id: String::new(),
             lcd_margin: 0,
+            wake_on_interact: true,
             custom_palette: None,
             palettes: Vec::new(),
             palettes_seeded: false,
@@ -93,6 +93,13 @@ impl Default for Preferences {
             recent_firmware: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportAddResult {
+    pub added: usize,
+    pub skipped: usize,
+    pub select_id: Option<String>,
 }
 
 impl Preferences {
@@ -168,11 +175,10 @@ impl Preferences {
             let fallback = settings.palettes[0].id.clone();
             settings.select_palette(&fallback);
         }
-        for recent in &mut settings.recent {
-            if recent.firmware_hash.is_none() {
-                recent.firmware_hash = crate::firmware::identify(&recent.firmware).ok();
-            }
-        }
+        settings.default_firmware = settings
+            .default_firmware
+            .take()
+            .and_then(crate::firmware::Firmware::migrate);
         if settings.keys.iter().any(String::is_empty) {
             settings.keys = ["a".into(), "s".into(), "d".into()];
         }
@@ -219,15 +225,19 @@ impl Preferences {
                 settings.remember_firmware(pair.firmware);
             }
         }
-        settings
-            .recent_firmware
-            .retain(|path| !crate::firmware::is_retained(path));
         (settings, send)
     }
     pub fn palette_named(&self, id: &str) -> Option<crate::lcd::Palette> {
         self.palettes.iter().find(|p| p.id == id).map(|p| p.colors)
     }
-    pub fn add_palette(&mut self, name: String, colors: crate::lcd::Palette) -> String {
+    pub fn find_exact_palette(&self, name: &str, colors: crate::lcd::Palette) -> Option<&str> {
+        let shades = colors.shades();
+        self.palettes
+            .iter()
+            .find(|p| p.name == name && p.colors.shades() == shades)
+            .map(|p| p.id.as_str())
+    }
+    fn next_user_id(&self) -> String {
         let base = format!(
             "user-{}",
             std::time::SystemTime::now()
@@ -241,18 +251,50 @@ impl Preferences {
             id = format!("{base}-{suffix}");
             suffix += 1;
         }
-        let mut unique = name.clone();
+        id
+    }
+    fn unique_palette_name(&self, name: &str) -> String {
+        let mut unique = name.to_owned();
         let mut suffix = 2;
         while self.palettes.iter().any(|palette| palette.name == unique) {
             unique = format!("{name} {suffix}");
             suffix += 1;
         }
+        unique
+    }
+    pub fn add_palette(&mut self, name: String, colors: crate::lcd::Palette) -> String {
+        let id = self.next_user_id();
+        let unique = self.unique_palette_name(&name);
         self.palettes.push(SavedPalette {
             id: id.clone(),
             name: unique,
             colors,
         });
         id
+    }
+    pub fn add_palettes_dedup(
+        &mut self,
+        records: Vec<(String, crate::lcd::Palette)>,
+    ) -> ImportAddResult {
+        let mut added = 0;
+        let mut skipped = 0;
+        let mut first_added = None;
+        let mut first_existing = None;
+        for (name, colors) in records {
+            if let Some(existing_id) = self.find_exact_palette(&name, colors) {
+                first_existing.get_or_insert_with(|| existing_id.to_owned());
+                skipped += 1;
+            } else {
+                let id = self.add_palette(name, colors);
+                first_added.get_or_insert(id);
+                added += 1;
+            }
+        }
+        ImportAddResult {
+            added,
+            skipped,
+            select_id: first_added.or(first_existing),
+        }
     }
     pub fn default_palettes_changed(&self) -> bool {
         crate::lcd::PRESETS.iter().any(|(id, colors)| {
@@ -261,6 +303,37 @@ impl Preferences {
                 .find(|palette| palette.id == *id)
                 .is_none_or(|palette| palette.name != *id || palette.colors != *colors)
         })
+    }
+    pub fn any_palettes_customized(&self) -> bool {
+        self.default_palettes_changed() || self.palettes.len() != crate::lcd::PRESETS.len()
+    }
+    pub fn builtin_modified(&self, id: &str) -> bool {
+        let Some(&(preset_name, preset_colors)) =
+            crate::lcd::PRESETS.iter().find(|(name, _)| *name == id)
+        else {
+            return false;
+        };
+        self.palettes
+            .iter()
+            .find(|palette| palette.id == id)
+            .is_some_and(|palette| palette.name != preset_name || palette.colors != preset_colors)
+    }
+    pub fn reset_builtin_palette(&mut self, id: &str) -> bool {
+        let Some(&(preset_name, preset_colors)) =
+            crate::lcd::PRESETS.iter().find(|(name, _)| *name == id)
+        else {
+            return false;
+        };
+        let Some(palette) = self.palettes.iter_mut().find(|palette| palette.id == id) else {
+            return false;
+        };
+        palette.name = preset_name.into();
+        palette.colors = preset_colors;
+        self.disambiguate_palette_names();
+        if self.palette_id == id {
+            self.select_palette(id);
+        }
+        true
     }
     pub fn restore_default_palettes(&mut self) {
         for (name, colors) in crate::lcd::PRESETS {
@@ -278,6 +351,70 @@ impl Preferences {
         self.disambiguate_palette_names();
         let selected = self.palette_id.clone();
         self.select_palette(&selected);
+    }
+    pub fn reset_all_palettes(&mut self) -> String {
+        self.palettes = crate::lcd::PRESETS
+            .iter()
+            .map(|(name, colors)| SavedPalette {
+                id: (*name).into(),
+                name: (*name).into(),
+                colors: *colors,
+            })
+            .collect();
+        let next = if self.palette_named(&self.palette_id).is_some() {
+            self.palette_id.clone()
+        } else {
+            crate::lcd::PRESETS[1].0.to_owned()
+        };
+        self.select_palette(&next);
+        next
+    }
+    pub fn replace_palettes(
+        &mut self,
+        records: Vec<(String, crate::lcd::Palette)>,
+    ) -> Option<String> {
+        if records.is_empty() {
+            return None;
+        }
+        let previous: Vec<(String, String)> = self
+            .palettes
+            .iter()
+            .map(|p| (p.name.clone(), p.id.clone()))
+            .collect();
+        self.palettes.clear();
+        let mut first = None;
+        for (name, colors) in records {
+            if self.find_exact_palette(&name, colors).is_some() {
+                continue;
+            }
+            let unique = self.unique_palette_name(&name);
+            let id = if crate::lcd::PRESETS
+                .iter()
+                .any(|(preset_id, _)| *preset_id == unique)
+                && !self.palettes.iter().any(|p| p.id == unique)
+            {
+                unique.clone()
+            } else if let Some((_, old_id)) = previous.iter().find(|(old_name, old_id)| {
+                *old_name == unique && !self.palettes.iter().any(|p| p.id == *old_id)
+            }) {
+                old_id.clone()
+            } else {
+                self.next_user_id()
+            };
+            self.palettes.push(SavedPalette {
+                id: id.clone(),
+                name: unique,
+                colors,
+            });
+            first.get_or_insert(id);
+        }
+        let active = self.palette_id.clone();
+        if self.palette_named(&active).is_some() {
+            self.select_palette(&active);
+        } else if let Some(id) = first.clone() {
+            self.select_palette(&id);
+        }
+        first
     }
     fn disambiguate_palette_names(&mut self) {
         let mut order: Vec<_> = (0..self.palettes.len()).collect();
@@ -312,9 +449,6 @@ impl Preferences {
         self.recent.truncate(12);
     }
     pub fn remember_firmware(&mut self, path: PathBuf) {
-        if crate::firmware::is_retained(&path) {
-            return;
-        }
         self.recent_firmware.retain(|existing| existing != &path);
         self.recent_firmware.insert(0, path);
         self.recent_firmware.truncate(12);
