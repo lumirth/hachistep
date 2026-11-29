@@ -1434,10 +1434,12 @@ impl PlayerView {
         let firmware_name = self.firmware.as_deref().map(settings::filename);
         let recent = preferences.recent.clone();
         let compact = window.viewport_size().height < window.rem_size() * 18.;
+        let short = self.pending.is_some() || recent.is_empty() || compact;
         v_flex()
             .id("launcher")
             .size_full()
             .items_center()
+            .when(short, |launcher| launcher.justify_center())
             .min_h_0()
             .overflow_y_scroll()
             .child(
