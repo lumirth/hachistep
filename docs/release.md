@@ -1,4 +1,4 @@
-- Choose Manual or Blend midtones when editing a palette. All four shades show either way.
+- The palette editor's 2 colors / 4 shades toggle is now Manual / Blend midtones.
 
 Fixed the update setting getting cut off in Settings.
 
