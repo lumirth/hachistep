@@ -44,7 +44,8 @@ Shift+F10 save them. **Settings → Hotkeys** changes emulator shortcuts and hel
 
 LCD contrast, status bar, speed, fast-forward rate, walking pace, and mute are remembered
 per EEPROM. **Settings → General** sets playback defaults for new windows. Hold W to walk,
-or enable **System → Walk**.
+or enable **System → Walk**. hachistep checks for updates once a day and offers
+**Restart to Update** when one is ready. Turn this off in **Settings → General**.
 
 **View → Palettes…** opens the Palettes window. Selecting a palette applies it at once.
 The window edits two- and four-shade palettes, imports and exports `.txt` files and
@@ -114,12 +115,17 @@ python3 -m venv .venv
 ```
 
 On Windows and Linux, run `python3 desktop/package.py --out out/desktop`.
-The downloads are a macOS DMG, a Windows ZIP, and a Linux tarball. To install on
+The downloads are a macOS DMG, a Windows EXE, and a Linux tarball. To install on
 macOS, open the DMG and drag hachistep to Applications. Linux needs an X11 or
 Wayland session and a Vulkan driver.
 
-The Release workflow builds downloads for version tags. Run it manually to get
-review downloads for one platform or all platforms. CI builds packages when
-packaging inputs change.
+The Release workflow builds downloads for version tags. Tagged releases sign and
+notarize the macOS app and publish update feeds with the downloads. Run the workflow
+manually to get review downloads for one platform or all platforms. CI builds
+packages when packaging inputs change.
+
+Release signing needs secrets `APPLE_CERTIFICATE_P12`, `APPLE_CERTIFICATE_PASSWORD`,
+`APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID`, and `SPARKLE_PRIVATE_KEY`,
+plus variables `HACHISTEP_SIGN_IDENTITY` and `HACHISTEP_UPDATE_KEY`.
 
 The desktop pins an AccessKit 0.26.3 [KVO teardown backport](https://github.com/lumirth/accesskit/commit/e09cf84b8e0af7659423e5b91eed41c5ac2dd693) to prevent a macOS crash when closing a window after keyboard input. [Issue #10](https://github.com/lumirth/hachistep/issues/10) tracks returning to a published release.

@@ -55,6 +55,8 @@ pub(crate) enum Intent {
     Raw,
     Tool(crate::tools::Kind),
     Settings,
+    CheckUpdates,
+    RestartUpdate,
     Controls,
     Documentation,
     Report,
@@ -295,6 +297,13 @@ fn item(name: &str, intent: Intent) -> MenuItem {
     MenuItem::action(name.to_owned(), intent)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateMenu {
+    Idle,
+    Busy,
+    Staged,
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct MenuState {
     ready: bool,
@@ -323,6 +332,7 @@ pub(crate) struct MenuState {
     palette_override: bool,
     selected_slot: u8,
     bindings: Vec<String>,
+    update_menu: Option<UpdateMenu>,
 }
 
 impl MenuState {
@@ -364,6 +374,7 @@ impl MenuState {
             active_palette_id: preferences.palette_id.clone(),
             palette_override: false,
             selected_slot,
+            update_menu: None,
             bindings: shortcuts()
                 .iter()
                 .map(|shortcut| shortcut.key(preferences))
@@ -379,6 +390,18 @@ impl MenuState {
         self.palette_override = override_id.is_some();
         self.active_palette_id = override_id.unwrap_or(default_id).to_owned();
         self
+    }
+    pub fn with_updates(mut self, update: Option<UpdateMenu>) -> Self {
+        self.update_menu = update;
+        self
+    }
+    fn update_item(&self) -> Option<MenuItem> {
+        let update = self.update_menu.as_ref()?;
+        Some(match update {
+            UpdateMenu::Staged => item("Restart to Update", Intent::RestartUpdate),
+            UpdateMenu::Busy => item("Check for Updates…", Intent::CheckUpdates).disabled(true),
+            UpdateMenu::Idle => item("Check for Updates…", Intent::CheckUpdates),
+        })
     }
     pub fn install(&self, cx: &mut App) {
         if cx.global::<crate::Desktop>().menu.as_ref() == Some(self) {
@@ -702,22 +725,23 @@ impl MenuState {
             ]),
         ]);
         if cfg!(target_os = "macos") {
-            menus.insert(
-                0,
-                Menu::new("hachistep").items([
-                    item("About hachistep", Intent::About),
-                    MenuItem::separator(),
-                    item("Settings…", Intent::Settings),
-                    MenuItem::separator(),
-                    MenuItem::os_submenu("Services", SystemMenuType::Services),
-                    MenuItem::separator(),
-                    item("Hide hachistep", Intent::Hide),
-                    item("Hide Others", Intent::HideOthers),
-                    item("Show All", Intent::ShowAll),
-                    MenuItem::separator(),
-                    item("Quit hachistep", Intent::Quit),
-                ]),
-            );
+            let mut application = vec![item("About hachistep", Intent::About)];
+            if let Some(update) = self.update_item() {
+                application.push(update);
+            }
+            application.push(MenuItem::separator());
+            application.extend([
+                item("Settings…", Intent::Settings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                item("Hide hachistep", Intent::Hide),
+                item("Hide Others", Intent::HideOthers),
+                item("Show All", Intent::ShowAll),
+                MenuItem::separator(),
+                item("Quit hachistep", Intent::Quit),
+            ]);
+            menus.insert(0, Menu::new("hachistep").items(application));
             menus.insert(
                 menus.len() - 1,
                 Menu::new("Window").items([
@@ -728,11 +752,12 @@ impl MenuState {
                 ]),
             );
         } else {
-            menus
-                .last_mut()
-                .unwrap()
-                .items
-                .push(item("About hachistep", Intent::About));
+            let help = &mut menus.last_mut().unwrap().items;
+            help.push(item("About hachistep", Intent::About));
+            if let Some(update) = self.update_item() {
+                help.push(MenuItem::separator());
+                help.push(update);
+            }
         }
         menus
     }

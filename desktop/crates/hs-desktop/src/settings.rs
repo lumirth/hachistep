@@ -42,6 +42,7 @@ pub(crate) struct Preferences {
     pub palette_id: String,
     pub lcd_margin: u16,
     pub wake_on_interact: bool,
+    pub check_for_updates: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_palette: Option<crate::lcd::Palette>,
     pub palettes: Vec<SavedPalette>,
@@ -72,6 +73,7 @@ impl Default for Preferences {
             palette_id: String::new(),
             lcd_margin: 0,
             wake_on_interact: true,
+            check_for_updates: true,
             custom_palette: None,
             palettes: Vec::new(),
             palettes_seeded: false,

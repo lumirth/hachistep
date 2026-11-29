@@ -16,6 +16,7 @@ mod preferences;
 mod settings;
 mod theme;
 mod tools;
+mod updates;
 
 use gpui_kit::*;
 use hs_runtime::Runtime;
@@ -75,6 +76,12 @@ struct Desktop {
     tcp_options: BTreeMap<hs_runtime::Id, tools::TcpOptions>,
     melon_ports: BTreeMap<hs_runtime::Id, u16>,
     palette_preview: Option<palettes::PalettePreview>,
+    updater: Option<Entity<gpui_updater_pre::Updater>>,
+    updates_subscription: Option<Subscription>,
+    update_schedule: Option<Task<()>>,
+    manual_update_check: bool,
+    update_operation: updates::UpdateOperation,
+    restart_for_update: bool,
 }
 impl Global for Desktop {}
 
@@ -325,6 +332,8 @@ pub(crate) fn application_action(intent: &commands::Intent, cx: &mut App) {
         Intent::Settings => preferences::open(cx),
         Intent::Palettes => palettes::open(cx),
         Intent::About => about::open(cx),
+        Intent::CheckUpdates => updates::check(cx),
+        Intent::RestartUpdate => updates::restart_update(cx),
         Intent::Hide => cx.hide(),
         Intent::HideOthers => cx.hide_other_apps(),
         Intent::ShowAll => cx.unhide_other_apps(),
@@ -359,6 +368,7 @@ fn install_empty_menu(cx: &mut App) {
         &cx.global::<Desktop>().preferences,
         1,
     )
+    .with_updates(crate::updates::menu(cx))
     .install(cx);
 }
 
@@ -415,8 +425,8 @@ fn close_players(cx: &mut App) {
         let _ = handle.update(cx, |_, window, cx| {
             let _ = view.update(cx, |view, cx| view.request_close(window, cx));
         });
-    } else if !macos::finish_quit(true) {
-        cx.quit();
+    } else {
+        updates::finish_quitting(cx);
     }
 }
 
@@ -499,6 +509,12 @@ fn main() {
             tcp_options: BTreeMap::new(),
             melon_ports: BTreeMap::new(),
             palette_preview: None,
+            updater: None,
+            updates_subscription: None,
+            update_schedule: None,
+            manual_update_check: false,
+            update_operation: updates::UpdateOperation::None,
+            restart_for_update: false,
         });
         let reopen_context = cx.to_async();
         platform.on_reopen(Box::new(move || {
@@ -532,6 +548,7 @@ fn main() {
                 }
             })
         }));
+        updates::start(cx);
         commands::init(cx);
         commands::MenuState::new(
             &hs_runtime::Presentation::default(),
@@ -541,6 +558,7 @@ fn main() {
             &cx.global::<Desktop>().preferences,
             1,
         )
+        .with_updates(crate::updates::menu(cx))
         .install(cx);
         cx.on_action(application_action);
         macos::install(cx);
