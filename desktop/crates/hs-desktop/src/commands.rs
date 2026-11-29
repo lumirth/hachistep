@@ -759,6 +759,8 @@ impl MenuState {
             self.scale_menu(),
             self.palette_menu(),
             item("Palettes…", Intent::Palettes),
+            self.active("Status Bar", Intent::Status)
+                .checked(self.status),
             MenuItem::separator(),
             self.active("Reset", Intent::Reset),
         ]);
