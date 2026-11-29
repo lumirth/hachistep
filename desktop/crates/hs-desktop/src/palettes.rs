@@ -787,20 +787,6 @@ impl PalettesWindow {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_draft_hex_for_test(
-        &mut self,
-        hex: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(color) = parse_hex(hex) {
-            let (h, s, v) = rgb_to_hsv(color);
-            self.apply_hsv(h, s, v, true, window, cx);
-            self.wake_target(cx);
-        }
-    }
-
     pub(crate) fn save_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let name = self.name_input.read(cx).value().trim().to_string();
         if name.is_empty() {

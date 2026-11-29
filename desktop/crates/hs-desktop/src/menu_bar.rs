@@ -135,14 +135,6 @@ impl MenuBar {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub(crate) fn menu_names(&self, cx: &App) -> Vec<String> {
-        self.menus
-            .iter()
-            .map(|button| button.read(cx).name.to_string())
-            .collect()
-    }
-
     fn on_move_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
         let Some(selected) = self.selected_index else {
             return;

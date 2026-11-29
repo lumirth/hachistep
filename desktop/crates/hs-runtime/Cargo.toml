@@ -13,6 +13,3 @@ anyhow = "1"
 tempfile = "3"
 cpal = "0.17"
 gilrs = "0.11"
-
-[dev-dependencies]
-hs-core = { path = "../../../crates/hs-core" }

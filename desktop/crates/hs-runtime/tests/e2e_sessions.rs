@@ -217,7 +217,7 @@ fn firmware_reload_preserves_eeprom_and_omits_companion_on_normal_writes() {
 }
 
 #[test]
-fn lazy_companion_persists_non_eeprom_nv_and_allows_reflash() {
+fn eeprom_status_survives_rebuilt_firmware() {
     let dir = tempfile::tempdir().unwrap();
     let fw_path = dir.path().join("nv.bin");
     let eep_path = dir.path().join("nv_eep.bin");
@@ -249,19 +249,28 @@ fn lazy_companion_persists_non_eeprom_nv_and_allows_reflash() {
     player.send(Command::Close);
     wait_for(&player, Duration::from_secs(5), |p| p.closed);
 
-    // Rebuilding firmware (different hash) must still open cleanly ("re-flash") without error.
+    // Rebuilding firmware (different hash) re-flashes, while the companion supplies BP0.
     let mut g2 = Guest::new();
+    g2.write_eeprom(0x0014, &[0x44]);
     g2.enable_lcd();
     fs::write(&fw_path, g2.finish(11)).unwrap();
     let player2 = runtime.player();
     player2.send(Command::Open {
         firmware: fw_path,
-        eeprom: Some(eep_path),
+        eeprom: Some(eep_path.clone()),
     });
     let view = wait_for(&player2, Duration::from_secs(5), |p| {
-        p.ready && p.display_enabled
+        p.ready && p.display_enabled && p.modified
     });
     assert!(view.error.is_none());
+    player2.send(Command::SaveEeprom);
+    wait_for(&player2, Duration::from_secs(5), |p| {
+        matches!(p.completion, Some((_, Completion::SavedEeprom(_)))) && !p.saving
+    });
+    assert!(
+        companion_path(&eep_path).exists(),
+        "BP0 status from before the reflash should keep the companion"
+    );
     player2.send(Command::Close);
     wait_for(&player2, Duration::from_secs(5), |p| p.closed);
 }

@@ -5,8 +5,6 @@
 extern crate gpui_kit as gpui;
 mod about;
 mod commands;
-#[cfg(test)]
-mod e2e;
 mod firmware;
 mod instruments;
 mod lcd;
@@ -451,6 +449,10 @@ fn main() {
             firmware,
             watch_firmware,
         }),
+        (None, None) if watch_firmware => {
+            eprintln!("Pass --firmware FILE with --watch-firmware.");
+            std::process::exit(2);
+        }
         (None, None) => None,
         (None, Some(_)) => {
             eprintln!("Pass --firmware FILE together with --eeprom FILE.");

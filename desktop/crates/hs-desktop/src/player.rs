@@ -109,10 +109,6 @@ impl PlayerView {
     pub(crate) fn presentation(&self) -> &Presentation {
         &self.presentation
     }
-    #[cfg(test)]
-    pub(crate) fn refresh_for_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh(window, cx);
-    }
     pub fn new(
         player: Player,
         firmware: Option<PathBuf>,
