@@ -118,14 +118,15 @@ Mid-transfer serial changes, IIC defect collision windows, comparator settling, 
 some timer reconfiguration phases use circuit interpretations where manuals specify
 only a software sequence. Their reasoning belongs beside each affected mechanism.
 
-Timer W distinguishes module standby (`CKSTPR2.TWCKSTP = 0`) from active clock
-gating. Entering module standby latches any already-asserted interrupt request
-(REJ09B0152-0300 §10.7 item 4) so it stays asserted until standby is canceled;
-byte control and status writes (`0xF0F0`–`0xF0F5`, including `TIERW` and `TSRW`)
-are ignored while stopped so inactive standby writes cannot raise a spurious
-interrupt before software re-enables and clears the timer (as in `pw`'s
-`BeepLoadScore` after `IrFinish`). Sixteen-bit `TCNT`/`GR` word accesses remain
-addressable for bus-width diagnostics.
+Timer W distinguishes module standby (`CKSTPR2.TWCKSTP = 0`) from clock gating.
+A request asserted on entering module standby stays asserted until standby is
+canceled, because software cannot clear it (REJ09B0152-0300 §10.7 item 4). The manual
+doesn't say what writes do while Timer W is stopped. Retail firmware sets `IMIEA` in
+standby with `IMFA` retained (`pw` `IrFinish`, then `BeepLoadScore`) and clears `IMFA`
+only after canceling standby (`BeepEnableTimer`), so that write can't create a request.
+hachistep ignores byte writes to `0xF0F0`–`0xF0F5`, including `TIERW` and `TSRW`, while
+Timer W is in module standby. Sixteen-bit `TCNT` and `GR` accesses stay addressable for
+bus-width diagnostics. The `power-module-standby-timer-w-*` diagnostics check both cases.
 
 Infrared input represents incident optical levels at specified times. The host defines
 the channel between devices and delivers those levels through the
