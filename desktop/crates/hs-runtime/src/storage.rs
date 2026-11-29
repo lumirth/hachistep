@@ -11,11 +11,6 @@ use std::{
 const IMAGE_LIMIT: u64 = 16 * 1024 * 1024;
 const LEGACY_COMPANION_MAGIC: &[u8; 8] = b"HSTEPnv1";
 const COMPANION_MAGIC: &[u8; 8] = b"HSTEPnv2";
-// Factory defaults from BMA150::new (registers 0x0b..=0x1d).
-const DEFAULT_SENSOR_NV: [u8; 19] = [
-    3, 20, 150, 160, 150, 0, 0, 162, 13, 0x0e, 0x80, 0, 0, 0, 0, 128, 128, 128, 0,
-];
-
 #[derive(Clone)]
 pub(crate) struct Persistent {
     pub firmware_origin: [u8; 32],
@@ -62,7 +57,7 @@ impl Persistent {
 
     fn companion(&self) -> Option<Companion> {
         let flash_changed = hash(&self.flash) != self.firmware_origin;
-        let sensor_changed = self.sensor.as_slice() != DEFAULT_SENSOR_NV;
+        let sensor_changed = self.sensor.as_slice() != hs_core::Images::DEFAULT_SENSOR_NONVOLATILE;
         (flash_changed || self.status != 0 || sensor_changed).then(|| Companion {
             firmware_origin: self.firmware_origin,
             flash: flash_changed.then(|| self.flash.clone()),
@@ -209,6 +204,9 @@ impl Binding {
             atomic(&companion_path, &pack(COMPANION_MAGIC, &companion)?)?;
         } else if companion_path.exists() {
             let _ = fs::remove_file(&companion_path);
+        }
+        for suffix in [".hachistep.backup", ".hachistep.lock"] {
+            let _ = fs::remove_file(adjacent(&self.path, suffix));
         }
         self.expected = hash(&next.eeprom);
         Ok(())
