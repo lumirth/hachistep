@@ -12,6 +12,11 @@ use crate::{
     time::{Clock, Duration, Time},
 };
 const COUNT: usize = 0x3e;
+// Register-map defaults; offset binary 512 is the modeled calibrated
+// unit's fixed physical baseline, including after EEPROM reloads.
+pub(crate) const NONVOLATILE_DEFAULT: [u8; 0x13] = [
+    3, 20, 150, 160, 150, 0, 0, 162, 13, 0x0e, 0x80, 0, 0, 0, 0, 128, 128, 128, 0,
+];
 #[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 #[borsh(use_discriminant = true)]
@@ -63,11 +68,7 @@ impl Bma150 {
         let mut registers = [0; COUNT];
         registers[0] = 2;
         registers[1] = 0x10;
-        // Register-map defaults; offset binary 512 is the modeled calibrated
-        // unit's fixed physical baseline, including after EEPROM reloads.
-        let nonvolatile = [
-            3, 20, 150, 160, 150, 0, 0, 162, 13, 0x0e, 0x80, 0, 0, 0, 0, 128, 128, 128, 0,
-        ];
+        let nonvolatile = NONVOLATILE_DEFAULT;
         registers[0x0b..=0x1d].copy_from_slice(&nonvolatile);
         let mut interrupts = interrupts::Interrupts::default();
         interrupts.configure(&registers);

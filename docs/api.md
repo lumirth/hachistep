@@ -93,6 +93,8 @@ point as the device. Recreate the audio renderer after restoration.
 
 For a fresh boot with the current persistent data, export the firmware, EEPROM,
 EEPROM status, and sensor calibration instead of restoring a snapshot.
+`sensor_nonvolatile: None` selects `Images::DEFAULT_SENSOR_NONVOLATILE`, so a
+calibration equal to it doesn't need storing.
 
 ## Debugging
 
