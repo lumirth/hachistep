@@ -20,11 +20,10 @@ The first firmware you open becomes the default for new windows. Change it in
 **Settings → General**. Recent EEPROMs remember their last firmware and read it from
 disk when opened.
 
-For firmware development, **File → Reload Firmware** (`Cmd/Ctrl+R`) re-reads the active
-firmware and cold-boots the walker without losing its live EEPROM. **File → Change Firmware…**
-and dragging a firmware file onto an open window swap firmware in place, and
-**File → Auto-Reload Firmware** (or `--watch-firmware`) reloads automatically when the
-file changes on disk.
+**File → Reload Firmware** (`Cmd/Ctrl+R`) reads the firmware file again and cold-boots
+the walker with its current EEPROM. **File → Change Firmware…** and dropping a firmware
+file on a window load different firmware the same way. **File → Auto-Reload Firmware**
+or `--watch-firmware` reloads whenever the file changes.
 
 EEPROM changes stay in memory until Save EEPROM or Save EEPROM As. A new EEPROM
 starts untitled; closing a modified session offers Save, Don't Save, or Cancel.
@@ -47,12 +46,12 @@ LCD contrast, status bar, speed, fast-forward rate, walking pace, and mute are r
 per EEPROM. **Settings → General** sets playback defaults for new windows. Hold W to walk,
 or enable **System → Walk**.
 
-**View → Palettes…** opens the Palettes window to browse palettes live, edit two- or
-four-shade palettes inline, import or export `.txt` files and clipboard text
-(`Name|PANEL|INK` or `Name|PANEL|LIGHT|DARK|INK`, background to foreground, compatible
-with stickwalker), and opt an individual EEPROM into its own palette instead of
-following the global default. **Settings → Display** sets appearance, LCD margin,
-default palette, and automatic screen wake.
+**View → Palettes…** opens the Palettes window. Selecting a palette applies it at once.
+The window edits two- and four-shade palettes, imports and exports `.txt` files and
+clipboard text, and sets whether this EEPROM follows the default palette or keeps its
+own. Import and export use one `Name|PANEL|INK` or `Name|PANEL|LIGHT|DARK|INK` record
+per line, background to foreground. stickwalker uses the same format.
+**Settings → Display** sets appearance, LCD margin, default palette, and screen wake.
 
 **View → Apply LCD Contrast** applies the firmware's contrast setting. Turn it off
 to see the palette colors directly. The Palettes window offers the same toggle for

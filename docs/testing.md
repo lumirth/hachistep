@@ -20,7 +20,7 @@ cargo test --manifest-path desktop/Cargo.toml --workspace --locked
 
 They run small H8/300H programs through `hs-runtime`, the session layer the desktop
 uses, and check firmware reload, `.hachistep` companions, and save states with undo.
-Check windows, menus, audio output, and melonDS links directly on each platform.
+Check windows, menus, audio output, and melonDS links by hand on each platform.
 
 ## Check hardware behavior
 
