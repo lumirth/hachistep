@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 hs-runtime = { path = "../hs-runtime" }
 gpui-kit = "=0.10.0"
+gpui-updater-pre = "=0.4.4"
+gpui-updater-sparkle = "=0.4.4"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -857,6 +857,23 @@ impl Settings {
                     )
                 },
             )
+            .when(cx.global::<Desktop>().updater.is_some(), |root| {
+                root.child(
+                    h_flex()
+                        .justify_between()
+                        .gap_4()
+                        .child("Check for updates automatically")
+                        .child(
+                            Switch::new("check-for-updates")
+                                .accessibility_label("Check for updates automatically")
+                                .checked(p.check_for_updates)
+                                .on_change(cx.listener(|view, check: &bool, _, cx| {
+                                    view.update(|p| p.check_for_updates = *check, cx);
+                                    crate::updates::configure(cx);
+                                })),
+                        ),
+                )
+            })
             .into_any_element()
     }
     fn display(&self, cx: &Context<Self>) -> AnyElement {

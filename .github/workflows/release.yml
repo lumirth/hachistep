@@ -24,6 +24,8 @@ jobs:
         os: ${{ (inputs.platform == '' || inputs.platform == 'all') && fromJSON('["macos-latest", "windows-latest", "ubuntu-24.04"]') || fromJSON(format('["{0}"]', inputs.platform)) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      HACHISTEP_UPDATE_KEY: ${{ vars.HACHISTEP_UPDATE_KEY }}
     steps:
       - uses: actions/checkout@v7
       - name: Prepare pinned Rust toolchain
@@ -38,6 +40,15 @@ jobs:
           save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
           workspaces: desktop
       - uses: ./.github/actions/package
+        with:
+          sign: ${{ matrix.os == 'macos-latest' && secrets.APPLE_CERTIFICATE_P12 != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_API_KEY != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER_ID != '' && vars.HACHISTEP_SIGN_IDENTITY != '' && vars.HACHISTEP_UPDATE_KEY != '' }}
+          apple_certificate_p12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          apple_certificate_password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          apple_api_key: ${{ secrets.APPLE_API_KEY }}
+          apple_api_key_id: ${{ secrets.APPLE_API_KEY_ID }}
+          apple_api_issuer_id: ${{ secrets.APPLE_API_ISSUER_ID }}
+          update_key: ${{ vars.HACHISTEP_UPDATE_KEY }}
+          sign_identity: ${{ vars.HACHISTEP_SIGN_IDENTITY }}
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
@@ -56,6 +67,8 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          SPARKLE_PUBLIC_KEY: ${{ vars.HACHISTEP_UPDATE_KEY }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
@@ -65,5 +78,22 @@ jobs:
           gh run watch "$run" --exit-status --interval 10
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test "$TAG" = "v$version"
-          (cd out/release && sha256sum -- *.dmg *.zip *.tar.gz > SHA256SUMS)
+          cargo install gpui-updater-release --version 0.4.4 --features cli --locked
+          gpui-updater-release manifest \
+            --base-url https://github.com/lumirth/hachistep/releases/download \
+            --release-dir 'v{version}' --tag "v$version" --dist out/release \
+            --out out/release/latest.json --app-id me.kukas.hachistep \
+            --signatures ignore --ed25519-key-env SPARKLE_PRIVATE_KEY \
+            --require macos --require windows --require linux
+          gpui-updater-release appcast \
+            --base-url https://github.com/lumirth/hachistep/releases/download \
+            --release-dir 'v{version}' --tag "v$version" --dist out/release \
+            --out-dir out/release --title hachistep \
+            --minimum-system-version 11.0 --no-deltas \
+            --appcast-name 'appcast-{arch}.xml'
+          grep -F "hachistep-$version-macos-arm64.dmg" out/release/latest.json
+          grep -F "hachistep-$version-macos-arm64.dmg" out/release/appcast-arm64.xml
+          grep -F "hachistep-$version-windows-x86_64.exe" out/release/latest.json
+          grep -F "hachistep-$version-linux-x86_64.tar.gz" out/release/latest.json
+          (cd out/release && sha256sum -- *.dmg *.exe *.tar.gz > SHA256SUMS)
           gh release create "$TAG" out/release/* --verify-tag --title "hachistep $version" --notes-file docs/release.md --latest

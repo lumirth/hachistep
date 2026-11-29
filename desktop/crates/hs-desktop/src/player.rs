@@ -309,9 +309,7 @@ impl PlayerView {
                 crate::install_empty_menu(cx);
             }
             if quitting {
-                if !crate::macos::finish_quit(true) {
-                    cx.quit();
-                }
+                crate::updates::finish_quitting(cx);
             } else if cx.global::<Desktop>().quitting {
                 cx.defer(crate::close_players);
             }
@@ -565,6 +563,7 @@ impl PlayerView {
         )
         .with_firmware(self.firmware.is_some(), self.auto_reload)
         .with_palette(override_id, &preferences.palette_id)
+        .with_updates(crate::updates::menu(cx))
     }
 
     fn selected_slot(&self, cx: &App) -> u8 {
@@ -600,8 +599,14 @@ impl PlayerView {
     }
 
     pub(crate) fn install_menu(&mut self, cx: &mut App) {
+        self.refresh_menu(true, cx);
+    }
+
+    pub(crate) fn refresh_menu(&mut self, install: bool, cx: &mut App) {
         let menu = self.menu(cx);
-        menu.install(cx);
+        if install {
+            menu.install(cx);
+        }
         if self.menu_state.as_ref() != Some(&menu) {
             self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
             self.menu_state = Some(menu);
@@ -637,6 +642,7 @@ impl PlayerView {
         let resume = self.closing.resume() && self.presentation.paused;
         self.closing = Closing::Open;
         cx.global_mut::<Desktop>().quitting = false;
+        cx.global_mut::<Desktop>().restart_for_update = false;
         crate::macos::finish_quit(false);
         self.player.send(Command::CancelClose);
         if resume {
@@ -988,6 +994,8 @@ impl PlayerView {
         match intent {
             Intent::NewWindow => crate::new_window(cx, None),
             Intent::Quit => crate::quit(cx),
+            Intent::CheckUpdates => crate::updates::check(cx),
+            Intent::RestartUpdate => crate::updates::restart_update(cx),
             Intent::OpenFirmware => self.choose(FileCommand::Firmware, window, cx),
             Intent::ChangeFirmware => self.choose(FileCommand::ChangeFirmware, window, cx),
             Intent::ReloadFirmware => {
