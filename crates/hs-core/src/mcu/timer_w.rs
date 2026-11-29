@@ -381,8 +381,8 @@ impl TimerW {
                 address,
             });
         }
-        // §5.4, §10.7.4: byte control and status writes require the module clock.
-        // Ignoring them in module standby keeps TIERW/TSRW frozen until TWCKSTP=1.
+        // Retail firmware sets IMIEA in module standby with IMFA retained, so a
+        // stopped timer must not raise a request it cannot clear (docs/hardware.md).
         if !self.module {
             return Ok(());
         }
