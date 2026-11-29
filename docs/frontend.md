@@ -48,10 +48,11 @@ or enable **System → Walk**. hachistep checks for updates once a day and offer
 **Restart to Update** when one is ready. Turn this off in **Settings → General**.
 
 **View → Palettes…** opens the Palettes window. Selecting a palette applies it at once.
-The window edits two- and four-shade palettes, imports and exports `.txt` files and
-clipboard text, and sets whether this EEPROM follows the default palette or keeps its
-own. Import and export use one `Name|PANEL|INK` or `Name|PANEL|LIGHT|DARK|INK` record
-per line, background to foreground. stickwalker uses the same format.
+The window edits palettes with manual or blended midtones, imports and exports `.txt`
+files and clipboard text, and sets whether this EEPROM follows the default palette or
+keeps its own. Import and export use one record per line, background to foreground:
+`Name|PANEL|INK` blends the midtones and `Name|PANEL|LIGHT|DARK|INK` sets them.
+stickwalker uses the same format.
 **Settings → Display** sets appearance, LCD margin, default palette, and screen wake.
 
 **View → Apply LCD Contrast** applies the firmware's contrast setting. Turn it off

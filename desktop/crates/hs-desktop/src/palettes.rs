@@ -1897,11 +1897,7 @@ impl PalettesWindow {
     ) -> impl IntoElement {
         let four_shades = self.draft.middle.is_some();
         let shades = self.draft.shades();
-        let stops: &[(usize, &str)] = if four_shades {
-            &[(0, "Panel"), (1, "Light"), (2, "Dark"), (3, "Ink")]
-        } else {
-            &[(0, "Panel"), (3, "Ink")]
-        };
+        let stops: &[(usize, &str)] = &[(0, "Panel"), (1, "Light"), (2, "Dark"), (3, "Ink")];
         let prefs = &cx.global::<Desktop>().preferences;
         let can_delete = prefs.palettes.len() > 1 && !self.creating && self.selected_id.is_some();
         let can_reset_builtin = !self.creating
@@ -2144,12 +2140,12 @@ impl PalettesWindow {
                         TabBar::new("palette-shade-mode")
                             .segmented()
                             .xsmall()
-                            .selected_index(usize::from(four_shades))
-                            .child(Tab::new().label("2 colors"))
-                            .child(Tab::new().label("4 shades"))
+                            .selected_index(usize::from(!four_shades))
+                            .child(Tab::new().label("Manual"))
+                            .child(Tab::new().label("Blend midtones"))
                             .on_click(cx.listener(|view, index: &usize, window, cx| {
-                                let four = *index == 1;
-                                if four {
+                                let manual = *index == 0;
+                                if manual {
                                     let current = view.draft.shades();
                                     view.draft.middle =
                                         Some(view.saved_middle.unwrap_or([current[1], current[2]]));
@@ -2169,7 +2165,8 @@ impl PalettesWindow {
             )
             .child(h_flex().gap_2().children(stops.iter().map(|&(ix, label)| {
                 let color = shades[ix];
-                let active = self.selected_stop == ix;
+                let auto = !four_shades && (ix == 1 || ix == 2);
+                let active = self.selected_stop == ix && !auto;
                 div()
                     .id(("shade-stop", ix))
                     .flex_1()
@@ -2190,7 +2187,16 @@ impl PalettesWindow {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, _, window, cx| {
-                            view.set_stop(ix, window, cx);
+                            if auto {
+                                let current = view.draft.shades();
+                                view.draft.middle = Some([current[1], current[2]]);
+                                view.dirty = true;
+                                view.set_stop(ix, window, cx);
+                                view.update_preview(true, cx);
+                                view.wake_target(cx);
+                            } else {
+                                view.set_stop(ix, window, cx);
+                            }
                         }),
                     )
                     .child(
@@ -2205,7 +2211,24 @@ impl PalettesWindow {
                                     .border_color(cx.theme().border)
                                     .bg(rgb(color)),
                             )
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child(label))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(label),
+                                    )
+                                    .when(auto, |row| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Auto"),
+                                        )
+                                    }),
+                            )
                             .child(
                                 div()
                                     .text_xs()
