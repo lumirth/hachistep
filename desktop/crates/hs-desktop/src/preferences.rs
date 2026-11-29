@@ -132,7 +132,8 @@ impl Capture {
             Self::Shortcut(_) => true,
             Self::FastHold | Self::WalkHold if key.is_empty() => true,
             Self::Button(_) | Self::FastHold | Self::WalkHold => {
-                Keystroke::parse(key).is_ok_and(|key| !key.modifiers.modified())
+                Keystroke::parse_with_os(key, settings::operating_system())
+                    .is_ok_and(|key| !key.modifiers.modified())
             }
             Self::Gamepad(_) => false,
         }
@@ -344,13 +345,13 @@ impl Settings {
         ) {
             return;
         }
-        let fixed = commands::fixed_bindings()
+        let fixed = commands::fixed_bindings(cx)
             .iter()
             .any(|binding| binding.match_keystrokes(std::slice::from_ref(key)) == Some(false));
         let key = if key.key == "backspace" {
             String::new()
         } else {
-            key.unparse()
+            key.unparse(settings::operating_system())
         };
         if fixed || !target.accepts(&key) {
             self.error = Some(
@@ -370,7 +371,8 @@ impl Settings {
         if let Some(other) = Self::captures().into_iter().find(|other| {
             *other != target
                 && !key.is_empty()
-                && Keystroke::parse(&other.key(p)).ok() == Keystroke::parse(&key).ok()
+                && Keystroke::parse_with_os(&other.key(p), settings::operating_system()).ok()
+                    == Keystroke::parse_with_os(&key, settings::operating_system()).ok()
         }) {
             self.conflict = Some(Conflict { target, key, other });
             self.feedback_focus.focus(window, cx);
@@ -444,7 +446,11 @@ impl Settings {
                     })
                 } else {
                     button.child(
-                        Kbd::new(Keystroke::parse(&binding).unwrap_or_default()).appearance(false),
+                        Kbd::new(
+                            Keystroke::parse_with_os(&binding, settings::operating_system())
+                                .unwrap_or_default(),
+                        )
+                        .appearance(false),
                     )
                 }
             })

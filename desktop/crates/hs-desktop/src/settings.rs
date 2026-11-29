@@ -462,10 +462,24 @@ pub(crate) fn filename(path: &Path) -> String {
         .into_owned()
 }
 
+pub(crate) fn operating_system() -> gpui_kit::OperatingSystem {
+    if cfg!(target_os = "macos") {
+        gpui_kit::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui_kit::OperatingSystem::Windows
+    } else if cfg!(target_os = "linux") {
+        gpui_kit::OperatingSystem::Linux
+    } else if cfg!(target_os = "freebsd") {
+        gpui_kit::OperatingSystem::FreeBsd
+    } else {
+        gpui_kit::OperatingSystem::Unknown
+    }
+}
+
 pub(crate) fn key_name(key: &str) -> String {
-    gpui_kit::Keystroke::parse(key)
+    gpui_kit::Keystroke::parse_with_os(key, operating_system())
         .map(|key| {
-            let label = key.to_string();
+            let label = key.display(operating_system()).to_string();
             if key
                 .key
                 .strip_prefix('f')
