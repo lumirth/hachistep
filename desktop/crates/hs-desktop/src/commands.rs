@@ -61,7 +61,12 @@ pub(crate) enum Intent {
     About,
 }
 
-pub(crate) fn fixed_bindings() -> Vec<KeyBinding> {
+fn binding(keystrokes: &str, intent: Intent, context: Option<&str>, cx: &App) -> KeyBinding {
+    let context = context.map(|context| KeyBindingContextPredicate::parse(context).unwrap().into());
+    KeyBinding::load(keystrokes, Box::new(intent), context, false, None, cx).unwrap()
+}
+
+pub(crate) fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     let modifier = if cfg!(target_os = "macos") {
         "cmd"
     } else {
@@ -78,35 +83,39 @@ pub(crate) fn fixed_bindings() -> Vec<KeyBinding> {
         ("q", Intent::Quit),
     ]
     .into_iter()
-    .map(|(key, intent)| KeyBinding::new(&format!("{modifier}-{key}"), intent, None))
+    .map(|(key, intent)| binding(&format!("{modifier}-{key}"), intent, None, cx))
     .collect();
     for slot in 1..=10 {
         bindings.extend([
-            KeyBinding::new(
+            binding(
                 &format!("f{slot}"),
                 Intent::LoadSlot(slot),
                 Some("EmulatorCommands && !Input"),
+                cx,
             ),
-            KeyBinding::new(
+            binding(
                 &format!("shift-f{slot}"),
                 Intent::SaveSlot(slot),
                 Some("EmulatorCommands && !Input"),
+                cx,
             ),
         ]);
     }
     bindings.extend([
-        KeyBinding::new(&format!("{modifier}-="), Intent::Larger, None),
-        KeyBinding::new(&format!("{modifier}--"), Intent::Smaller, None),
-        KeyBinding::new(&format!("{modifier}-/"), Intent::Status, None),
-        KeyBinding::new(
+        binding(&format!("{modifier}-="), Intent::Larger, None, cx),
+        binding(&format!("{modifier}--"), Intent::Smaller, None, cx),
+        binding(&format!("{modifier}-/"), Intent::Status, None, cx),
+        binding(
             &format!("alt-{modifier}-i"),
             Intent::Tool(crate::tools::Kind::Infrared),
             None,
+            cx,
         ),
-        KeyBinding::new(
+        binding(
             &format!("{modifier}-z"),
             Intent::UndoLoadState,
             Some("Player"),
+            cx,
         ),
     ]);
     if cfg!(target_os = "macos") {
@@ -130,7 +139,7 @@ pub(crate) fn bind(cx: &mut App) {
         .collect();
     cx.clear_key_bindings();
     cx.bind_keys(retained);
-    cx.bind_keys(fixed_bindings());
+    cx.bind_keys(fixed_bindings(cx));
     let preferences = &cx.global::<crate::Desktop>().preferences;
     let bindings: Vec<_> = shortcuts()
         .into_iter()
@@ -142,7 +151,7 @@ pub(crate) fn bind(cx: &mut App) {
                 } else {
                     "EmulatorCommands && !Input"
                 };
-                KeyBinding::new(&key, shortcut.intent, Some(context))
+                binding(&key, shortcut.intent, Some(context), cx)
             })
         })
         .collect();
