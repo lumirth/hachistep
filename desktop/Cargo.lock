@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "hs-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "blip_buf",
  "borsh",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "hs-desktop"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3047,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "hs-runtime"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "borsh",
