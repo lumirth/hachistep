@@ -47,6 +47,10 @@ pub struct Images<'a> {
     /// as at a cold start; it does not restore an operation in progress.
     pub sensor_nonvolatile: Option<&'a [u8]>,
 }
+impl Images<'_> {
+    /// The modeled calibrated BMA150 image that `sensor_nonvolatile: None` selects.
+    pub const DEFAULT_SENSOR_NONVOLATILE: [u8; 0x13] = crate::devices::bma150::NONVOLATILE_DEFAULT;
+}
 /// Physical conditions at construction. Use timestamped [`Input`] changes for
 /// conditions that vary during execution.
 #[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]

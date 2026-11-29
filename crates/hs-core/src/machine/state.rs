@@ -8,7 +8,9 @@ use crate::{
 use borsh::{BorshDeserialize, BorshSerialize};
 use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8; 8] = b"HSTEPST\0";
+const MAGIC: &[u8; 7] = b"HSTEPST";
+// Bump whenever the saved layout changes.
+const VERSION: u8 = 1;
 const HEADER: usize = 44;
 // 384 flash pages * (128 cells * 8 bits * 8 charge bytes + 2 address
 // bytes), the fixed RAM/EEPROM/LCD arrays, and bounded scalar owner records.
@@ -200,6 +202,7 @@ impl Snapshot {
         )?;
         let mut bytes = Vec::with_capacity(HEADER + payload.len());
         bytes.extend_from_slice(MAGIC);
+        bytes.push(VERSION);
         bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&Sha256::digest(&payload));
         bytes.extend_from_slice(&payload);
@@ -211,7 +214,11 @@ impl Snapshot {
             bytes.len() >= HEADER && bytes.len() <= HEADER + MAX_PAYLOAD,
             "invalid save-state length",
         )?;
-        require(&bytes[..8] == MAGIC, "invalid save-state signature")?;
+        require(&bytes[..7] == MAGIC, "invalid save-state signature")?;
+        require(
+            bytes[7] == VERSION,
+            "save state is from a different hachistep version",
+        )?;
         let size = u32::from_le_bytes(bytes[8..12].try_into().expect("checked header")) as usize;
         require(size == bytes.len() - HEADER, "save-state length mismatch")?;
         let payload = &bytes[HEADER..];
