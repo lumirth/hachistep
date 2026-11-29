@@ -1,5 +1,3 @@
-- The palette editor's 2 colors / 4 shades toggle is now Manual / Blend midtones.
+- The launcher centers its contents on first launch instead of leaving empty space below Choose Firmware.
 
-Fixed the update setting getting cut off in Settings.
-
-[Desktop guide](https://github.com/lumirth/hachistep/blob/v0.7.1/docs/frontend.md).
+[Desktop guide](https://github.com/lumirth/hachistep/blob/v0.7.2/docs/frontend.md).
