@@ -61,7 +61,7 @@ pub(crate) struct PlayerView {
     firmware_stamp: Option<(std::time::SystemTime, u64)>,
     watch_seen: Option<(std::time::SystemTime, u64, Instant)>,
     last_watch_check: Instant,
-    last_wake: Option<Instant>,
+    wake_hold: bool,
     new_after_firmware: bool,
     requested: Option<Recent>,
     options: settings::WalkerPreferences,
@@ -193,7 +193,7 @@ impl PlayerView {
             firmware_stamp: firmware.as_deref().and_then(crate::firmware::stamp),
             watch_seen: None,
             last_watch_check: Instant::now(),
-            last_wake: None,
+            wake_hold: false,
             new_after_firmware: false,
             firmware,
             requested: None,
@@ -775,30 +775,39 @@ impl PlayerView {
             || self.presentation.paused
             || self.presentation.is_connection_active()
             || self.buttons != Buttons::RELEASED
-            || self
-                .last_wake
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+            || self.wake_hold
         {
             return;
         }
-        self.last_wake = Some(Instant::now());
+        self.wake_hold = true;
         self.player.send(Command::Buttons(Buttons {
             left: false,
             center: true,
             right: false,
         }));
         let player = self.player.clone();
-        cx.spawn(async move |view, cx| {
+        let started = Instant::now();
+        cx.spawn(async move |view, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(80))
+                .timer(Duration::from_millis(16))
                 .await;
-            cx.update(|cx| {
-                let buttons = view
-                    .upgrade()
-                    .map(|view| view.read(cx).buttons)
-                    .unwrap_or(Buttons::RELEASED);
-                player.send(Command::Buttons(buttons));
+            let timeout = started.elapsed() >= Duration::from_secs(2);
+            let update = cx.update(|cx| {
+                view.update(cx, |view, _| {
+                    let done = view.presentation.display_enabled || timeout;
+                    if done {
+                        view.wake_hold = false;
+                    }
+                    (done, view.buttons)
+                })
             });
+            let Ok((done, buttons)) = update else {
+                break;
+            };
+            if done {
+                player.send(Command::Buttons(buttons));
+                break;
+            }
         })
         .detach();
     }
