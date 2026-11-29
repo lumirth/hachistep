@@ -31,8 +31,11 @@ fn open_section(section: Option<Section>, cx: &mut App) {
                 let _ = view.update(cx, |view, cx| {
                     if let Some(section) = section {
                         view.section = section;
-                        view._resize =
-                            crate::macos::resize_settings(window, px(section.height()), cx);
+                        view._resize = crate::macos::resize_settings(
+                            window,
+                            px(section.height(cx.global::<Desktop>().updater.is_some())),
+                            cx,
+                        );
                     }
                     view.cancel_binding(cx);
                 });
@@ -51,7 +54,11 @@ fn open_section(section: Option<Section>, cx: &mut App) {
             Section::Hotkeys,
         ][cx.global::<Desktop>().preferences.settings_page.min(3)],
     );
-    let mut options = crate::options("Settings", 520., section.height());
+    let mut options = crate::options(
+        "Settings",
+        520.,
+        section.height(cx.global::<Desktop>().updater.is_some()),
+    );
     options.window_min_size = Some(size(px(500.), px(280.)));
     match gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Settings::new(section, window, cx))
@@ -70,8 +77,9 @@ enum Section {
     Hotkeys,
 }
 impl Section {
-    fn height(self) -> f32 {
+    fn height(self, updates: bool) -> f32 {
         match self {
+            Self::General if updates => 477.,
             Self::General => 380.,
             Self::Display => 300.,
             Self::Controls => 260.,
@@ -858,21 +866,27 @@ impl Settings {
                 },
             )
             .when(cx.global::<Desktop>().updater.is_some(), |root| {
-                root.child(
-                    h_flex()
-                        .justify_between()
-                        .gap_4()
-                        .child("Check for updates automatically")
-                        .child(
-                            Switch::new("check-for-updates")
-                                .accessibility_label("Check for updates automatically")
-                                .checked(p.check_for_updates)
-                                .on_change(cx.listener(|view, check: &bool, _, cx| {
-                                    view.update(|p| p.check_for_updates = *check, cx);
-                                    crate::updates::configure(cx);
-                                })),
-                        ),
-                )
+                root.child(component::separator::Separator::horizontal())
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .child(crate::theme::settings_heading("Updates", cx))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child("Check automatically")
+                                    .child(
+                                        Switch::new("check-for-updates")
+                                            .accessibility_label("Check for updates automatically")
+                                            .checked(p.check_for_updates)
+                                            .on_change(cx.listener(|view, check: &bool, _, cx| {
+                                                view.update(|p| p.check_for_updates = *check, cx);
+                                                crate::updates::configure(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
             })
             .into_any_element()
     }
@@ -1185,7 +1199,8 @@ impl Render for Settings {
                                         view.section = section;
                                         view._resize = crate::macos::resize_settings(
                                             window,
-                                            px(section.height()),
+                                            px(section
+                                                .height(cx.global::<Desktop>().updater.is_some())),
                                             cx,
                                         );
                                         view.cancel_binding(cx);
