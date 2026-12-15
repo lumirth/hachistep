@@ -14,10 +14,7 @@ const COMPANION_MAGIC: &[u8; 8] = b"HSTEPnv2";
 #[derive(Clone)]
 pub(crate) struct Persistent {
     pub firmware_origin: [u8; 32],
-    pub flash: Vec<u8>,
-    pub eeprom: Vec<u8>,
-    pub status: u8,
-    pub sensor: Vec<u8>,
+    pub images: Images,
 }
 
 #[derive(Clone, BorshSerialize, BorshDeserialize)]
@@ -48,21 +45,19 @@ impl Persistent {
     pub fn capture(machine: &Machine, firmware_origin: [u8; 32]) -> Self {
         Self {
             firmware_origin,
-            flash: machine.firmware().to_vec(),
-            eeprom: machine.eeprom().to_vec(),
-            status: machine.eeprom_status(),
-            sensor: machine.sensor_nonvolatile().to_vec(),
+            images: machine.images(),
         }
     }
 
     fn companion(&self) -> Option<Companion> {
-        let flash_changed = hash(&self.flash) != self.firmware_origin;
-        let sensor_changed = self.sensor.as_slice() != hs_core::Images::DEFAULT_SENSOR_NONVOLATILE;
-        (flash_changed || self.status != 0 || sensor_changed).then(|| Companion {
+        let images = &self.images;
+        let flash_changed = hash(&images.flash[..]) != self.firmware_origin;
+        let sensor_changed = images.sensor_nonvolatile != Images::DEFAULT_SENSOR_NONVOLATILE;
+        (flash_changed || images.eeprom_status != 0 || sensor_changed).then(|| Companion {
             firmware_origin: self.firmware_origin,
-            flash: flash_changed.then(|| self.flash.clone()),
-            status: self.status,
-            sensor: self.sensor.clone(),
+            flash: flash_changed.then(|| images.flash.to_vec()),
+            status: images.eeprom_status,
+            sensor: images.sensor_nonvolatile.to_vec(),
         })
     }
 }
@@ -75,12 +70,14 @@ impl Companion {
             Some(flash) if self.firmware_origin == hash(firmware) => flash.as_slice(),
             _ => firmware,
         };
-        Ok(Machine::new(Images {
-            firmware: active_flash,
-            eeprom,
-            eeprom_status: self.status,
-            sensor_nonvolatile: Some(&self.sensor),
-        })?)
+        let mut images = Images::new(active_flash, eeprom)?;
+        images.eeprom_status = self.status;
+        images.sensor_nonvolatile = self
+            .sensor
+            .as_slice()
+            .try_into()
+            .context("Invalid sensor image")?;
+        Ok(Machine::new(&images)?)
     }
 }
 
@@ -178,12 +175,7 @@ impl Binding {
         let companion_path = adjacent(&path, ".hachistep");
         let machine = match optional(&companion_path)? {
             Some(bytes) => decode_companion(&bytes)?.machine(firmware, &eeprom)?,
-            None => Machine::new(Images {
-                firmware,
-                eeprom: &eeprom,
-                eeprom_status: 0,
-                sensor_nonvolatile: None,
-            })?,
+            None => Machine::new(&Images::new(firmware, &eeprom)?)?,
         };
         let binding = Self {
             path,
@@ -198,7 +190,7 @@ impl Binding {
             hash(&current) == self.expected,
             "EEPROM changed outside hachistep. Use Save EEPROM As to keep this session"
         );
-        atomic(&self.path, &next.eeprom)?;
+        atomic(&self.path, &next.images.eeprom[..])?;
         let companion_path = adjacent(&self.path, ".hachistep");
         if let Some(companion) = next.companion() {
             atomic(&companion_path, &pack(COMPANION_MAGIC, &companion)?)?;
@@ -208,7 +200,7 @@ impl Binding {
         for suffix in [".hachistep.backup", ".hachistep.lock"] {
             let _ = fs::remove_file(adjacent(&self.path, suffix));
         }
-        self.expected = hash(&next.eeprom);
+        self.expected = hash(&next.images.eeprom[..]);
         Ok(())
     }
 
@@ -232,12 +224,17 @@ fn recover_legacy_pending(path: &Path) -> Result<()> {
     let current = hash(&read(path)?);
     if current == transaction.previous_eeprom || current == hash(&transaction.next.eeprom) {
         atomic(path, &transaction.next.eeprom)?;
+        let legacy = transaction.next;
+        let mut images = Images::new(&legacy.flash, &legacy.eeprom)?;
+        images.eeprom_status = legacy.status;
+        images.sensor_nonvolatile = legacy
+            .sensor
+            .as_slice()
+            .try_into()
+            .context("Invalid sensor image")?;
         let next = Persistent {
-            firmware_origin: transaction.next.firmware_origin,
-            flash: transaction.next.flash,
-            eeprom: transaction.next.eeprom,
-            status: transaction.next.status,
-            sensor: transaction.next.sensor,
+            firmware_origin: legacy.firmware_origin,
+            images,
         };
         let companion_path = adjacent(path, ".hachistep");
         if let Some(companion) = next.companion() {

@@ -3,7 +3,7 @@
 use super::nv::WriteCycle;
 use crate::{
     error::Error,
-    signals::{Drive, Event, NvDomain, Output},
+    signals::{Domain, Drive, Event, Output},
     time::{Duration, Time},
 };
 pub const EEPROM_SIZE: usize = 65536;
@@ -124,18 +124,27 @@ impl M95512 {
     pub fn busy(&self) -> bool {
         self.programming != Programming::None
     }
-    pub(crate) fn write_bytes(&mut self, address: u16, bytes: &[u8]) -> Result<(), Error> {
-        if self.busy() {
-            return Err(Error::BadInput("cannot edit EEPROM during programming"));
+    /// Replace array cells. A page being programmed would overwrite edited
+    /// cells when its cycle ends, so edits that overlap it are refused.
+    pub(crate) fn edit(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        if let Programming::Page { base, .. } = self.programming {
+            let page = usize::from(base)..usize::from(base) + PAGE_SIZE;
+            if offset < page.end && page.start < offset + bytes.len() {
+                return Err(Error::BadInput("EEPROM page is programming"));
+            }
         }
-        let start = usize::from(address);
-        let end = start
-            .checked_add(bytes.len())
-            .ok_or(Error::BadInput("edit extends beyond EEPROM"))?;
-        self.array
-            .get_mut(start..end)
-            .ok_or(Error::BadInput("edit extends beyond EEPROM"))?
-            .copy_from_slice(bytes);
+        self.array[offset..offset + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+    /// Replace the persistent status bits.
+    pub(crate) fn edit_status(&mut self, status: u8) -> Result<(), Error> {
+        if matches!(self.programming, Programming::Status { .. }) {
+            return Err(Error::BadInput("EEPROM status is programming"));
+        }
+        if status & !PERSISTENT_MASK != 0 {
+            return Err(Error::PersistentStatus(status));
+        }
+        self.status = status;
         Ok(())
     }
     pub fn status(&self) -> u8 {
@@ -413,8 +422,8 @@ impl M95512 {
                         self.array[usize::from(address)] = value;
                         let _ = output.event(Event::NvByte {
                             at: now,
-                            domain: NvDomain::EepromArray,
-                            address,
+                            domain: Domain::Eeprom,
+                            offset: address,
                             value,
                         });
                     }
@@ -422,18 +431,18 @@ impl M95512 {
                 let selected = u128::from(self.written[0]) | (u128::from(self.written[1]) << 64);
                 let first = selected.trailing_zeros() as u16;
                 let end = PAGE_SIZE as u16 - selected.leading_zeros() as u16;
-                (NvDomain::EepromArray, base + first, end - first)
+                (Domain::Eeprom, base + first, end - first)
             }
             Programming::Status { .. } => {
                 let value = self.persistent_status(now);
                 self.status = value;
                 let _ = output.event(Event::NvByte {
                     at: now,
-                    domain: NvDomain::EepromStatus,
-                    address: 0,
+                    domain: Domain::EepromStatus,
+                    offset: 0,
                     value,
                 });
-                (NvDomain::EepromStatus, 0, 1)
+                (Domain::EepromStatus, 0, 1)
             }
             Programming::None => return,
         };
@@ -441,14 +450,14 @@ impl M95512 {
             Event::NvCommit {
                 at: now,
                 domain,
-                address,
+                offset: address,
                 length,
             }
         } else {
             Event::NvInterrupted {
                 at: now,
                 domain,
-                address,
+                offset: address,
                 length,
             }
         });

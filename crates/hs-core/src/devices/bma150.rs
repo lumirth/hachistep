@@ -8,7 +8,7 @@ mod interrupts;
 use super::nv::WriteCycle;
 use crate::{
     error::Error,
-    signals::{Acceleration, Drive, Event, NvDomain, Output},
+    signals::{Acceleration, Domain, Drive, Event, Output},
     time::{Clock, Duration, Time},
 };
 const COUNT: usize = 0x3e;
@@ -127,6 +127,18 @@ impl Bma150 {
         Ok(sensor)
     }
 
+    pub fn input(&self) -> Acceleration {
+        self.input
+    }
+    /// Replace stored nonvolatile cells. The working registers load them at
+    /// the sensor's next image copy, as after reset.
+    pub(crate) fn edit_nonvolatile(&mut self, offset: usize, bytes: &[u8]) -> Result<(), Error> {
+        if self.nonvolatile_busy() {
+            return Err(Error::BadInput("sensor nonvolatile memory is programming"));
+        }
+        self.nonvolatile[offset..offset + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
     pub fn nonvolatile_busy(&self) -> bool {
         self.nv_operation.is_some()
     }
@@ -145,14 +157,14 @@ impl Bma150 {
             self.nonvolatile[index] = value;
             let _ = output.event(Event::NvByte {
                 at: now,
-                domain: NvDomain::Sensor,
-                address: u16::from(address),
+                domain: Domain::SensorNonvolatile,
+                offset: u16::from(address - 0x2b),
                 value,
             });
             let _ = output.event(Event::NvInterrupted {
                 at: now,
-                domain: NvDomain::Sensor,
-                address: u16::from(address),
+                domain: Domain::SensorNonvolatile,
+                offset: u16::from(address - 0x2b),
                 length: 1,
             });
         }
@@ -375,14 +387,14 @@ impl Bma150 {
                 self.copy_image();
                 let _ = output.event(Event::NvByte {
                     at: now,
-                    domain: NvDomain::Sensor,
-                    address: u16::from(address),
+                    domain: Domain::SensorNonvolatile,
+                    offset: u16::from(address - 0x2b),
                     value,
                 });
                 let _ = output.event(Event::NvCommit {
                     at: now,
-                    domain: NvDomain::Sensor,
-                    address: u16::from(address),
+                    domain: Domain::SensorNonvolatile,
+                    offset: u16::from(address - 0x2b),
                     length: 1,
                 });
             }

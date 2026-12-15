@@ -20,18 +20,75 @@ pub enum Piezo {
     Neutral = 1,
     Positive = 2,
 }
-/// Persistent storage affected by a nonvolatile output event.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NvDomain {
-    /// External EEPROM. Event addresses index its 65,536-byte array.
-    EepromArray,
-    /// Persistent EEPROM status byte, reported at address zero.
+/// A memory on the board. Nonvolatile events, [`crate::Machine::read`] and
+/// [`crate::Machine::edit`] address its bytes by offset from its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Domain {
+    /// H8 internal flash at guest address 0. Changes only through flash
+    /// programming, so it cannot be edited.
+    Flash,
+    /// H8 on-chip RAM at guest address `0xF780`.
+    Ram,
+    /// M95512 EEPROM array.
+    Eeprom,
+    /// The M95512 status register's nonvolatile bits: SRWD, BP1 and BP0.
     EepromStatus,
-    /// Internal flash. Event addresses are guest addresses below `0xC000`.
-    InternalFlash,
-    /// Sensor nonvolatile registers `0x2B..=0x3D`. Subtract `0x2B` to index
-    /// the 19-byte image returned by `Machine::sensor_nonvolatile`.
-    Sensor,
+    /// BMA150 nonvolatile image, registers `0x2B..=0x3D`.
+    SensorNonvolatile,
+    /// NT7508 display data RAM, in controller order.
+    LcdRam,
+    /// NT7508 icon plane; only DB0 of each byte is stored.
+    LcdIcons,
+}
+impl Domain {
+    pub const ALL: [Self; 7] = [
+        Self::Flash,
+        Self::Ram,
+        Self::Eeprom,
+        Self::EepromStatus,
+        Self::SensorNonvolatile,
+        Self::LcdRam,
+        Self::LcdIcons,
+    ];
+    /// Length in bytes.
+    pub const fn size(self) -> usize {
+        match self {
+            Self::Flash => crate::mcu::FLASH_SIZE,
+            Self::Ram => crate::mcu::RAM_SIZE,
+            Self::Eeprom => 0x10000,
+            Self::EepromStatus => 1,
+            Self::SensorNonvolatile => 0x13,
+            Self::LcdRam => 4096,
+            Self::LcdIcons => 256,
+        }
+    }
+    /// Where the CPU addresses the first byte, for memories on its bus.
+    pub const fn guest_address(self) -> Option<u16> {
+        match self {
+            Self::Flash => Some(0),
+            Self::Ram => Some(crate::mcu::RAM_START),
+            _ => None,
+        }
+    }
+    /// Whether the contents survive the loss of power; see [`crate::Images`].
+    pub const fn nonvolatile(self) -> bool {
+        matches!(
+            self,
+            Self::Flash | Self::Eeprom | Self::EepromStatus | Self::SensorNonvolatile
+        )
+    }
+    /// Lowercase name, for command lines and reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Flash => "flash",
+            Self::Ram => "ram",
+            Self::Eeprom => "eeprom",
+            Self::EepromStatus => "eeprom-status",
+            Self::SensorNonvolatile => "sensor-nv",
+            Self::LcdRam => "lcd-ram",
+            Self::LcdIcons => "lcd-icons",
+        }
+    }
 }
 
 /// Timed hardware output delivered through [`Output`]. Inspection and capture
@@ -70,22 +127,23 @@ pub enum Event {
         at: Time,
         emitting: bool,
     },
+    /// Persistent progress in a nonvolatile [`Domain`].
     NvByte {
         at: Time,
-        domain: NvDomain,
-        address: u16,
+        domain: Domain,
+        offset: u16,
         value: u8,
     },
     NvCommit {
         at: Time,
-        domain: NvDomain,
-        address: u16,
+        domain: Domain,
+        offset: u16,
         length: u16,
     },
     NvInterrupted {
         at: Time,
-        domain: NvDomain,
-        address: u16,
+        domain: Domain,
+        offset: u16,
         length: u16,
     },
     Reset {
@@ -240,6 +298,25 @@ pub enum Input {
         pin: AnalogPin,
         millivolts: Option<u16>,
     },
+}
+/// The value of every [`Input`] as the board has it, whether from the
+/// initial [`crate::Conditions`] or a later input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inputs {
+    pub power: bool,
+    pub buttons: Buttons,
+    pub acceleration: Acceleration,
+    pub supply_millivolts: u16,
+    pub temperature_millicelsius: i32,
+    /// Incident light at the IR receiver.
+    pub infrared: bool,
+    /// The drive on RES; `None` until an input drives it.
+    pub reset_pin: Option<bool>,
+    pub nmi_pin: bool,
+    /// Fixture levels, indexed by [`DigitalPin::index`].
+    pub digital_pins: [Option<bool>; 11],
+    /// Fixture voltages, indexed by [`AnalogPin::index`].
+    pub analog_pins: [Option<u16>; 7],
 }
 /// One physical change at an absolute emulated timestamp. Same-time independent
 /// properties form a batch; duplicate assignments to a property are rejected.

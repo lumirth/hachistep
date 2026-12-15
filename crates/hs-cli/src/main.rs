@@ -6,7 +6,9 @@ mod digest;
 mod link;
 mod output;
 mod timeline;
-use hs_core::{Conditions, Duration, Images, Machine, Time};
+use hs_core::{
+    diagnostic::Internals, Conditions, Duration, Images, Machine, StopReason, Stops, Time,
+};
 use std::{fs, io, process::ExitCode, time::Instant};
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use clap::Parser;
@@ -35,9 +37,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         battery_drop_mv,
         chunk_us: chunk,
         peek: peeks,
-        write_ram,
+        edit,
+        rtc,
+        breakpoints,
+        watch,
+        keep_going,
         audio,
     } = options;
+    if peer.is_some() && !(breakpoints.is_empty() && watch.is_empty()) {
+        return Err("link does not support --break or --watch".into());
+    }
     if bus_trace && !cfg!(feature = "trace") {
         return Err("--bus-trace requires cargo build -p hs-cli --features trace".into());
     }
@@ -50,14 +59,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let firmware = fs::read(firmware.ok_or("--firmware is required")?)?;
         let eeprom = fs::read(eeprom.ok_or("--eeprom is required")?)?;
-        let sensor_nv = sensor_nv.map(fs::read).transpose()?;
+        let mut images = Images::new(&firmware, &eeprom)?;
+        images.eeprom_status = status;
+        if let Some(path) = sensor_nv {
+            images.sensor_nonvolatile = fs::read(path)?
+                .try_into()
+                .map_err(|_| "sensor nonvolatile image is not 19 bytes")?;
+        }
         Machine::with_conditions(
-            Images {
-                firmware: &firmware,
-                eeprom: &eeprom,
-                eeprom_status: status,
-                sensor_nonvolatile: sensor_nv.as_deref(),
-            },
+            &images,
             Conditions {
                 supply_millivolts: supply_mv,
                 avcc_override_millivolts: avcc_mv,
@@ -66,19 +76,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
         )?
     };
-    for (at, bytes) in write_ram {
-        m.write_ram(at, &bytes)?;
+    for (domain, offset, bytes) in edit {
+        m.edit(domain, offset, &bytes)?;
     }
+    if let Some((calendar, since_second)) = rtc {
+        m.set_rtc(calendar, since_second)?;
+    }
+    m.set_stops(Stops {
+        breakpoints,
+        watches: watch,
+    });
     let start = m.now();
     let conditions = m.conditions();
-    let status = m.eeprom_status();
+    let initial = m.images();
+    let status = initial.eeprom_status;
     let firmware_hash = m
         .firmware_origin()
         .iter()
         .map(|v| format!("{v:02x}"))
         .collect::<String>();
-    let eeprom_hash = digest::sha256(&m.eeprom());
-    let sensor_hash = digest::sha256(&m.sensor_nonvolatile());
+    let eeprom_hash = digest::sha256(&initial.eeprom[..]);
+    let sensor_hash = digest::sha256(&initial.sensor_nonvolatile);
+    drop(initial);
     println!(
         "firmware_sha256={firmware_hash}\neeprom_sha256={eeprom_hash}\ntime={:?}",
         m.now()
@@ -125,6 +144,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let wall = Instant::now();
     let mut failure = None;
     let mut cursor = changes.partition_point(|input| input.at < m.now());
+    let mut stops = Vec::new();
     if let Some(options) = peer {
         link::run(&mut m, &mut events, &changes, end, &options)?;
     } else {
@@ -142,7 +162,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 stop += 1;
             }
             match m.run_until(to, &changes[cursor..stop], &mut events) {
-                Ok(result) => cursor += result.inputs_consumed,
+                Ok(result) => {
+                    cursor += result.inputs_consumed;
+                    if !matches!(result.reason, StopReason::Horizon | StopReason::Output) {
+                        println!(
+                            "stop={} time={:?}",
+                            output::stop_text(result.reason),
+                            m.now()
+                        );
+                        stops.push((result.reason, m.now()));
+                        if !keep_going {
+                            events.check()?;
+                            break;
+                        }
+                    }
+                }
                 Err(e) => {
                     failure = Some(e);
                     break;
@@ -175,6 +209,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             start,
             requested: end,
             conditions,
+            stops: &stops,
         },
         failure_message.as_deref(),
     );

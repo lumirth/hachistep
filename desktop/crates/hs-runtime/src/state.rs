@@ -40,7 +40,6 @@ pub(crate) struct SavedSession {
     pub motion: Motion,
     pub next_motion: hs_core::Time,
     pub reset_release: Option<hs_core::Time>,
-    pub emitting: bool,
 }
 
 pub(crate) struct PendingSession {
@@ -49,7 +48,6 @@ pub(crate) struct PendingSession {
     pub motion: Motion,
     pub next_motion: hs_core::Time,
     pub reset_release: Option<hs_core::Time>,
-    pub emitting: bool,
 }
 
 impl PendingSession {
@@ -60,7 +58,6 @@ impl PendingSession {
             motion: self.motion,
             next_motion: self.next_motion,
             reset_release: self.reset_release,
-            emitting: self.emitting,
         })
     }
 }
@@ -99,7 +96,6 @@ impl SavedSession {
             motion: self.motion,
             next_motion: self.next_motion,
             reset_release: self.reset_release,
-            emitting: self.emitting,
         })
     }
 }

@@ -133,14 +133,20 @@ Look under `out/link/peer/` for the second device's captures.
 | `--avcc-mv VALUE` | Supply an external ADC-reference fixture. The default follows the board rail. |
 | `--battery-drop-mv VALUE` | Set the effective battery-sense drop. Defaults to 600 mV. |
 | `--peek ADDRESS` | Inspect a hexadecimal address after execution without guest side effects. Repeatable. |
-| `--write-ram ADDRESS:HEX` | Edit RAM before execution, for example `--write-ram f78e:0064`. Repeatable. |
+| `--edit DOMAIN:OFFSET:HEX` | Edit memory before execution, for example `--edit ram:e:0064` for guest address `f78e`. Domains are `ram`, `eeprom`, `eeprom-status`, `sensor-nv`, `lcd-ram` and `lcd-icons`. Repeatable. |
+| `--rtc [WEEKDAY/]HH:MM:SS[.FRACTION]` | Set the RTC before execution, in 24-hour time, weekday 0 to 6 from Sunday. |
+| `--break ADDRESS` | Stop before the instruction at a hexadecimal address. Repeatable. |
+| `--watch START[-END][:r\|w\|rw]` | Stop after a CPU data access in a hexadecimal address range. Repeatable. |
+| `--continue` | Report each stop and keep running to the horizon. |
 | `--chunk-us VALUE` | Bound each host execution call to this many microseconds. |
 
 `eeprom.status` in an output directory contains one binary byte. Supply its numeric
 value with `--status` when starting a new session from exported persistent images.
 Store private images in ignored `inputs/` or pass paths directly.
 
-Reports preserve exact time as raw unsigned 64.64 seconds. The microsecond display
-truncates that value. Before using RAM edits, see the
-[debugging contract](api.md#debugging) for how they interact
-with instructions and writes already in progress.
+Without `--continue`, a run ends at the first stop; `--save-state` then captures
+the device there, and `--load-state` resumes it. The report lists stops with their
+times. Reports preserve exact time as raw unsigned 64.64 seconds. The microsecond
+display truncates that value. Before editing memory, see
+[how edits interact](api.md#inspect-and-change-the-device) with instructions and
+writes already in progress.

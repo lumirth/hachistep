@@ -20,12 +20,7 @@ use std::{error::Error, fs, io::Write};
 fn main() -> Result<(), Box<dyn Error>> {
     let firmware = fs::read("firmware.bin")?;
     let eeprom = fs::read("eeprom.bin")?;
-    let mut machine = Machine::new(Images {
-        firmware: &firmware,
-        eeprom: &eeprom,
-        eeprom_status: 0,
-        sensor_nonvolatile: None,
-    })?;
+    let mut machine = Machine::new(&Images::new(&firmware, &eeprom)?)?;
 
     machine.run_until(Time::from_micros(10_000_000), &[], &mut ())?;
 
@@ -91,16 +86,45 @@ Keep the matching core revision with saved sessions. Also retain your input curs
 and discard queued audio when restoring, so the application resumes at the same
 point as the device. Recreate the audio renderer after restoration.
 
-For a fresh boot with the current persistent data, export the firmware, EEPROM,
-EEPROM status, and sensor calibration instead of restoring a snapshot.
-`sensor_nonvolatile: None` selects `Images::DEFAULT_SENSOR_NONVOLATILE`, so a
-calibration equal to it doesn't need storing.
+A snapshot holds the whole board. What survives removing the battery is smaller:
+`machine.images()` returns the flash, EEPROM, EEPROM status bits and sensor
+calibration, and `Machine::new` boots a walker from them. The EEPROM alone is the
+portable save; the other fields differ from `Images::new` defaults only after the
+firmware reprograms them. The RTC is not among them, since it stops without power.
 
-## Debugging
+## Inspect and change the device
 
-RAM and EEPROM edits happen between execution calls. They leave instructions
-already fetched and writes already buffered intact. EEPROM programming must finish
-before an edit. Your application handles firmware-specific save layouts and checksums.
+Everything below happens between execution calls, at `machine.now()`.
+
+Memory is addressed by `Domain` and an offset from the domain's start: flash, RAM,
+EEPROM, EEPROM status, sensor calibration, LCD RAM and LCD icons. `read` has no
+side effects. `edit` changes storage the way a debugger probe would, without bus
+cycles, events or elapsed time; instructions already fetched keep their values.
+Flash is read-only, and an edit is refused where a nonvolatile write in progress
+would overwrite it. Your application handles firmware-specific save layouts and
+checksums. `peek` reads a guest address as the CPU sees it, without side effects;
+`bus_read` and `bus_write` perform a byte access as the CPU would, with its side
+effects and events.
+
+`inputs()` returns the level of every input, so a frontend can release held
+buttons after restoring without remembering what it pressed. `infrared_emitting()`
+and `buzzer_drive()` return the outputs' current state.
+
+`rtc()` returns the calendar registers and the time since the last second
+boundary. `set_rtc` replaces both, which lets an application catch the firmware up
+on time spent away: setting each hour's last half second and running one second
+lets the firmware's own hourly and daily bookkeeping run.
+
+`set_stops` stops execution before an instruction at a breakpoint, or after an
+instruction whose data access falls in a watched range. The run returns
+`StopReason::Breakpoint` or `StopReason::Watch` with the CPU between instructions;
+running again continues as if it had never stopped. There, or while the CPU
+sleeps, `set_registers` replaces the registers. Stops are host settings: snapshots
+don't carry them, and execution is several times slower while any are set.
+Devices report their own memory changes as events, such as `Event::NvByte`.
+
+Executor counters and positions are in `diagnostic::Internals`. They describe the
+implementation, not the device, and may change in any release.
 
 ## Connect devices
 

@@ -3,6 +3,22 @@
 //! the selected phase in docs/hardware.md#reconfiguration-and-infrared.
 use super::clocks::{Clocks, Tap};
 use crate::{error::Error, time::Time};
+/// The RTC's calendar registers: packed BCD seconds (RSECDR), minutes
+/// (RMINDR) and hours (RHRDR) without their busy bits, the day of week
+/// (RWKDR, 0 to 6 from Sunday) and RTCCR1's PM flag for 12-hour mode. Fields
+/// hold whatever the registers hold, including digits outside BCD.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Calendar {
+    pub seconds: u8,
+    pub minutes: u8,
+    pub hours: u8,
+    pub day_of_week: u8,
+    pub pm: bool,
+}
+/// RTC counts of the 8,192 Hz watch-clock tap in one second.
+pub(crate) const SECOND_TICKS: u16 = 8192;
+/// The calendar update starts here and finishes at the second's end (BSY).
+pub(crate) const BUSY_TICKS: u16 = 7680;
 #[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Rtc {
     pub flags: u8,
@@ -172,6 +188,37 @@ impl Rtc {
             update.flags |= 0x40;
         }
         update
+    }
+    pub fn calendar(&self) -> Calendar {
+        Calendar {
+            seconds: self.data[0] & 0x7f,
+            minutes: self.data[1],
+            hours: self.data[2],
+            day_of_week: self.data[3],
+            pm: self.control1 & 0x20 != 0,
+        }
+    }
+    /// Watch-clock ticks into the current second.
+    pub fn phase(&self) -> u16 {
+        self.phase
+    }
+    /// Replace the calendar and the position within the second, which must
+    /// precede the calendar update. Counting continues from there.
+    pub(crate) fn set_calendar(&mut self, calendar: Calendar, phase: u16) -> Result<(), Error> {
+        let c = calendar;
+        if c.seconds > 0x7f || c.minutes > 0x7f || c.hours > 0x3f || c.day_of_week > 7 {
+            return Err(Error::BadInput("calendar value exceeds its RTC register"));
+        }
+        if phase >= BUSY_TICKS {
+            return Err(Error::BadInput(
+                "the RTC updates its calendar during the last 62.5 ms of each second",
+            ));
+        }
+        self.data = [c.seconds, c.minutes, c.hours, c.day_of_week];
+        self.control1 = (self.control1 & !0x20) | if c.pm { 0x20 } else { 0 };
+        self.phase = phase;
+        self.pending = None;
+        Ok(())
     }
     pub fn set_gate(&mut self, enabled: bool, now: Time, clocks: &Clocks) {
         self.enabled = enabled;

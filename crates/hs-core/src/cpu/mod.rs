@@ -351,6 +351,14 @@ impl Cpu {
     pub fn sleeping(&self) -> bool {
         self.state == State::Sleeping
     }
+    /// No access of the current instruction has completed, or none is begun.
+    pub(crate) fn between_instructions(&self) -> bool {
+        match self.state {
+            State::Boundary | State::Sleeping => true,
+            State::Busy(Work::Instruction) => self.completed.count == 0,
+            State::Busy(_) => false,
+        }
+    }
     /// An admission point: an instruction boundary or SLEEP.
     pub fn boundary(&self) -> bool {
         matches!(self.state, State::Boundary | State::Sleeping)
@@ -367,6 +375,25 @@ impl Cpu {
             State::Busy(Work::Exception { .. }) => "exception-entry",
             State::Busy(Work::Copy { .. }) => "eepmov",
         }
+    }
+    /// Replace the registers between instructions: at a boundary, sleeping,
+    /// or after admission began an instruction that has not accessed the bus.
+    pub(crate) fn set_registers(&mut self, registers: Registers) -> Result<(), Error> {
+        if !self.between_instructions() {
+            return Err(Error::BadInput("the CPU is partway through work"));
+        }
+        if let State::Busy(_) = self.state {
+            // The work restarts from its origin, so the origin takes them.
+            self.origin.pc = registers.pc;
+            self.origin.ccr = registers.ccr;
+            self.instruction_pc = registers.pc;
+        }
+        if registers.pc != self.registers.pc {
+            self.prefetch = Prefetch::NONE;
+            self.origin.prefetch = Prefetch::NONE;
+        }
+        self.registers = registers;
+        Ok(())
     }
     pub(crate) fn direct_transition(&mut self) -> Result<(), Error> {
         if !self.sleeping() {
@@ -517,12 +544,18 @@ impl Cpu {
                 if !bus.proceed() {
                     return Ok(Exit::Fence);
                 }
+                if bus.watched() {
+                    return Ok(Exit::Halt);
+                }
                 self.admit(|| bus.interrupt());
                 bus.instruction_boundary();
                 #[cfg(feature = "trace")]
                 bus.instruction(self.instruction_pc);
                 if self.sleeping() {
                     return Ok(Exit::Sleep);
+                }
+                if self.accepted_vector.is_none() && bus.breakpoint(self.instruction_pc) {
+                    return Ok(Exit::Halt);
                 }
             }
             if let Some(vector) = self.accepted_vector.take() {

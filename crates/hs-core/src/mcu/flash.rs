@@ -4,7 +4,7 @@ use super::{control::Mode, FLASH_SIZE};
 use crate::{
     cpu::Width,
     error::Error,
-    signals::{Event, NvDomain, Output},
+    signals::{Domain, Event, Output},
     time::{Duration, Time, TimeError},
 };
 
@@ -348,8 +348,8 @@ impl Flash {
                             self.generation = Generation::next();
                             let _ = out.event(Event::NvByte {
                                 at: now,
-                                domain: NvDomain::InternalFlash,
-                                address: (address + byte) as u16,
+                                domain: Domain::Flash,
+                                offset: (address + byte) as u16,
                                 value: sensed,
                             });
                         }
@@ -389,21 +389,21 @@ impl Flash {
         if start == end {
             return;
         }
-        let domain = NvDomain::InternalFlash;
+        let domain = Domain::Flash;
         let address = start as u16;
         let length = (end - start) as u16;
         let _ = out.event(if complete {
             Event::NvCommit {
                 at: now,
                 domain,
-                address,
+                offset: address,
                 length,
             }
         } else {
             Event::NvInterrupted {
                 at: now,
                 domain,
-                address,
+                offset: address,
                 length,
             }
         });

@@ -96,6 +96,9 @@ impl Machine {
             self.board.queue_light(inputs, &mut consumed, out.end)?;
             self.queue_cpu(&mut clock, &mut out)?;
             self.advance_cpu(inputs, &mut consumed, &mut clock, &mut out)?;
+            if self.halted() {
+                break;
+            }
             // Inputs served inside the interval are consumed.
             let input = inputs.get(consumed).map(|i| i.at);
             let boundary = self.board.execution_boundary(out.end, input)?;
@@ -115,16 +118,31 @@ impl Machine {
         // later light edges stay with the caller.
         self.board.report_optical_before(self.board.now, &mut out)?;
         consumed -= self.board.mcu.sci.unqueue_light();
+        let halted = self.halted();
+        let hit = self.board.stops.as_mut().and_then(|stops| stops.hit.take());
         Ok(RunResult {
             now: self.board.now,
             inputs_consumed: consumed,
-            reason: if out.stopped {
-                StopReason::Output
-            } else {
-                StopReason::Horizon
+            reason: match hit {
+                Some(reason) if halted => reason,
+                _ if out.stopped => StopReason::Output,
+                // A watched access whose instruction continues past the
+                // horizon stops at its end in the next run.
+                Some(reason) => {
+                    if let Some(stops) = self.board.stops.as_mut() {
+                        stops.hit = Some(reason);
+                    }
+                    StopReason::Horizon
+                }
+                None => StopReason::Horizon,
             },
-            retired: self.cpu.retired,
         })
+    }
+    /// A stop was reached with the CPU between instructions.
+    fn halted(&self) -> bool {
+        self.board.pending.is_none()
+            && self.cpu.between_instructions()
+            && self.board.stops.as_ref().is_some_and(|s| s.hit.is_some())
     }
     /// Offer the stopped CPU its next operation at `now`: wake, sleep, or the
     /// first access of its work, which becomes the pending access.
@@ -188,6 +206,9 @@ impl Machine {
             }
         }
         loop {
+            if board.stops.as_ref().is_some_and(|s| s.hit.is_some()) && cpu.boundary() {
+                return Ok(());
+            }
             let request = match cpu.request(board.mcu.interrupt()) {
                 Ok(request) => request,
                 Err(error) => {
@@ -200,6 +221,12 @@ impl Machine {
             }
             if let Some(vector) = request.exception {
                 board.accept_exception(vector, out)?;
+            } else if request.admission && request.action != Action::Sleep {
+                if let Some(stops) = board.stops.as_mut() {
+                    if stops.breakpoint(cpu.instruction_pc()) {
+                        return Ok(());
+                    }
+                }
             }
             if request.action != Action::Sleep {
                 let (address, width, write) = match request.action {
@@ -321,6 +348,7 @@ impl Machine {
                     }
                 }
                 Ok(Exit::Sleep) => self.queue_cpu(clock, out)?,
+                Ok(Exit::Halt) => return Ok(()),
                 Ok(Exit::Reset) => {
                     self.board.sync_serial(out)?;
                     self.board.reset_mcu(&mut self.cpu, true, out)?;
@@ -367,7 +395,7 @@ impl Board {
     /// Commit one physical owner or flash transaction at `now`, synchronizing
     /// its owners first and settling the board's connections afterwards.
     /// `None` means a watchdog reset replaced the operation; the caller resets.
-    fn transact(
+    pub(super) fn transact(
         &mut self,
         access: Access,
         write: Option<(u16, WriteOrigin)>,
@@ -448,8 +476,8 @@ impl Board {
 }
 
 /// A committed owner or flash transaction.
-struct Transacted {
-    value: u16,
+pub(super) struct Transacted {
+    pub value: u16,
     /// The board's state or connections changed and were settled.
     changed: bool,
     /// The access could make a repetition of the work around it differ:
@@ -758,6 +786,8 @@ struct Execution<'a, 'o> {
     disturbances: u64,
     /// `DirectRun::horizon`, as a CPU clock position.
     horizon: u64,
+    /// Stops are set: accesses are watched and direct work is declined.
+    stops: bool,
 }
 impl<'a, 'o> Execution<'a, 'o> {
     #[allow(clippy::too_many_arguments)]
@@ -775,6 +805,7 @@ impl<'a, 'o> Execution<'a, 'o> {
     ) -> Result<Self, Error> {
         let revision = board.mcu.clocks.revision();
         let input = inputs.get(*consumed).map(|i| i.at);
+        let stops = board.stops.is_some();
         let mut bus = Self {
             board,
             out,
@@ -800,6 +831,7 @@ impl<'a, 'o> Execution<'a, 'o> {
             writes: 0,
             disturbances: 0,
             horizon: u64::MAX,
+            stops,
         };
         bus.observe_board(at)?;
         Ok(bus)
@@ -1021,6 +1053,12 @@ impl<'a, 'o> Execution<'a, 'o> {
         self.window.finish(self.clock)?;
         Ok(self.suspended_lane)
     }
+    #[cold]
+    fn watch(&mut self, address: u16, width: Width, write: bool) {
+        if let Some(stops) = self.board.stops.as_mut() {
+            stops.access(address, width.bytes(), write);
+        }
+    }
     #[cfg(feature = "trace")]
     fn trace(&mut self, address: u16, width: Width, write: bool, value: u16) {
         if let Ok(at) = self.window.at() {
@@ -1065,13 +1103,20 @@ impl Bus for Execution<'_, '_> {
                 self.board.mcu.flash.read_normal(normal, a, width)
             }
             _ => {
-                return self.transaction(Action::Read {
+                let value = self.transaction(Action::Read {
                     address,
                     width,
                     fetch,
-                })
+                })?;
+                if self.stops && !fetch {
+                    self.watch(a, width, false);
+                }
+                return Ok(value);
             }
         };
+        if self.stops && !fetch {
+            self.watch(a, width, false);
+        }
         self.reads = self.reads.wrapping_add(1);
         #[cfg(feature = "trace")]
         self.trace(a, width, false, value);
@@ -1091,14 +1136,16 @@ impl Bus for Execution<'_, '_> {
             address
         };
         if bus::memory_target(a) != Some(Target::Ram) {
-            return self
-                .transaction(Action::Write {
-                    address,
-                    width,
-                    value,
-                    origin,
-                })
-                .map(|_| ());
+            self.transaction(Action::Write {
+                address,
+                width,
+                value,
+                origin,
+            })?;
+            if self.stops {
+                self.watch(a, width, true);
+            }
+            return Ok(());
         }
         if !self.advance(u64::from(bus::MEMORY_STATES))? {
             return Err(Stop::Horizon(Action::Write {
@@ -1110,6 +1157,9 @@ impl Bus for Execution<'_, '_> {
         }
         if self.board.mcu.write_ram(a, width, value) {
             self.disturbances += 1;
+        }
+        if self.stops {
+            self.watch(a, width, true);
         }
         self.writes = self.writes.wrapping_add(1);
         #[cfg(feature = "trace")]
@@ -1171,7 +1221,12 @@ fn repeat(window: &mut CpuWindow, since: &Mark, now: &Mark, horizon: u64) -> u64
 impl IntervalBus for Execution<'_, '_> {
     #[inline(always)]
     fn direct(&mut self, work: impl FnOnce(&mut Memory<'_>, &mut DirectRun)) -> Result<(), Error> {
-        if cfg!(feature = "trace") || self.fenced || self.first_due || self.boundary_pending {
+        if cfg!(feature = "trace")
+            || self.stops
+            || self.fenced
+            || self.first_due
+            || self.boundary_pending
+        {
             return Ok(());
         }
         let Some(normal) = self.normal_flash else {
@@ -1236,6 +1291,14 @@ impl IntervalBus for Execution<'_, '_> {
     }
     fn proceed(&self) -> bool {
         !self.fenced
+    }
+    #[inline(always)]
+    fn watched(&self) -> bool {
+        self.stops && self.board.stops.as_ref().is_some_and(|s| s.hit.is_some())
+    }
+    #[inline(always)]
+    fn breakpoint(&mut self, pc: u16) -> bool {
+        self.stops && self.board.stops.as_mut().is_some_and(|s| s.breakpoint(pc))
     }
     fn interrupt(&self) -> Option<u8> {
         self.interrupt

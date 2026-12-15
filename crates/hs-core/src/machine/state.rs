@@ -117,6 +117,7 @@ impl Saved {
             stats: Statistics::default(),
             shift: Default::default(),
             late_output: LateOutput::default(),
+            stops: Default::default(),
         };
         require(
             m.last_effect <= m.now

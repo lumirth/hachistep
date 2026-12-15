@@ -230,6 +230,12 @@ impl Nt7508 {
     pub fn icons(&self) -> &[u8; 256] {
         &self.icons
     }
+    pub(crate) fn ram_mut(&mut self) -> &mut [u8; 4096] {
+        &mut self.ram
+    }
+    pub(crate) fn icons_mut(&mut self) -> &mut [u8; 256] {
+        &mut self.icons
+    }
     pub fn contrast(&self) -> u8 {
         self.contrast
     }

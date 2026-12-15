@@ -59,17 +59,10 @@ pub fn run(
     end: Time,
     options: &LinkOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let firmware = primary.firmware();
+    let firmware = primary.images().flash;
     let eeprom = fs::read(&options.peer_eeprom)?;
-    let mut peer = Machine::with_conditions(
-        Images {
-            firmware: firmware.as_slice(),
-            eeprom: &eeprom,
-            eeprom_status: 0,
-            sensor_nonvolatile: None,
-        },
-        primary.conditions(),
-    )?;
+    let mut peer =
+        Machine::with_conditions(&Images::new(&firmware[..], &eeprom)?, primary.conditions())?;
     if peer.now() != primary.now() {
         return Err("linked devices must start at time zero".into());
     }
@@ -85,7 +78,7 @@ pub fn run(
         .unwrap_or_default();
     let firmware_hash = digest::sha256(firmware.as_slice());
     let eeprom_hash = digest::sha256(&eeprom);
-    let sensor_hash = digest::sha256(&peer.sensor_nonvolatile());
+    let sensor_hash = digest::sha256(&peer.images().sensor_nonvolatile);
     let input_hash = peer_text.as_ref().map(|s| digest::sha256(s.as_bytes()));
     let delay = Duration::from_micros(options.delay_us);
     let quantum = Duration::from_micros(
@@ -146,6 +139,7 @@ pub fn run(
                 start: Time::ZERO,
                 requested: end,
                 conditions: peer.conditions(),
+                stops: &[],
             },
             None,
         );

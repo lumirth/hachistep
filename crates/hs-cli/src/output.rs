@@ -1,5 +1,5 @@
 use crate::digest::sha256;
-use hs_core::{Event, Machine, Output, Time};
+use hs_core::{diagnostic::Internals, Domain, Event, Machine, Output, StopReason, Time};
 use std::{
     fs,
     io::{self, Write},
@@ -110,6 +110,23 @@ pub struct RunMetadata<'a> {
     pub start: Time,
     pub requested: Time,
     pub conditions: hs_core::Conditions,
+    /// Breakpoints and watches reached, with the time of each stop.
+    pub stops: &'a [(StopReason, Time)],
+}
+pub fn stop_text(reason: StopReason) -> String {
+    match reason {
+        StopReason::Breakpoint { address } => format!("breakpoint:{address:04x}"),
+        StopReason::Watch { address, write } => {
+            format!("{}:{address:04x}", if write { "write" } else { "read" })
+        }
+        StopReason::Horizon | StopReason::Output => "horizon".into(),
+    }
+}
+fn domain(m: &Machine, domain: Domain) -> Vec<u8> {
+    let mut bytes = vec![0; domain.size()];
+    m.read(domain, 0, &mut bytes)
+        .expect("a whole domain is in range");
+    bytes
 }
 pub fn report(
     m: &Machine,
@@ -121,6 +138,8 @@ pub fn report(
     let s = m.statistics();
     let c = metadata.conditions;
     let (serial_tx, serial_rx) = m.ssu_counts();
+    let (calendar, since_second) = m.rtc();
+    let images = m.images();
     let value = serde_json::json!({
         "schema": 2,
         "model": "hachistep-development-0.2",
@@ -165,10 +184,24 @@ pub fn report(
         "bus_reads": s.bus_reads,
         "bus_writes": s.bus_writes,
         "resets": s.resets,
-        "ram_sha256": sha256(m.ram()),
-        "lcd_ram_sha256": sha256(m.lcd_ram()),
-        "eeprom_sha256": sha256(&m.eeprom()),
-        "eeprom_status": m.eeprom_status(),
+        "ram_sha256": sha256(&domain(m, Domain::Ram)),
+        "lcd_ram_sha256": sha256(&domain(m, Domain::LcdRam)),
+        "eeprom_sha256": sha256(&images.eeprom[..]),
+        "eeprom_status": images.eeprom_status,
+        "infrared_emitting": m.infrared_emitting(),
+        "buzzer": format!("{:?}", m.buzzer_drive()),
+        "rtc": {
+            "seconds": calendar.seconds,
+            "minutes": calendar.minutes,
+            "hours": calendar.hours,
+            "day_of_week": calendar.day_of_week,
+            "pm": calendar.pm,
+            "since_second_raw": since_second.raw().to_string(),
+        },
+        "stops": metadata.stops.iter().map(|(reason, at)| serde_json::json!({
+            "stop": stop_text(*reason),
+            "time_raw": at.raw().to_string(),
+        })).collect::<Vec<_>>(),
         "fault": failure,
         "trace_records": e.trace_count,
         "trace_limit": e.trace_limit,
@@ -181,16 +214,12 @@ pub fn report(
 pub fn export(m: &Machine, dir: &Path, report: &str) -> io::Result<()> {
     // Caller creates a new directory before running. Each file is create_new;
     // no existing firmware, EEPROM, status sidecar, or user output is replaced.
-    for (name, data) in [
-        ("flash.bin", m.firmware().as_slice()),
-        ("eeprom.bin", m.eeprom().as_slice()),
-        ("eeprom.status", &[m.eeprom_status()][..]),
-        ("ram.bin", m.ram().as_slice()),
-        ("lcd-ram.bin", m.lcd_ram().as_slice()),
-        ("lcd-icons.bin", m.lcd_icons().as_slice()),
-        ("sensor-nv.bin", m.sensor_nonvolatile().as_slice()),
-    ] {
-        write_new(&dir.join(name), data)?;
+    for d in Domain::ALL {
+        let name = match d {
+            Domain::EepromStatus => "eeprom.status".into(),
+            _ => format!("{}.bin", d.name()),
+        };
+        write_new(&dir.join(name), &domain(m, d))?;
     }
     let saved = m.snapshot().encode().map_err(io::Error::other)?;
     write_new(&dir.join("state.bin"), &saved)?;

@@ -1,5 +1,6 @@
 //! CLI declarations, defaults and help share one definition.
 use clap::{Args, Parser, Subcommand};
+use hs_core::{Calendar, Domain, Duration, Watch};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -93,16 +94,40 @@ pub struct Options {
     /// Side-effect-free final inspection at a hexadecimal address; repeatable.
     #[arg(long, value_parser = address)]
     pub peek: Vec<u16>,
-    /// Edit RAM before execution: hexadecimal ADDRESS:BYTES. Repeatable.
-    #[arg(long, value_parser = ram_write)]
-    pub write_ram: Vec<(u16, Vec<u8>)>,
+    /// Edit memory before execution: DOMAIN:OFFSET:BYTES, offset and bytes in
+    /// hexadecimal. Domains: flash (read-only), ram, eeprom, eeprom-status,
+    /// sensor-nv, lcd-ram, lcd-icons. Repeatable.
+    #[arg(long, value_parser = memory_edit)]
+    pub edit: Vec<(Domain, usize, Vec<u8>)>,
+    /// Set the RTC before execution: [WEEKDAY/]HH:MM:SS[.FRACTION] in
+    /// 24-hour time, weekday 0 (Sunday) to 6.
+    #[arg(long, value_parser = rtc)]
+    pub rtc: Option<(Calendar, Duration)>,
+    /// Stop before the instruction at a hexadecimal address. Repeatable.
+    #[arg(long = "break", value_parser = address)]
+    pub breakpoints: Vec<u16>,
+    /// Stop after a CPU data access in START[-END][:r|w|rw], hexadecimal.
+    /// Repeatable.
+    #[arg(long, value_parser = watch)]
+    pub watch: Vec<Watch>,
+    /// Report each stop and keep running to the horizon.
+    #[arg(long = "continue")]
+    pub keep_going: bool,
     /// Capture mono 48 kHz signed 16-bit audio in a new WAV file.
     #[arg(long)]
     pub audio: Option<PathBuf>,
 }
-fn ram_write(text: &str) -> Result<(u16, Vec<u8>), String> {
-    let (at, hex) = text.split_once(':').ok_or("expected ADDRESS:BYTES")?;
-    let at = address(at).map_err(|e| e.to_string())?;
+fn memory_edit(text: &str) -> Result<(Domain, usize, Vec<u8>), String> {
+    let mut parts = text.splitn(3, ':');
+    let (Some(name), Some(offset), Some(hex)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("expected DOMAIN:OFFSET:BYTES".into());
+    };
+    let domain = Domain::ALL
+        .into_iter()
+        .find(|d| d.name() == name)
+        .ok_or_else(|| format!("unknown domain {name}"))?;
+    let offset =
+        usize::from_str_radix(offset.trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
     if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.is_ascii() {
         return Err("expected nonempty hexadecimal bytes".into());
     }
@@ -110,7 +135,63 @@ fn ram_write(text: &str) -> Result<(u16, Vec<u8>), String> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|e| e.to_string()))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((at, bytes))
+    Ok((domain, offset, bytes))
+}
+fn rtc(text: &str) -> Result<(Calendar, Duration), String> {
+    let (weekday, time) = text.split_once('/').unwrap_or(("0", text));
+    let (whole, fraction) = time.split_once('.').unwrap_or((time, ""));
+    let fields = whole
+        .split(':')
+        .map(|v| v.parse::<u8>().map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let &[hours, minutes, seconds] = fields.as_slice() else {
+        return Err("expected HH:MM:SS".into());
+    };
+    if hours > 23 || minutes > 59 || seconds > 59 {
+        return Err("time out of range".into());
+    }
+    let bcd = |v: u8| ((v / 10) << 4) | (v % 10);
+    let micros = if fraction.is_empty() {
+        0
+    } else if fraction.len() <= 6 && fraction.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{fraction:0<6}")
+            .parse::<u64>()
+            .map_err(|e| e.to_string())?
+    } else {
+        return Err("expected up to six fractional digits".into());
+    };
+    Ok((
+        Calendar {
+            seconds: bcd(seconds),
+            minutes: bcd(minutes),
+            hours: bcd(hours),
+            day_of_week: weekday
+                .parse()
+                .map_err(|e: std::num::ParseIntError| e.to_string())?,
+            pm: false,
+        },
+        Duration::from_micros(micros),
+    ))
+}
+fn watch(text: &str) -> Result<Watch, String> {
+    let (range, access) = text.split_once(':').unwrap_or((text, "rw"));
+    let (start, end) = range.split_once('-').unwrap_or((range, range));
+    let start = address(start).map_err(|e| e.to_string())?;
+    let end = address(end).map_err(|e| e.to_string())?;
+    if end < start {
+        return Err("range ends before it starts".into());
+    }
+    let (reads, writes) = match access {
+        "r" => (true, false),
+        "w" => (false, true),
+        "rw" => (true, true),
+        _ => return Err("access is r, w or rw".into()),
+    };
+    Ok(Watch {
+        addresses: start..=end,
+        reads,
+        writes,
+    })
 }
 fn status(text: &str) -> Result<u8, std::num::ParseIntError> {
     text.strip_prefix("0x")

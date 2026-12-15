@@ -131,12 +131,10 @@ pub(crate) fn start() -> (Files, Receiver<Reply>) {
                                 }
                                 None => (
                                     None,
-                                    Machine::new(hs_core::Images {
-                                        firmware: &firmware,
-                                        eeprom: &[0xff; 65_536],
-                                        eeprom_status: 0,
-                                        sensor_nonvolatile: None,
-                                    })?,
+                                    Machine::new(&hs_core::Images::new(
+                                        &firmware,
+                                        &[0xff; 65_536],
+                                    )?)?,
                                 ),
                             };
                             let path = binding.as_ref().map(|binding| binding.path.clone());

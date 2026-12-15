@@ -91,6 +91,10 @@ pub(crate) trait IntervalBus: Bus {
     fn proceed(&self) -> bool;
     fn interrupt(&self) -> Option<u8>;
     fn instruction_boundary(&mut self);
+    /// A watched access completed in the instruction that just finished.
+    fn watched(&self) -> bool;
+    /// Whether the instruction just admitted at `pc` stops execution.
+    fn breakpoint(&mut self, pc: u16) -> bool;
     /// Exception acceptance protects flash and acknowledges NMI before entry.
     fn accept(&mut self, vector: u8) -> Result<(), Stop>;
     /// Attribute subsequent traced accesses to this instruction.
@@ -145,4 +149,6 @@ pub(crate) enum Exit {
     Fence,
     Sleep,
     Reset,
+    /// A stop: the CPU is between instructions with no access issued.
+    Halt,
 }

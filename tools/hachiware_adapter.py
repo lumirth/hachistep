@@ -10,6 +10,7 @@ from pathlib import Path
 
 from _support import cli_command
 
+RAM_START = 0xF780
 STORAGE = {
     "ram": "ram.bin",
     "eeprom": "eeprom.bin",
@@ -178,7 +179,12 @@ def main() -> int:
     if args.chunk_us:
         command += ["--chunk-us", str(args.chunk_us)]
     for edit in args.write_ram:
-        command += ["--write-ram", edit]
+        # The protocol names a guest address; the CLI edits RAM by offset.
+        address, data = edit.split(":", 1)
+        offset = int(address, 16) - RAM_START
+        if offset < 0:
+            parser.error(f"--write-ram address {address} is outside RAM")
+        command += ["--edit", f"ram:{offset:x}:{data}"]
     if args.history:
         command += ["--trace", str(args.out.resolve() / "events.txt"), "--trace-limit", "2000000"]
     if args.audio:

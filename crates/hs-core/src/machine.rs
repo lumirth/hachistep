@@ -2,6 +2,8 @@
 //!
 //! Retains partial CPU and serial work across caller horizons. Component timing
 //! rules and their evidence are indexed in docs/sources.md.
+mod access;
+pub use access::{Stops, Watch};
 mod execution;
 mod serial;
 mod state;
@@ -32,24 +34,43 @@ enum BoardChange {
     Serial,
 }
 
-/// Persistent images for a new session. Construction validates and copies the
-/// supplied bytes; the resulting machine does not borrow them.
-#[derive(Clone, Copy, Debug)]
-pub struct Images<'a> {
-    /// Raw 49,152-byte H8 internal flash image, including vectors.
-    pub firmware: &'a [u8],
-    /// Raw 65,536-byte external EEPROM array.
-    pub eeprom: &'a [u8],
-    /// Persistent M95512 status bits. Transient WIP/WEL bits are rejected.
+/// Nonvolatile contents of a board: what survives removing the battery, and
+/// what a new session starts from. [`Machine::images`] reads them back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Images {
+    /// H8 internal flash, including vectors: the firmware.
+    pub flash: Box<[u8; crate::mcu::FLASH_SIZE]>,
+    /// External EEPROM array.
+    pub eeprom: Box<[u8; 0x10000]>,
+    /// M95512 status register bits that persist: SRWD, BP1 and BP0.
     pub eeprom_status: u8,
-    /// Optional 19-byte BMA150 nonvolatile image. `None` selects the modeled
-    /// calibrated default. A supplied image loads the sensor's working registers
-    /// as at a cold start; it does not restore an operation in progress.
-    pub sensor_nonvolatile: Option<&'a [u8]>,
+    /// BMA150 nonvolatile image, registers `0x2B..=0x3D`.
+    pub sensor_nonvolatile: [u8; 0x13],
 }
-impl Images<'_> {
-    /// The modeled calibrated BMA150 image that `sensor_nonvolatile: None` selects.
+impl Images {
+    /// The modeled calibrated BMA150 image a new sensor holds.
     pub const DEFAULT_SENSOR_NONVOLATILE: [u8; 0x13] = crate::devices::bma150::NONVOLATILE_DEFAULT;
+    /// Raw 49,152-byte flash and 65,536-byte EEPROM images, with clear status
+    /// bits and the default sensor calibration.
+    pub fn new(flash: &[u8], eeprom: &[u8]) -> Result<Self, Error> {
+        fn sized<const N: usize>(name: &'static str, bytes: &[u8]) -> Result<Box<[u8; N]>, Error> {
+            bytes
+                .to_vec()
+                .into_boxed_slice()
+                .try_into()
+                .map_err(|_| Error::ImageSize {
+                    name,
+                    expected: N,
+                    actual: bytes.len(),
+                })
+        }
+        Ok(Self {
+            flash: sized("firmware", flash)?,
+            eeprom: sized("EEPROM", eeprom)?,
+            eeprom_status: 0,
+            sensor_nonvolatile: Self::DEFAULT_SENSOR_NONVOLATILE,
+        })
+    }
 }
 /// Physical conditions at construction. Use timestamped [`Input`] changes for
 /// conditions that vary during execution.
@@ -81,6 +102,11 @@ pub enum StopReason {
     Horizon,
     /// The output consumer requested control, including at the last instant.
     Output,
+    /// The CPU is about to begin the instruction at a breakpoint.
+    Breakpoint { address: u16 },
+    /// The CPU finished an instruction that made a watched data access.
+    /// `address` is the first byte accessed.
+    Watch { address: u16, write: bool },
 }
 /// Successful bounded execution. Resume with the unconsumed input suffix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,9 +116,6 @@ pub struct RunResult {
     /// Prefix of the supplied timeline consumed by this call.
     pub inputs_consumed: usize,
     pub reason: StopReason,
-    /// Cumulative instructions retired since construction or snapshot restoration,
-    /// excluding incomplete work. Matches [`Machine::retired`].
-    pub retired: u64,
 }
 /// Execution-cost counters. Captures exclude them and restoration resets
 /// them; they do not describe guest-visible state.
@@ -188,6 +211,7 @@ struct Board {
     shift: serial::ShiftCache,
     /// Whether the current run's sink accepts late output (`Output::exact_stops`).
     late_output: LateOutput,
+    stops: access::Stopping,
 }
 /// Host control for one run, not hardware state.
 #[derive(Clone, Copy, Debug, Default)]
@@ -201,26 +225,23 @@ impl Eq for LateOutput {}
 impl Machine {
     /// Start a powered, oscillator-ready device at time zero with default
     /// physical conditions. This starts a new session from persistent images.
-    pub fn new(images: Images<'_>) -> Result<Self, Error> {
+    pub fn new(images: &Images) -> Result<Self, Error> {
         Self::with_conditions(images, Conditions::default())
     }
     /// Start a new session with the supplied physical conditions. Zero supply
     /// starts a discharged board; a later supply input can energize it.
-    pub fn with_conditions(images: Images<'_>, conditions: Conditions) -> Result<Self, Error> {
+    pub fn with_conditions(images: &Images, conditions: Conditions) -> Result<Self, Error> {
         if conditions.avcc_override_millivolts == Some(0) {
             return Err(Error::BadInput("AVCC fixture must be positive"));
         }
-        let mcu = Mcu::new(images.firmware, conditions.clocks)?;
+        let mcu = Mcu::new(&images.flash[..], conditions.clocks)?;
         let mut board = Board {
-            firmware_origin: Sha256::digest(images.firmware).into(),
+            firmware_origin: Sha256::digest(&images.flash[..]).into(),
             now: Time::ZERO,
             last_effect: Time::ZERO,
             mcu,
-            eeprom: M95512::new(images.eeprom, images.eeprom_status)?,
-            sensor: match images.sensor_nonvolatile {
-                Some(bytes) => Bma150::from_nonvolatile(Time::ZERO, bytes)?,
-                None => Bma150::new(Time::ZERO),
-            },
+            eeprom: M95512::new(&images.eeprom[..], images.eeprom_status)?,
+            sensor: Bma150::from_nonvolatile(Time::ZERO, &images.sensor_nonvolatile)?,
             lcd: Nt7508::new(),
             conditions,
             analog_pins: [None; 7],
@@ -244,6 +265,7 @@ impl Machine {
             stats: Statistics::default(),
             shift: Default::default(),
             late_output: LateOutput::default(),
+            stops: Default::default(),
         };
         board
             .sensor
@@ -279,76 +301,13 @@ impl Machine {
     pub fn registers(&self) -> &Registers {
         &self.cpu.registers
     }
-    pub fn instruction_pc(&self) -> u16 {
-        self.cpu.instruction_pc()
-    }
-    /// Executor diagnostic. Exact labels may change; use `sleeping` for control.
-    pub fn phase_name(&self) -> &'static str {
-        self.cpu.phase_name()
-    }
-    pub fn retired(&self) -> u64 {
-        self.cpu.retired
-    }
-    pub fn interrupt_entries(&self) -> u64 {
-        self.cpu.interrupt_entries
-    }
     pub fn sleeping(&self) -> bool {
         self.cpu.sleeping()
     }
-    pub fn statistics(&self) -> Statistics {
-        self.board.stats
-    }
-    pub fn firmware(&self) -> Box<[u8; 49_152]> {
-        self.board.mcu.firmware(self.board.observation_time())
-    }
-    pub fn ram(&self) -> &[u8; 2048] {
-        self.board.mcu.ram()
-    }
-    /// Edit RAM at a guest address while execution is stopped. This advances no
-    /// clocks and leaves fetched instructions and pending CPU accesses intact.
-    /// The complete range must lie in RAM; a rejected edit changes nothing.
-    pub fn write_ram(&mut self, address: u16, bytes: &[u8]) -> Result<(), Error> {
-        self.check_fault()?;
-        let start = address
-            .checked_sub(crate::mcu::RAM_START)
-            .map(usize::from)
-            .ok_or(Error::BadInput("edit address is outside RAM"))?;
-        let end = start
-            .checked_add(bytes.len())
-            .ok_or(Error::BadInput("edit extends beyond RAM"))?;
-        self.board
-            .mcu
-            .ram
-            .get_mut(start..end)
-            .ok_or(Error::BadInput("edit extends beyond RAM"))?
-            .copy_from_slice(bytes);
-        Ok(())
-    }
-    pub fn eeprom(&self) -> [u8; 65_536] {
-        self.board.eeprom.bytes(self.board.now)
-    }
-    /// Edit EEPROM cells directly, without serial traffic, elapsed time or
-    /// persistence events. Programming must finish before editing. Buffered
-    /// serial data survives the edit and may subsequently overwrite these cells.
-    pub fn write_eeprom(&mut self, address: u16, bytes: &[u8]) -> Result<(), Error> {
-        self.check_fault()?;
-        self.board.eeprom.write_bytes(address, bytes)
-    }
-    /// Whether the EEPROM has an unfinished page or status programming cycle.
+    /// Whether the EEPROM has an unfinished page or status programming cycle
+    /// (the M95512 WIP bit).
     pub fn eeprom_busy(&self) -> bool {
         self.board.eeprom.busy()
-    }
-    pub fn eeprom_status(&self) -> u8 {
-        self.board.eeprom.persistent_status(self.board.now)
-    }
-    pub fn sensor_nonvolatile(&self) -> [u8; 0x13] {
-        self.board.sensor.nonvolatile(self.board.now)
-    }
-    pub fn lcd_ram(&self) -> &[u8; 4096] {
-        self.board.lcd.ram()
-    }
-    pub fn lcd_icons(&self) -> &[u8; 256] {
-        self.board.lcd.icons()
     }
     /// Row-major 96x64 pixels, with programmed PWM/FRC drive averaged and scaled
     /// to 0..255. Panel tint and response belong to the frontend.
@@ -375,9 +334,6 @@ impl Machine {
     /// voltage control to its panel response; it is independent of pixel duty.
     pub fn display_contrast(&self) -> u8 {
         self.board.lcd.contrast()
-    }
-    pub fn ssu_counts(&self) -> (u64, u64) {
-        (self.board.mcu.ssu.transmitted, self.board.mcu.ssu.received)
     }
     /// Latched core failure. The session rejects further execution and edits;
     /// restore a healthy checkpoint or construct a new machine to recover.
@@ -415,15 +371,22 @@ impl Machine {
         state.board.mcu.ssu.received = 0;
         state.board.mcu.sci.transmitted = 0;
         state.board.mcu.sci.received = 0;
+        *state.board.stops = None;
         Snapshot { state }
     }
-    /// Atomically restore the same firmware lineage, including all saved NV cells.
+    /// Atomically restore the same firmware lineage, including all saved NV
+    /// cells. Stops stay as set.
     pub fn restore(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
         crate::state::require(
             self.board.firmware_origin == snapshot.state.board.firmware_origin,
             "save state belongs to different firmware",
         )?;
+        let stops = self.board.stops.take().map(|mut stops| {
+            stops.hit = None;
+            stops
+        });
         *self = snapshot.state.clone();
+        *self.board.stops = stops;
         Ok(())
     }
     /// Construct from captured state, including its firmware identity.
@@ -922,6 +885,10 @@ impl Board {
         watchdog: bool,
         out: &mut dyn Output,
     ) -> Result<(), Error> {
+        if let Some(stops) = self.stops.as_mut() {
+            // A watched access stops after its instruction, which reset ends.
+            stops.hit = None;
+        }
         self.mcu.reset(self.now, watchdog, out)?;
         if watchdog {
             self.watchdog_reset = Some(ClockWait::after(
@@ -1367,5 +1334,26 @@ impl Board {
             }
         }
         self.refresh_deadline()
+    }
+}
+
+impl crate::diagnostic::Internals for Machine {
+    fn instruction_pc(&self) -> u16 {
+        self.cpu.instruction_pc()
+    }
+    fn phase_name(&self) -> &'static str {
+        self.cpu.phase_name()
+    }
+    fn retired(&self) -> u64 {
+        self.cpu.retired
+    }
+    fn interrupt_entries(&self) -> u64 {
+        self.cpu.interrupt_entries
+    }
+    fn statistics(&self) -> Statistics {
+        self.board.stats
+    }
+    fn ssu_counts(&self) -> (u64, u64) {
+        (self.board.mcu.ssu.transmitted, self.board.mcu.ssu.received)
     }
 }

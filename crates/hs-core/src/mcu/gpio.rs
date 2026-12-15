@@ -155,6 +155,12 @@ impl Gpio {
         }
         self.clock_output_floating = floating;
     }
+    pub fn buttons(&self) -> Buttons {
+        self.buttons
+    }
+    pub fn digital_levels(&self) -> [Option<bool>; 11] {
+        self.digital_levels
+    }
     pub fn set_buttons(&mut self, buttons: Buttons) {
         self.buttons = buttons;
     }

@@ -296,7 +296,6 @@ struct Session {
     reset_release: Option<Time>,
     keyboard: Buttons,
     gamepads: BTreeMap<usize, Buttons>,
-    applied_buttons: Buttons,
     inputs: VecDeque<TimedInput>,
     paused: bool,
     fast: bool,
@@ -312,7 +311,6 @@ struct Session {
     anchor_time: Time,
     speed_start: (Instant, Time),
     speed: f64,
-    emitting: bool,
     sound: Audio,
     samples: Samples,
     audio_resets: u64,
@@ -335,7 +333,6 @@ impl Session {
             reset_release: None,
             keyboard: Buttons::RELEASED,
             gamepads: BTreeMap::new(),
-            applied_buttons: Buttons::RELEASED,
             inputs: VecDeque::new(),
             paused: false,
             fast: false,
@@ -351,7 +348,6 @@ impl Session {
             anchor_time: now,
             speed_start: (wall, now),
             speed: 0.,
-            emitting: false,
             sound,
             samples,
             audio_resets: 0,
@@ -379,9 +375,20 @@ impl Session {
         self.gamepads.clear();
         self.queue_buttons();
     }
+    /// Buttons as the last queued input leaves them.
+    fn applied_buttons(&self) -> Buttons {
+        self.inputs
+            .iter()
+            .rev()
+            .find_map(|input| match input.input {
+                Input::Buttons(buttons) => Some(buttons),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.machine.inputs().buttons)
+    }
     fn queue_buttons(&mut self) {
         let buttons = self.buttons();
-        if buttons != self.applied_buttons {
+        if buttons != self.applied_buttons() {
             let now = self.machine.now();
             let mut at = self.target().max(now).min(Time::from_raw(
                 now.raw() + hs_core::Duration::from_micros(4000).raw(),
@@ -393,7 +400,6 @@ impl Session {
                 at,
                 input: Input::Buttons(buttons),
             });
-            self.applied_buttons = buttons;
         }
     }
     fn image(&self) -> storage::Persistent {
@@ -490,9 +496,6 @@ impl Session {
                 self.record_activity(edge.at, true);
             }
         }
-        if let Some(edge) = edges.last() {
-            self.emitting = edge.emitting;
-        }
         if let Some(tcp) = &mut self.tcp {
             if tcp.connected() {
                 for edge in &edges {
@@ -563,7 +566,6 @@ impl Session {
             motion: self.motion.clone(),
             next_motion: self.next_motion,
             reset_release: self.reset_release,
-            emitting: self.emitting,
         }
     }
     fn restore(&mut self, saved: PendingSession, rate: u32, linked: bool) -> Result<()> {
@@ -573,7 +575,6 @@ impl Session {
         self.activity.clear();
         self.next_motion = saved.next_motion;
         self.reset_release = saved.reset_release;
-        self.emitting = saved.emitting;
         self.paused = true;
         if linked {
             self.speed_percent = 100;
@@ -583,12 +584,15 @@ impl Session {
         self.inputs.clear();
         self.keyboard = Buttons::RELEASED;
         self.gamepads.clear();
-        self.applied_buttons = Buttons::RELEASED;
-        self.inputs.push_back(TimedInput {
-            at: self.machine.now(),
-            input: Input::Buttons(Buttons::RELEASED),
-        });
-        if !linked {
+        // Release what the saved session held, since no key is down now.
+        let held = self.machine.inputs();
+        if held.buttons != Buttons::RELEASED {
+            self.inputs.push_back(TimedInput {
+                at: self.machine.now(),
+                input: Input::Buttons(Buttons::RELEASED),
+            });
+        }
+        if !linked && held.infrared {
             self.inputs.push_back(TimedInput {
                 at: self.machine.now(),
                 input: Input::InfraredLevel(false),
@@ -1097,7 +1101,7 @@ impl Worker {
         let link = Link::new(
             [id, peer],
             [a.machine.now(), b.machine.now()],
-            [a.emitting, b.emitting],
+            [a.machine.infrared_emitting(), b.machine.infrared_emitting()],
         );
         ensure!(!a.paused && !b.paused, "Resume both players before linking");
         for id in [id, peer] {
@@ -1186,15 +1190,11 @@ impl Worker {
             Reply::FirmwareLoaded { id, firmware, path } => {
                 let result = (|| -> Result<String> {
                     let session = self.sessions.get_mut(&id).context("Player closed")?;
-                    let eeprom = session.machine.eeprom().to_vec();
-                    let status = session.machine.eeprom_status();
-                    let sensor = session.machine.sensor_nonvolatile();
-                    let machine = Machine::new(hs_core::Images {
-                        firmware: &firmware,
-                        eeprom: &eeprom,
-                        eeprom_status: status,
-                        sensor_nonvolatile: Some(&sensor),
-                    })?;
+                    let current = session.machine.images();
+                    let mut images = hs_core::Images::new(&firmware, &current.eeprom[..])?;
+                    images.eeprom_status = current.eeprom_status;
+                    images.sensor_nonvolatile = current.sensor_nonvolatile;
+                    let machine = Machine::new(&images)?;
                     let identity = storage::hash(&firmware)
                         .iter()
                         .map(|b| format!("{b:02x}"))
@@ -1206,7 +1206,6 @@ impl Worker {
                     session.turbo_toggle = false;
                     session.inputs.clear();
                     session.reset_release = None;
-                    session.emitting = false;
                     session.activity.clear();
                     session.motion_samples.clear();
                     session.next_motion = Time::ZERO;

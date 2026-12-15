@@ -60,6 +60,10 @@ impl Power {
             rail - delta
         }
     }
+    /// The fixture drive on RES, if any input has driven it.
+    pub fn reset_drive(&self) -> Option<bool> {
+        self.drive
+    }
     pub fn reset_low(&self, now: Time) -> bool {
         self.voltage(now) * 5 < u64::from(self.rail) * Q * 4 || self.drive == Some(false)
     }

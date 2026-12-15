@@ -26,12 +26,14 @@ pub use devices::nt7508::{LcdDrive, LcdVoltages};
 pub use error::Error;
 pub use mcu::clocks::Frequencies;
 pub use signals::{
-    Acceleration, AnalogPin, Buttons, DigitalPin, Event, Input, NvDomain, Output, Piezo, TimedInput,
+    Acceleration, AnalogPin, Buttons, DigitalPin, Domain, Event, Input, Inputs, Output, Piezo,
+    TimedInput,
 };
 pub use time::{Duration, Time, TimeError};
 
 mod machine;
-pub use machine::{Conditions, Images, Machine, RunResult, Snapshot, Statistics, StopReason};
+pub use machine::{Conditions, Images, Machine, RunResult, Snapshot, StopReason, Stops, Watch};
+pub use mcu::rtc::Calendar;
 
 /// Component-level access for diagnostic runners and hardware experiments.
 ///
@@ -52,5 +54,22 @@ pub mod diagnostic {
     pub mod mcu {
         pub use crate::mcu::*;
     }
+    pub use crate::machine::Statistics;
     pub use crate::time::Clock;
+
+    /// Executor positions and counters. They describe this implementation,
+    /// not the device, and may change in any release.
+    pub trait Internals {
+        /// Address of the instruction the CPU last began.
+        fn instruction_pc(&self) -> u16;
+        /// Executor phase label. Use [`crate::Machine::sleeping`] for control.
+        fn phase_name(&self) -> &'static str;
+        /// Instructions retired since construction or restoration.
+        fn retired(&self) -> u64;
+        /// Exceptions accepted since construction or restoration.
+        fn interrupt_entries(&self) -> u64;
+        fn statistics(&self) -> Statistics;
+        /// SSU frames transmitted and received.
+        fn ssu_counts(&self) -> (u64, u64);
+    }
 }
