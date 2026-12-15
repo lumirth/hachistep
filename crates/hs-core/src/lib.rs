@@ -32,7 +32,9 @@ pub use signals::{
 pub use time::{Duration, Time, TimeError};
 
 mod machine;
-pub use machine::{Conditions, Images, Machine, RunResult, Snapshot, StopReason, Stops, Watch};
+pub use machine::{
+    Conditions, Debugger, Images, Machine, RunResult, Snapshot, StopReason, Stops, Watch,
+};
 pub use mcu::rtc::Calendar;
 
 /// Component-level access for diagnostic runners and hardware experiments.

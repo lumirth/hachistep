@@ -202,22 +202,19 @@ impl Rtc {
     pub fn phase(&self) -> u16 {
         self.phase
     }
-    /// Replace the calendar and the position within the second, which must
-    /// precede the calendar update. Counting continues from there.
+    /// Replace the calendar and the position within its second. In the busy
+    /// interval the update to the next second is latched, as counting there
+    /// would have left it; its flags rise at the second only where RTCCR1
+    /// raises them there. Counting continues from this point.
     pub(crate) fn set_calendar(&mut self, calendar: Calendar, phase: u16) -> Result<(), Error> {
         let c = calendar;
         if c.seconds > 0x7f || c.minutes > 0x7f || c.hours > 0x3f || c.day_of_week > 7 {
             return Err(Error::BadInput("calendar value exceeds its RTC register"));
         }
-        if phase >= BUSY_TICKS {
-            return Err(Error::BadInput(
-                "the RTC updates its calendar during the last 62.5 ms of each second",
-            ));
-        }
         self.data = [c.seconds, c.minutes, c.hours, c.day_of_week];
         self.control1 = (self.control1 & !0x20) | if c.pm { 0x20 } else { 0 };
         self.phase = phase;
-        self.pending = None;
+        self.pending = (phase >= BUSY_TICKS).then(|| self.next_calendar());
         Ok(())
     }
     pub fn set_gate(&mut self, enabled: bool, now: Time, clocks: &Clocks) {

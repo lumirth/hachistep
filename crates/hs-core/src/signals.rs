@@ -25,19 +25,24 @@ pub enum Piezo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Domain {
     /// H8 internal flash at guest address 0. Changes only through flash
-    /// programming, so it cannot be edited.
+    /// programming, so edits are refused.
     Flash,
     /// H8 on-chip RAM at guest address `0xF780`.
     Ram,
-    /// M95512 EEPROM array.
+    /// M95512 EEPROM array. Edits overlapping a page being programmed are
+    /// refused, since its programming would overwrite them.
     Eeprom,
     /// The M95512 status register's nonvolatile bits: SRWD, BP1 and BP0.
+    /// Other bits, and edits during status programming, are refused.
     EepromStatus,
-    /// BMA150 nonvolatile image, registers `0x2B..=0x3D`.
+    /// BMA150 nonvolatile image, registers `0x2B..=0x3D`. The sensor's
+    /// working registers load edits at its next image copy, as after reset.
+    /// Edits during nonvolatile programming are refused.
     SensorNonvolatile,
     /// NT7508 display data RAM, in controller order.
     LcdRam,
-    /// NT7508 icon plane; only DB0 of each byte is stored.
+    /// NT7508 icon plane; only DB0 of each byte is stored, so edits keep
+    /// that bit.
     LcdIcons,
 }
 impl Domain {

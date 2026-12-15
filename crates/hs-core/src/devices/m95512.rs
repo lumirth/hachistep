@@ -97,21 +97,24 @@ impl M95512 {
     /// Project persistent cells without advancing protocol state or committing
     /// a pending operation. The caller owns this ordinary EEPROM-save image.
     pub fn bytes(&self, now: Time) -> [u8; EEPROM_SIZE] {
-        let mut bytes = *self.array;
+        let mut bytes = [0; EEPROM_SIZE];
+        self.read(0, &mut bytes, now);
+        bytes
+    }
+    /// Project the persistent cells from `offset` into `buf`, as [`Self::bytes`].
+    pub fn read(&self, offset: usize, buf: &mut [u8], now: Time) {
+        buf.copy_from_slice(&self.array[offset..offset + buf.len()]);
         if let Programming::Page { cycle, base } = self.programming {
             for index in 0..PAGE_SIZE {
+                let address = usize::from(base) + index;
+                let Some(byte) = address.checked_sub(offset).and_then(|i| buf.get_mut(i)) else {
+                    continue;
+                };
                 if self.written[index / 64] & (1u64 << (index % 64)) != 0 {
-                    let address = base + index as u16;
-                    bytes[usize::from(address)] = cycle.byte(
-                        self.array[usize::from(address)],
-                        self.page[index],
-                        u32::from(address),
-                        now,
-                    );
+                    *byte = cycle.byte(self.array[address], self.page[index], address as u32, now);
                 }
             }
         }
-        bytes
     }
     pub fn persistent_status(&self, now: Time) -> u8 {
         match self.programming {

@@ -89,6 +89,9 @@ impl Mcu {
     pub fn firmware(&self, now: Time) -> Box<[u8; FLASH_SIZE]> {
         self.flash.image(now)
     }
+    pub fn read_flash(&self, offset: usize, buf: &mut [u8], now: Time) {
+        self.flash.read(offset, buf, now);
+    }
     pub fn ram(&self) -> &[u8; RAM_SIZE] {
         &self.ram
     }

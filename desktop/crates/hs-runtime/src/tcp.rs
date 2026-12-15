@@ -1,6 +1,6 @@
 use crate::optical::Edge;
 use anyhow::{ensure, Context, Result};
-use hs_core::{Duration, Input, Time, TimedInput};
+use hs_core::{Duration, Time, TimedInput};
 use std::{
     collections::VecDeque,
     io::{Read, Write},
@@ -14,10 +14,8 @@ use std::{
     time::{Duration as WallDuration, Instant},
 };
 
-// pw IrConfigure: 3.6864 MHz, BRR=0, SEMR=0, SMR=0 gives 115200 baud, 8N1 SIR.
 // Peers send raw bytes: h4lfheart/pocketwalker@86026a0 and Ceravia/melonDS-IR@c5ce161.
-const BIT: u128 = (1u128 << 64) / 115_200;
-const CAPACITY: usize = 4096;
+const CAPACITY: usize = hs_ir::MAX_BURST;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Connection {
@@ -71,11 +69,9 @@ pub(crate) struct Tcp {
     tx: SyncSender<Vec<u8>>,
     rx: Receiver<(Instant, u8)>,
     stop: Arc<AtomicBool>,
-    frame: Option<(Time, u16)>,
+    decoder: hs_ir::Decoder,
+    encoder: hs_ir::Encoder,
     incoming: VecDeque<TimedInput>,
-    receive_end: Time,
-    burst: Vec<u8>,
-    transmit_end: Time,
     maintenance: Option<crate::melonds::Maintenance>,
 }
 
@@ -154,11 +150,9 @@ impl Tcp {
             tx,
             rx,
             stop,
-            frame: None,
+            decoder: hs_ir::Decoder::default(),
+            encoder: hs_ir::Encoder::default(),
             incoming: VecDeque::new(),
-            receive_end: Time::ZERO,
-            burst: Vec::new(),
-            transmit_end: Time::ZERO,
             maintenance,
         }
     }
@@ -180,39 +174,16 @@ impl Tcp {
     }
 
     pub fn emit(&mut self, edge: &Edge) -> Result<()> {
+        // A burst that ended before this edge goes first, on its own.
         self.finish(edge.at)?;
-        if !edge.emitting {
-            return Ok(());
-        }
-        match &mut self.frame {
-            None => self.frame = Some((edge.at, 1)),
-            Some((start, zeros)) => {
-                let cell = (edge.at.raw() - start.raw() + BIT / 2) / BIT;
-                if cell < 10 {
-                    *zeros |= 1 << cell;
-                }
-            }
-        }
-        Ok(())
+        Ok(self.decoder.edge(edge.at, edge.emitting)?)
     }
 
     pub fn finish(&mut self, now: Time) -> Result<()> {
-        if self
-            .frame
-            .is_some_and(|(start, _)| now.raw() >= start.raw() + BIT * 10)
-        {
-            let (start, zeros) = self.frame.take().unwrap();
-            ensure!(zeros & (1 << 9) == 0, "IR waveform is not 115200 baud 8N1");
-            self.burst.push(!(zeros >> 1) as u8);
-            self.transmit_end = Time::from_raw(start.raw() + BIT * 10);
-        }
         // Peers frame bursts by idle time, so keep a guest burst in one socket write.
-        if !self.burst.is_empty()
-            && self.frame.is_none()
-            && (now.raw() >= self.transmit_end.raw() + BIT * 3 || self.burst.len() >= CAPACITY)
-        {
+        if let Some(burst) = self.decoder.burst(now)? {
             self.tx
-                .try_send(std::mem::take(&mut self.burst))
+                .try_send(burst)
                 .context("TCP output queue is full or disconnected")?;
         }
         Ok(())
@@ -241,12 +212,11 @@ impl Tcp {
             let arrived = anchor_time
                 .checked_add(Duration::from_micros(elapsed))
                 .context("IR clock overflow")?;
-            let start = now.max(arrived).max(self.receive_end);
-            self.receive_byte(start, byte)?;
+            self.receive(now.max(arrived), &[byte])?;
         }
         // Local maintenance follows guest time and ordinary optical inputs;
         // debugger waits do not own its scheduling. Real input takes priority.
-        if self.frame.is_none() && self.burst.is_empty() {
+        if !self.decoder.busy() {
             let frame = self
                 .maintenance
                 .as_ref()
@@ -254,43 +224,27 @@ impl Tcp {
                 .filter(|(seen, _)| seen.elapsed() < WallDuration::from_secs(1));
             if let Some((_, bytes)) = frame {
                 let due = self
-                    .receive_end
-                    .max(self.transmit_end)
+                    .encoder
+                    .end()
+                    .max(self.decoder.end())
                     .checked_add(Duration::from_micros(32_000))
                     .context("IR clock overflow")?;
                 if due < end {
-                    for byte in bytes {
-                        self.receive_byte(now.max(due).max(self.receive_end), byte)?;
-                    }
+                    self.receive(now.max(due), &bytes)?;
                     // A burst ends with idle time; a real packet arriving
                     // during maintenance must not join its eight-byte frame.
-                    self.receive_end = self
-                        .receive_end
-                        .checked_add(Duration::from_micros(1000))
-                        .context("IR clock overflow")?;
+                    let quiet = self.encoder.end().checked_add(Duration::from_micros(1000));
+                    self.encoder.hold(quiet.context("IR clock overflow")?);
                 }
             }
         }
         let count = self.incoming.partition_point(|input| input.at < end);
         Ok(self.incoming.drain(..count).collect())
     }
-    fn receive_byte(&mut self, start: Time, byte: u8) -> Result<()> {
-        for cell in 0..9 {
-            if cell == 0 || byte & (1 << (cell - 1)) == 0 {
-                let at = Time::from_raw(start.raw() + BIT * cell);
-                self.incoming.push_back(TimedInput {
-                    at,
-                    input: Input::InfraredLevel(true),
-                });
-                self.incoming.push_back(TimedInput {
-                    at: Time::from_raw(at.raw() + BIT * 3 / 16),
-                    input: Input::InfraredLevel(false),
-                });
-            }
-        }
-        self.receive_end = start
-            .checked_add(Duration::from_raw(BIT * 10))
-            .context("IR clock overflow")?;
+    fn receive(&mut self, at: Time, bytes: &[u8]) -> Result<()> {
+        let mut inputs = Vec::new();
+        self.encoder.bytes(at, bytes, &mut inputs)?;
+        self.incoming.extend(inputs);
         Ok(())
     }
 }

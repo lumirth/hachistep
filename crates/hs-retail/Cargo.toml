@@ -1,0 +1,10 @@
+[package]
+name = "hs-retail"
+description = "Knowledge of the retail Pokewalker firmware for hachistep frontends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hs-core = { path = "../hs-core" }

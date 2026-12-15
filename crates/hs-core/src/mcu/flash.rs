@@ -574,6 +574,15 @@ impl Flash {
         view.settle(now, &mut ());
         view.bytes
     }
+    /// Copy `image` bytes from `offset`, without the copy while no pulse is active.
+    pub fn read(&self, offset: usize, buf: &mut [u8], now: Time) {
+        let range = offset..offset + buf.len();
+        if self.control & (P | E | PV | EV) == 0 {
+            buf.copy_from_slice(&self.bytes[range]);
+        } else {
+            buf.copy_from_slice(&self.image(now)[range]);
+        }
+    }
     pub fn peek(&self, address: u16, now: Time) -> u8 {
         if self.control & (P | E | PV | EV) == 0 {
             return self.bytes[usize::from(address)];

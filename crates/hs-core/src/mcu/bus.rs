@@ -39,10 +39,6 @@ impl Access {
     pub(crate) fn serial_engine(self) -> bool {
         self.target == Target::Ssu
     }
-    /// Whether a register or memory answers at this address.
-    pub fn mapped(self) -> bool {
-        self.target != Target::Unmapped
-    }
     pub fn memory(self) -> bool {
         matches!(self.target, Target::Flash | Target::Ram)
     }

@@ -82,10 +82,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some((calendar, since_second)) = rtc {
         m.set_rtc(calendar, since_second)?;
     }
-    m.set_stops(Stops {
+    let stops = Stops {
         breakpoints,
         watches: watch,
-    });
+    };
+    let debugging = stops != Stops::default();
     let start = m.now();
     let conditions = m.conditions();
     let initial = m.images();
@@ -144,7 +145,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let wall = Instant::now();
     let mut failure = None;
     let mut cursor = changes.partition_point(|input| input.at < m.now());
-    let mut stops = Vec::new();
+    let mut reached = Vec::new();
     if let Some(options) = peer {
         link::run(&mut m, &mut events, &changes, end, &options)?;
     } else {
@@ -161,7 +162,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             while stop < changes.len() && changes[stop].at < to {
                 stop += 1;
             }
-            match m.run_until(to, &changes[cursor..stop], &mut events) {
+            let inputs = &changes[cursor..stop];
+            let run = if debugging {
+                m.debugger().run_until(to, inputs, &mut events, &stops)
+            } else {
+                m.run_until(to, inputs, &mut events)
+            };
+            match run {
                 Ok(result) => {
                     cursor += result.inputs_consumed;
                     if !matches!(result.reason, StopReason::Horizon | StopReason::Output) {
@@ -170,7 +177,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             output::stop_text(result.reason),
                             m.now()
                         );
-                        stops.push((result.reason, m.now()));
+                        reached.push((result.reason, m.now()));
                         if !keep_going {
                             events.check()?;
                             break;
@@ -209,7 +216,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             start,
             requested: end,
             conditions,
-            stops: &stops,
+            stops: &reached,
         },
         failure_message.as_deref(),
     );

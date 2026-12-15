@@ -50,6 +50,15 @@ impl Machine {
         inputs: &[TimedInput],
         out: &mut dyn Output,
     ) -> Result<RunResult, Error> {
+        *self.board.stops = None;
+        self.run(end, inputs, out)
+    }
+    pub(super) fn run(
+        &mut self,
+        end: Time,
+        inputs: &[TimedInput],
+        out: &mut dyn Output,
+    ) -> Result<RunResult, Error> {
         self.check_fault()?;
         self.board.validate_inputs(end, inputs)?;
         let result = self.run_inner(end, inputs, out);
@@ -395,7 +404,7 @@ impl Board {
     /// Commit one physical owner or flash transaction at `now`, synchronizing
     /// its owners first and settling the board's connections afterwards.
     /// `None` means a watchdog reset replaced the operation; the caller resets.
-    pub(super) fn transact(
+    fn transact(
         &mut self,
         access: Access,
         write: Option<(u16, WriteOrigin)>,
@@ -476,8 +485,8 @@ impl Board {
 }
 
 /// A committed owner or flash transaction.
-pub(super) struct Transacted {
-    pub value: u16,
+struct Transacted {
+    value: u16,
     /// The board's state or connections changed and were settled.
     changed: bool,
     /// The access could make a repetition of the work around it differ:

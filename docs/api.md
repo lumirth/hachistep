@@ -86,42 +86,47 @@ Keep the matching core revision with saved sessions. Also retain your input curs
 and discard queued audio when restoring, so the application resumes at the same
 point as the device. Recreate the audio renderer after restoration.
 
-A snapshot holds the whole board. What survives removing the battery is smaller:
-`machine.images()` returns the flash, EEPROM, EEPROM status bits and sensor
-calibration, and `Machine::new` boots a walker from them. The EEPROM alone is the
-portable save; the other fields differ from `Images::new` defaults only after the
-firmware reprograms them. The RTC is not among them, since it stops without power.
+A snapshot holds the whole board, including work in progress such as an EEPROM
+page partway through programming, so it resumes exactly. It belongs to the core
+revision that made it.
+
+`machine.images()` returns what survives removing the battery: the flash, EEPROM,
+EEPROM status bits and sensor calibration. `Machine::new` boots a walker from them,
+as inserting a battery would. The RAM and the RTC are lost, along with anything the
+firmware keeps only there. The other fields differ from `Images::new` defaults only
+after the firmware reprograms them. To carry the RAM and clock of a retail walker
+across core revisions, use `hs_retail::Portable` (see below).
 
 ## Inspect and change the device
 
 Everything below happens between execution calls, at `machine.now()`.
 
 Memory is addressed by `Domain` and an offset from the domain's start: flash, RAM,
-EEPROM, EEPROM status, sensor calibration, LCD RAM and LCD icons. `read` has no
-side effects. `edit` changes storage the way a debugger probe would, without bus
-cycles, events or elapsed time; instructions already fetched keep their values.
-Flash is read-only, and an edit is refused where a nonvolatile write in progress
-would overwrite it. Your application handles firmware-specific save layouts and
-checksums. `peek` reads a guest address as the CPU sees it, without side effects;
-`bus_read` and `bus_write` perform a byte access as the CPU would, with its side
-effects and events.
+EEPROM, EEPROM status, sensor calibration, LCD RAM and LCD icons. `ram`, `lcd_ram`
+and `lcd_icons` borrow their storage directly. `read` copies any range without
+side effects, projecting cells that are being programmed. `edit` changes storage
+the way a debugger probe would, without bus cycles, events or elapsed time;
+instructions already fetched keep their values. Flash is read-only, and an edit is
+refused where a nonvolatile write in progress would overwrite it. `peek` reads a
+guest address as the CPU sees it, without side effects. Firmware-specific layouts
+and checksums belong to your application.
 
 `inputs()` returns the level of every input, so a frontend can release held
 buttons after restoring without remembering what it pressed. `infrared_emitting()`
 and `buzzer_drive()` return the outputs' current state.
 
-`rtc()` returns the calendar registers and the time since the last second
-boundary. `set_rtc` replaces both, which lets an application catch the firmware up
-on time spent away: setting each hour's last half second and running one second
-lets the firmware's own hourly and daily bookkeeping run.
+`rtc()` returns the calendar registers and the time since the last second boundary.
+`set_rtc` sets both as though the RTC had counted there, which is how a clock is
+synchronized; `set_rtc(rtc())` changes nothing. It raises no interrupts for the
+time skipped, so firmware that keeps its own time learns of the change only as the
+RTC counts on.
 
-`set_stops` stops execution before an instruction at a breakpoint, or after an
-instruction whose data access falls in a watched range. The run returns
-`StopReason::Breakpoint` or `StopReason::Watch` with the CPU between instructions;
-running again continues as if it had never stopped. There, or while the CPU
-sleeps, `set_registers` replaces the registers. Stops are host settings: snapshots
-don't carry them, and execution is several times slower while any are set.
-Devices report their own memory changes as events, such as `Event::NvByte`.
+`machine.debugger()` runs with breakpoints and watched accesses, returning
+`StopReason::Breakpoint` or `StopReason::Watch` with the CPU between instructions.
+Running again continues as if it had never stopped. There, or while the CPU sleeps,
+`set_registers` replaces the registers. Stops apply only to the debugger's run, which
+executes several times slower; `run_until` never stops at them. Devices report their
+own memory changes as events, such as `Event::NvByte`.
 
 Executor counters and positions are in `diagnostic::Internals`. They describe the
 implementation, not the device, and may change in any release.
@@ -132,6 +137,54 @@ For infrared connections, schedule each emission as input to its peer before tha
 peer advances past the delivery timestamp. Use exact output stops to regain control
 at an emission.
 The [CLI's link command](cli.md#connect-two-devices) provides a working implementation.
+
+To carry the link as bytes over a network instead, `hs-ir` decodes the walker's
+light into bursts of 115200-baud bytes, ending each burst after three bit times of
+idle line, and encodes received bytes back into light. A burst is the unit peers
+exchange; splitting one across writes breaks the firmware's packet timing.
+
+```rust
+let mut decoder = hs_ir::Decoder::default();
+// From your Output: Event::Infrared { at, emitting } => decoder.edge(at, emitting)?
+if let Some(burst) = decoder.burst(machine.now())? { send(burst) }
+
+let mut encoder = hs_ir::Encoder::default();
+encoder.bytes(machine.now(), &received, &mut pending_inputs)?;
+```
+
+## Keep a retail walker
+
+`hs-retail` knows the retail firmware (SHA-256 `f9e210a3…d15607`) and refuses
+others. It is policy over hs-core's mechanism: a frontend that wants different
+choices can use hs-core alone.
+
+`walk(&machine)` reads the steps, watts, days, clock and seven-day history.
+
+`catch_up(&mut machine, clock, counted, &mut ledger)` brings a resting walker to
+`clock` at once, as the firmware would have counted the time between: hour and day
+rollovers, saves, diary entries, history, watts and the RTC. `counted` holds hourly
+step totals from another counter such as a phone, keyed by hour of the walker's
+clock. The `Ledger` records what the walker already holds for each hour, so steps
+are added once: repeating a catch-up with the same totals changes nothing, a larger
+late total adds only the difference, and steps the walker counted itself are not
+added twice. Call `ledger.observe(&machine)` after foreground runs and keep
+`ledger.encode()` beside the save. Totals older than seven days are dropped.
+
+A walker is at rest when its screen is off, it isn't sampling motion and nothing is
+pending, which is where it spends nearly all of its life. `catch_up` and `Portable`
+refuse a busy walker with `Error::Busy`; `settle` runs it without input until it
+rests.
+
+`Portable::capture(&machine)` keeps the state the firmware holds in RAM and the RTC,
+which `images()` loses, in a form any hachistep version reads. `restore` boots the
+firmware and puts it back, so today's steps and the clock survive an update.
+
+## Use hachistep from other languages
+
+`crates/hs-ffi` builds `libhachistep` with the C interface in
+`crates/hs-ffi/include/hachistep.h`: walkers, input, display, audio, infrared bytes,
+snapshots, portable walkers and catch-up. `crates/hs-ffi/examples/walker.c` uses
+each of them.
 
 Run `cargo doc -p hs-core --no-deps --open` for the API reference, including event
 handling, audio rendering, and physical conditions.

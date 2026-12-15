@@ -106,7 +106,7 @@ pub struct Options {
     /// Stop before the instruction at a hexadecimal address. Repeatable.
     #[arg(long = "break", value_parser = address)]
     pub breakpoints: Vec<u16>,
-    /// Stop after a CPU data access in START[-END][:r|w|rw], hexadecimal.
+    /// Stop after a CPU data access in `START[-END][:r|w|rw]`, hexadecimal.
     /// Repeatable.
     #[arg(long, value_parser = watch)]
     pub watch: Vec<Watch>,

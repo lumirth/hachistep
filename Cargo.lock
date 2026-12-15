@@ -180,6 +180,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "hs-ffi"
+version = "0.7.2"
+dependencies = [
+ "hs-core",
+ "hs-ir",
+ "hs-retail",
+]
+
+[[package]]
+name = "hs-ir"
+version = "0.7.2"
+dependencies = [
+ "hs-core",
+]
+
+[[package]]
+name = "hs-retail"
+version = "0.7.2"
+dependencies = [
+ "hs-core",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

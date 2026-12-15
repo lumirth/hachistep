@@ -1,0 +1,10 @@
+[package]
+name = "hs-ir"
+description = "Infrared bytes for hachistep links: the walker's 115200-baud IrDA SIR signal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hs-core = { path = "../hs-core" }

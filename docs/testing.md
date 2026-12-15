@@ -60,3 +60,19 @@ The [benchmark guide](https://github.com/lumirth/hachiware/blob/main/docs/benchm
 compares individual workload speeds with PocketWalker. Keep the whole table when
 reporting a result, so a gain in one workload doesn't hide a cost in another. The
 behavioral result stays beside each speed. Every command needs a new output directory.
+
+## Check retail catch-up, infrared bytes and the C interface
+
+These run the retail firmware from your own images:
+
+```sh
+cargo run --release -p hs-retail --example rom_check -- firmware.bin save.bin...
+cargo run --release -p hs-ir --example peer_bytes -- firmware.bin save-with-pokemon.bin
+cargo build --release -p hs-ffi
+cc -std=c11 -I crates/hs-ffi/include crates/hs-ffi/examples/walker.c \
+  target/release/libhachistep.a -o walker && ./walker firmware.bin save-with-pokemon.bin
+```
+
+`rom_check` compares instant catch-up and portable walkers with the firmware running
+through the same hours. `peer_bytes` and `walker` carry peer play over bytes. Each
+exits nonzero on a mismatch.

@@ -3046,6 +3046,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hs-ir"
+version = "0.7.2"
+dependencies = [
+ "hs-core",
+]
+
+[[package]]
 name = "hs-runtime"
 version = "0.7.2"
 dependencies = [
@@ -3054,6 +3061,7 @@ dependencies = [
  "cpal",
  "gilrs",
  "hs-core",
+ "hs-ir",
  "sha2 0.10.9",
  "tempfile",
 ]

@@ -3,7 +3,7 @@
 //! Retains partial CPU and serial work across caller horizons. Component timing
 //! rules and their evidence are indexed in docs/sources.md.
 mod access;
-pub use access::{Stops, Watch};
+pub use access::{Debugger, Stops, Watch};
 mod execution;
 mod serial;
 mod state;
@@ -374,19 +374,13 @@ impl Machine {
         *state.board.stops = None;
         Snapshot { state }
     }
-    /// Atomically restore the same firmware lineage, including all saved NV
-    /// cells. Stops stay as set.
+    /// Atomically restore the same firmware lineage, including all saved NV cells.
     pub fn restore(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
         crate::state::require(
             self.board.firmware_origin == snapshot.state.board.firmware_origin,
             "save state belongs to different firmware",
         )?;
-        let stops = self.board.stops.take().map(|mut stops| {
-            stops.hit = None;
-            stops
-        });
         *self = snapshot.state.clone();
-        *self.board.stops = stops;
         Ok(())
     }
     /// Construct from captured state, including its firmware identity.

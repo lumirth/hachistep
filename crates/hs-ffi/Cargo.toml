@@ -1,0 +1,17 @@
+[package]
+name = "hs-ffi"
+description = "C interface to hachistep for native frontends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "hachistep"
+crate-type = ["staticlib", "cdylib", "rlib"]
+doc = false
+
+[dependencies]
+hs-core = { path = "../hs-core" }
+hs-ir = { path = "../hs-ir" }
+hs-retail = { path = "../hs-retail" }
