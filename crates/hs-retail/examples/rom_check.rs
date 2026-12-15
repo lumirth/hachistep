@@ -7,12 +7,14 @@
 //! Each walker rests, then its clock moves to 21:58:20. One copy runs through
 //! 22:00, 23:00 and midnight to 00:38:20, once still and once with four walks;
 //! the other catches up instantly from the hourly steps the first counted.
-//! The EEPROM, walk and RTC must match. The firmware's runtime state may differ
+//! Each runs again with the firmware's seconds counter 37 s behind the RTC,
+//! as merged second interrupts leave it after slow links. The EEPROM, walk and
+//! RTC must match. The firmware's runtime state may differ
 //! only in its scratch pointer, which it resets before each use, and after
 //! walking in what the motion session leaves behind. Both copies must then
 //! agree an hour later, and the counts again must change nothing.
 //!
-//! Then a walker that has walked today is carried as a [`Portable`] into a
+//! Then a walker that has walked today, its counter 37 s behind, is carried as a [`Portable`] into a
 //! freshly booted machine. It must match the original there and two hours
 //! later across midnight, apart from the scratch pointer and up to one RTC
 //! count (1/8192 s) of the new machine's crystal phase. A walk afterwards is
@@ -51,13 +53,15 @@ fn check(images: &Images) -> bool {
     set_clock(&mut m, 21 * 3600 + 58 * 60 + 20, since);
     run_for(&mut m, Duration::seconds(3));
     settle(&mut m, &mut (), Duration::seconds(5)).unwrap();
-    let anchor = m.snapshot();
     let mut ok = true;
-    for walking in [false, true] {
+    for (behind, walking) in [(0, false), (0, true), (37, false), (37, true)] {
         let mut a = Machine::new(images).unwrap();
-        a.restore(&anchor).unwrap();
+        a.restore(&m.snapshot()).unwrap();
+        let counter = u32::from_be_bytes(a.ram()[8..12].try_into().unwrap());
+        a.edit(Domain::Ram, 8, &(counter - behind).to_be_bytes())
+            .unwrap();
         let mut b = Machine::new(images).unwrap();
-        b.restore(&anchor).unwrap();
+        b.restore(&a.snapshot()).unwrap();
         let (start, c0) = (a.now(), clock(&a));
         let day = c0 - c0 % 86_400;
         let t = |h: u32, mi: u32| f64::from(day + h * 3600 + mi * 60);
@@ -122,8 +126,13 @@ fn check(images: &Images) -> bool {
         let pass = matched && idempotent && later;
         ok &= pass;
         println!(
-            "  {}: {} — {:?} from steps {:?}; emulating took {:.2} s, catch-up {:.0} µs{}",
+            "  {}{}: {} — {:?} from steps {:?}; emulating took {:.2} s, catch-up {:.0} µs{}",
             if walking { "walking" } else { "still" },
+            if behind != 0 {
+                format!(", counter {behind} s behind")
+            } else {
+                String::new()
+            },
             if pass { "match" } else { "MISMATCH" },
             result,
             counted.iter().map(|c| c.steps).collect::<Vec<_>>(),
@@ -144,6 +153,11 @@ fn carry(images: &Images) -> bool {
     settle(&mut original, &mut (), Duration::seconds(400)).unwrap();
     let since = original.rtc().1;
     set_clock(&mut original, 23 * 3600 + 30 * 60, since);
+    // A counter behind the RTC must stay behind it by as much.
+    let counter = u32::from_be_bytes(original.ram()[8..12].try_into().unwrap());
+    original
+        .edit(Domain::Ram, 8, &(counter - 37).to_be_bytes())
+        .unwrap();
     walk_for(&mut original, 90);
     settle(&mut original, &mut (), Duration::seconds(300)).unwrap();
     let encoded = Portable::capture(&original).unwrap().encode();
@@ -239,7 +253,7 @@ fn eeprom(m: &Machine) -> Vec<u8> {
     bytes
 }
 fn clock(m: &Machine) -> u32 {
-    u32::from_be_bytes(m.ram()[8..12].try_into().unwrap())
+    walk(m).unwrap().clock
 }
 fn bcd(v: u32) -> u8 {
     (((v / 10) << 4) | (v % 10)) as u8

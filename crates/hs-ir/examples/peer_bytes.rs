@@ -15,13 +15,17 @@ use std::ops::ControlFlow;
 
 const PEER_HISTORY_ID: usize = 0xdc00 + 548 + 8;
 
-struct Light<'a>(&'a mut Decoder, Option<hs_ir::Error>);
+/// Feeds the emitter to a decoder, keeping each burst it completes.
+struct Light<'a>(&'a mut Decoder, Vec<Vec<u8>>, Option<hs_ir::Error>);
 impl Output for Light<'_> {
     fn event(&mut self, event: Event) -> ControlFlow<()> {
         if let Event::Infrared { at, emitting } = event {
-            if let Err(error) = self.0.edge(at, emitting) {
-                self.1 = Some(error);
-                return ControlFlow::Break(());
+            match self.0.edge(at, emitting) {
+                Ok(burst) => self.1.extend(burst),
+                Err(error) => {
+                    self.2 = Some(error);
+                    return ControlFlow::Break(());
+                }
             }
         }
         ControlFlow::Continue(())
@@ -46,6 +50,7 @@ fn main() {
     let mut decoders = [Decoder::default(), Decoder::default()];
     let mut encoders = [Encoder::default(), Encoder::default()];
     let (mut bursts, mut bytes) = (0, 0);
+    let mut sent: [Vec<Vec<u8>>; 2] = Default::default();
     let step = Duration::from_micros(200);
     let end = Time::from_micros(12_000_000);
     let mut now = Time::ZERO;
@@ -55,13 +60,15 @@ fn main() {
             pending[side].sort_by_key(|i| i.at);
             let due = pending[side].partition_point(|i| i.at < next);
             let inputs: Vec<_> = pending[side].drain(..due).collect();
-            let mut light = Light(&mut decoders[side], None);
+            let mut light = Light(&mut decoders[side], Vec::new(), None);
             let result = machines[side].run_until(next, &inputs, &mut light).unwrap();
-            assert!(light.1.is_none(), "{:?}", light.1);
+            assert!(light.2.is_none(), "{:?}", light.2);
+            sent[side] = light.1;
             pending[side].splice(0..0, inputs[result.inputs_consumed..].iter().copied());
         }
         for side in 0..2 {
-            if let Some(burst) = decoders[side].burst(next).unwrap() {
+            sent[side].extend(decoders[side].burst(next).unwrap());
+            for burst in std::mem::take(&mut sent[side]) {
                 bursts += 1;
                 bytes += burst.len();
                 encoders[1 - side]

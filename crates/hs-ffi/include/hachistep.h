@@ -89,6 +89,9 @@ int32_t hs_run_until(HsWalker *walker, uint64_t end_us);
 /* Row-major 96x64 shades from 0 (clear) to 255 (darkest). */
 int32_t hs_display(const HsWalker *walker, uint8_t *pixels);
 bool hs_display_on(const HsWalker *walker);
+/* The LCD's electronic-volume setting, 0..63, set by the firmware's contrast
+ * option. Map it to your panel's darkness; hs_display already shows duty. */
+uint8_t hs_display_contrast(const HsWalker *walker);
 /* Render the buzzer from now on; hs_audio_take returns up to cap samples.
  * Up to one second waits; older samples are dropped. */
 int32_t hs_audio_start(HsWalker *walker, uint32_t sample_rate);

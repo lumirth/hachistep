@@ -43,11 +43,12 @@ pub struct Decoder {
     end: Time,
 }
 impl Decoder {
-    /// Take one emitter edge. Edges arrive in time order.
-    pub fn edge(&mut self, at: Time, emitting: bool) -> Result<(), Error> {
-        self.settle(at)?;
+    /// Take one emitter edge. Edges arrive in time order. Returns the burst
+    /// that was complete before this edge, so a burst never runs into the next.
+    pub fn edge(&mut self, at: Time, emitting: bool) -> Result<Option<Vec<u8>>, Error> {
+        let done = self.burst(at)?;
         if !emitting {
-            return Ok(());
+            return Ok(done);
         }
         match &mut self.frame {
             None => self.frame = Some((at, 1)),
@@ -58,7 +59,7 @@ impl Decoder {
                 }
             }
         }
-        Ok(())
+        Ok(done)
     }
     /// The burst complete by `now`, once the line has stayed idle long enough
     /// or [`MAX_BURST`] bytes have arrived.

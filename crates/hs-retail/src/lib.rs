@@ -60,9 +60,10 @@ impl std::error::Error for Error {}
 /// The walk as the firmware holds it now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Walk {
-    /// The walker's clock in seconds. The console sets it on each connection;
-    /// its remainder modulo 86,400 is the time of day, and its hour is
-    /// `clock / 3600`.
+    /// The walker's clock in seconds, at the time of day its RTC shows. The
+    /// console sets it on each connection; its remainder modulo 86,400 is the
+    /// time of day, and its hour is `clock / 3600`. The firmware's own seconds
+    /// counter can fall behind this and is kept behind by the same amount.
     pub clock: u32,
     pub total_steps: u32,
     pub today_steps: u32,
@@ -87,7 +88,7 @@ pub fn walk(machine: &Machine) -> Result<Walk, Error> {
     machine.read(Domain::Eeprom, eeprom::HISTORY, &mut history)?;
     let flags = state.byte(ram::FLAGS);
     Ok(Walk {
-        clock: state.clock(),
+        clock: state.time(),
         total_steps: state.u32(save::TOTAL_STEPS),
         today_steps: state.u32(ram::DAILY_STEPS),
         hour_steps: state.u16(ram::HOUR_STEPS),
@@ -122,7 +123,7 @@ impl Ledger {
     pub fn observe(&mut self, machine: &Machine) -> Result<(), Error> {
         identify(machine)?;
         let state = State::read(machine)?;
-        self.hold(state.clock() / 3600, u32::from(state.u16(ram::HOUR_STEPS)));
+        self.hold(state.time() / 3600, u32::from(state.u16(ram::HOUR_STEPS)));
         Ok(())
     }
     /// Steps recorded for `hour`.
@@ -170,7 +171,7 @@ pub struct CatchUp {
 
 /// Whether the walker rests: asleep between its once-a-second samples with its
 /// display off, no infrared session, saves or clock updates under way, and its
-/// clock in step with the RTC. A walker left alone gets there within about
+/// view of the RTC current. A walker left alone gets there within about
 /// 90 seconds of its last input or motion.
 pub fn at_rest(machine: &Machine) -> Result<(), Error> {
     identify(machine)?;
@@ -218,7 +219,8 @@ pub fn catch_up(
     identify(machine)?;
     let rest = Rest::read(machine)?;
     let mut walker = Walker::read(machine, rest.state)?;
-    let start = walker.state.clock();
+    let start = walker.state.time();
+    let drift = walker.state.drift();
     if clock < start {
         return Err(Error::Past);
     }
@@ -254,13 +256,17 @@ pub fn catch_up(
             break;
         }
         let boundary = (hour + 1) * 3600;
-        walker.state.set_u32(save::RTC_SECONDS, boundary);
+        walker
+            .state
+            .set_u32(save::RTC_SECONDS, boundary.wrapping_add(drift));
         walker.minutes(boundary / 60 - minute);
         minute = boundary / 60;
         result.hours += 1;
         result.days += u32::from(walker.hour(boundary));
     }
-    walker.state.set_u32(save::RTC_SECONDS, clock);
+    walker
+        .state
+        .set_u32(save::RTC_SECONDS, clock.wrapping_add(drift));
     walker.minutes(clock / 60 - minute);
     // A resting walker takes one motion sample each second.
     let sample = u32::from(walker.state.byte(ram::SAMPLE_INDEX)) + (clock - start);
@@ -325,8 +331,24 @@ impl State {
     fn set_u32(&mut self, at: usize, value: u32) {
         self.0[at..at + 4].copy_from_slice(&value.to_be_bytes());
     }
-    fn clock(&self) -> u32 {
-        self.u32(save::RTC_SECONDS)
+    /// The walker's time: its seconds counter, moved to the time of day the
+    /// firmware last read from the RTC. Hours and days follow the RTC.
+    fn time(&self) -> u32 {
+        self.u32(save::RTC_SECONDS).wrapping_sub(self.drift())
+    }
+    /// How far the seconds counter runs ahead of the RTC, within half a day.
+    /// The counter loses a second whenever two RTC second interrupts merge
+    /// while the firmware masks interrupts, as it does through a slow link.
+    fn drift(&self) -> u32 {
+        let digits = |bcd: u8| u32::from(bcd >> 4) * 10 + u32::from(bcd & 15);
+        let shadow = &self.0[ram::TIME..ram::TIME + 3];
+        let rtc = digits(shadow[2]) * 3600 + digits(shadow[1]) * 60 + digits(shadow[0]);
+        let ahead = (self.u32(save::RTC_SECONDS) % 86_400 + 86_400 - rtc) % 86_400;
+        if ahead > 43_200 {
+            ahead.wrapping_sub(86_400)
+        } else {
+            ahead
+        }
     }
 }
 
@@ -367,11 +389,9 @@ impl Rest {
         if since_second >= Duration::from_micros(937_500) {
             return busy("the RTC is updating its calendar");
         }
-        let time = time_of_day(state.clock());
-        if (calendar.seconds, calendar.minutes, calendar.hours)
-            != (time.seconds, time.minutes, time.hours)
-        {
-            return busy("the walker's clock and the RTC disagree");
+        let shadow = &state.0[ram::TIME..ram::TIME + 3];
+        if shadow != [calendar.seconds, calendar.minutes, calendar.hours] {
+            return busy("the firmware has not read the RTC's time");
         }
         Ok(Self {
             state,

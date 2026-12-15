@@ -13,8 +13,8 @@ const RTC_TICKS: u32 = 8192;
 /// Runtime fields the battery keeps that booting would not restore, as
 /// ranges of `g_state`: the live save, today's and this hour's steps, the
 /// social interval, the day's rollover hour, motion sampling and step pacing, and
-/// the PRNG. Restore takes them from a portable walker; the clock comes with
-/// the save.
+/// the PRNG. Restore takes them from a portable walker; the seconds counter
+/// comes with the save, and the RTC from the time shadow.
 const CARRIED: [core::ops::Range<usize>; 6] = [
     0..24,
     ram::DAILY_STEPS..ram::TIME,
@@ -81,8 +81,7 @@ impl Portable {
         }
         state[ram::EVENTS] =
             state[ram::EVENTS] & !CARRIED_EVENTS | self.state[ram::EVENTS] & CARRIED_EVENTS;
-        let clock = u32::from_be_bytes(self.state[8..12].try_into().expect("four bytes"));
-        let time = time_of_day(clock);
+        let time = time_of_day(crate::State(self.state).time());
         state[ram::TIME..ram::TIME + 3].copy_from_slice(&[time.seconds, time.minutes, time.hours]);
         machine.edit(Domain::Ram, 0, &state)?;
         let since = Duration::from_raw((u128::from(self.rtc_ticks) << 64) / u128::from(RTC_TICKS));

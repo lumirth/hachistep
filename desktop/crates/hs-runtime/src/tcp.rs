@@ -174,14 +174,18 @@ impl Tcp {
     }
 
     pub fn emit(&mut self, edge: &Edge) -> Result<()> {
-        // A burst that ended before this edge goes first, on its own.
-        self.finish(edge.at)?;
-        Ok(self.decoder.edge(edge.at, edge.emitting)?)
+        let burst = self.decoder.edge(edge.at, edge.emitting)?;
+        self.send(burst)
     }
 
     pub fn finish(&mut self, now: Time) -> Result<()> {
-        // Peers frame bursts by idle time, so keep a guest burst in one socket write.
-        if let Some(burst) = self.decoder.burst(now)? {
+        let burst = self.decoder.burst(now)?;
+        self.send(burst)
+    }
+
+    /// Peers frame bursts by idle time, so a burst goes out in one socket write.
+    fn send(&mut self, burst: Option<Vec<u8>>) -> Result<()> {
+        if let Some(burst) = burst {
             self.tx
                 .try_send(burst)
                 .context("TCP output queue is full or disconnected")?;

@@ -97,7 +97,7 @@ int main(int argc, char **argv) {
   uint8_t burst[4096];
   size_t bytes = 0, samples = 0;
   int16_t pcm[4800];
-  for (uint64_t t = 200; t <= 12000000; t += 200) {
+  for (uint64_t t = 16000; t <= 12000000; t += 16000) { /* 60 Hz frames */
     for (int i = 0; i < 2; i++) check(hs_run_until(w[i], t), "run");
     for (int i = 0; i < 2; i++) {
       size_t n;
@@ -109,9 +109,9 @@ int main(int argc, char **argv) {
     samples += hs_audio_take(w[0], pcm, 4800);
   }
   bool played = recorded(w[0], ids[1]) && recorded(w[1], ids[0]);
-  printf("peer play: %s, %zu bytes, %zu audio samples, saved %d\n",
+  printf("peer play: %s, %zu bytes, %zu audio samples, saved %d, contrast %u\n",
          played ? "each walker recorded the other" : "FAILED", bytes, samples,
-         hs_saved(w[0]));
+         hs_saved(w[0]), hs_display_contrast(w[0]));
 
   HsWalker *a = w[0];
   check(hs_settle(a, 400000), "settle");

@@ -121,6 +121,7 @@ impl HsWalker {
     fn run(&mut self, end: Time) -> Result<(), Failure> {
         let mut sink = Sink {
             decoder: &mut self.decoder,
+            bursts: &mut self.bursts,
             audio: self.audio.as_mut(),
             samples: &mut self.samples,
             saved: &mut self.saved,
@@ -158,6 +159,7 @@ fn keep(samples: &mut VecDeque<i16>, chunk: &[i16], cap: usize) {
 
 struct Sink<'a> {
     decoder: &'a mut Decoder,
+    bursts: &'a mut VecDeque<Vec<u8>>,
     audio: Option<&'a mut Audio>,
     samples: &'a mut VecDeque<i16>,
     saved: &'a mut bool,
@@ -166,9 +168,13 @@ struct Sink<'a> {
 impl Output for Sink<'_> {
     fn event(&mut self, event: Event) -> ControlFlow<()> {
         let result = match event {
-            Event::Infrared { at, emitting } => {
-                self.decoder.edge(at, emitting).map_err(|e| e.to_string())
-            }
+            Event::Infrared { at, emitting } => match self.decoder.edge(at, emitting) {
+                Ok(burst) => {
+                    self.bursts.extend(burst);
+                    Ok(())
+                }
+                Err(error) => Err(error.to_string()),
+            },
             Event::NvCommit {
                 domain: Domain::Eeprom,
                 ..
@@ -326,6 +332,12 @@ pub unsafe extern "C" fn hs_display(walker: *const HsWalker, pixels: *mut u8) ->
         walker.machine.display(pixels);
         Ok(())
     })
+}
+
+/// The LCD's electronic-volume setting, 0..63, which the panel's darkness follows.
+#[no_mangle]
+pub unsafe extern "C" fn hs_display_contrast(walker: *const HsWalker) -> u8 {
+    unsafe { walker.as_ref() }.map_or(0, |w| w.machine.display_contrast())
 }
 
 #[no_mangle]
