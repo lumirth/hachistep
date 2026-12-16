@@ -1522,6 +1522,7 @@ impl Sci {
             .ok_or(Error::Corrupt("invalid SCI3 activity"))?
             .format;
         let (value, position, parity, error) = (r.u8()?, r.u8()? as i8, r.flag()?, r.u8()?);
+        crate::state::require(error & !0x18 == 0, "invalid SCI3 activity")?;
         let next = offset(&mut r)?;
         self.rx = receiving.then_some(Rx {
             format,

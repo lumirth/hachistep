@@ -36,8 +36,8 @@ class Corrupt(Exception):
 #   ("rec", fields, post)      fields: [(name, type, check)], post(values) -> [problem]
 #   ("arr", count, type)
 # A check is None, ("flag",), ("range", lo, hi), ("set", values), ("mask", m).
-# Range, flag and set violations make the file corrupt; bits outside a documented
-# mask only warn, because the specification names the bits but states no range.
+# Range, flag and set violations, and bits outside a documented mask, make the
+# file corrupt: the specification reserves unnamed bits as 0.
 
 def u(n): return ("u", n)
 def i(n): return ("i", n)
@@ -324,7 +324,7 @@ def validate(t, v, path, errors, warnings, check=None):
         elif c == "set" and v not in check[1]:
             errors.append(f"{path} = {v}, not one of {check[1]}")
         elif c == "mask" and v & ~check[1]:
-            warnings.append(f"{path} = {v:#x} sets undocumented bits (documented {check[1]:#x})")
+            errors.append(f"{path} = {v:#x} sets reserved bits (named {check[1]:#x})")
     if t[0] == "rec":
         for name, ft, fc in t[1]:
             validate(ft, v[name], f"{path}.{name}", errors, warnings, fc)

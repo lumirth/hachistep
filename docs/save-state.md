@@ -65,8 +65,10 @@ last chunk is `SUM `, 32 bytes: the SHA-256 of every byte before its tag. A file
 whose sum is missing or differs, or that continues past it, is corrupt.
 
 A field with no stated width is one byte. Flags, and fields described as "1 if"
-or "1 while", are 0 or 1. Bits a field doesn't name are written as 0 and ignored
-on reading, and a field given as 0 is reserved and must be 0. Times without a
+or "1 while", are 0 or 1. Bits a field doesn't name, and fields given as 0, are
+reserved: a writer writes 0, and a reader judges any other value corrupt. A
+later version gives reserved bits meaning only with a new format version or
+chunk. Times without a
 unit are in 2⁻⁶⁴ s.
 
 The case of a tag's first byte says what a reader that doesn't know it does:

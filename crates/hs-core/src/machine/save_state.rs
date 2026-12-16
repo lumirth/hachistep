@@ -621,6 +621,7 @@ impl Machine {
         };
         let eepr = chunks.get(EEPR);
         let sens = chunks.get(SENS);
+        require(eepr[0x10000] & !0x8c == 0, "invalid EEPROM status")?;
         let mut images = Images::new(flash, &eepr[..0x10000])?;
         images.eeprom_status = eepr[0x10000];
         images
