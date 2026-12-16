@@ -258,19 +258,16 @@ int main(int argc, char **argv) {
   check(hs_walk(a->machine, &after), "walk");
   check(hs_catch_up(a->machine, target, NULL, 0, &none), "catch up again");
   check(hs_walk(a->machine, &again), "walk");
-  HsBytes checkpoint;
-  check(hs_checkpoint(a->machine, &checkpoint), "checkpoint");
-  HsMachine *restored;
-  check(hs_machine_restore(checkpoint.data, checkpoint.len, &restored), "restore");
-  HsWalk restored_walk;
-  check(hs_walk(restored, &restored_walk), "walk");
-  hs_bytes_free(checkpoint);
-  hs_machine_free(restored);
+  HsMachine *copy;
+  check(hs_machine_clone(a->machine, &copy), "clone");
+  HsWalk copy_walk;
+  check(hs_walk(copy, &copy_walk), "walk");
+  hs_machine_free(copy);
   printf("caught up %u hours, %u days, %u steps: %u total, %u watts, history %u %u %u\n",
          result.hours, result.days, result.steps, after.total_steps, after.watts,
          after.history[0], after.history[1], after.history[2]);
   bool caught_up = result.steps == 5598 && none.steps == 0 && same_walk(&after, &again) &&
-                   same_walk(&after, &restored_walk);
+                   same_walk(&after, &copy_walk);
   close_frontend(a);
   free(firmware);
   free(source);

@@ -3,9 +3,8 @@
 //! hs-retail; the frontend owns its inputs, events, audio and links.
 #![allow(clippy::missing_safety_doc)]
 use hs_core::{
-    Acceleration, Audio, Buttons, Calendar, Checkpoint, Domain, Duration, Error, Event, Images,
-    Input, Machine, Output, Piezo, RunResult, SaveOptions, SaveStateInfo, StopReason, Time,
-    TimedInput, WallClock,
+    Acceleration, Audio, Buttons, Calendar, Domain, Duration, Error, Event, Images, Input, Machine,
+    Output, Piezo, RunResult, SaveOptions, SaveStateInfo, StopReason, Time, TimedInput, WallClock,
 };
 use hs_ir::{Decoder, Encoder};
 use hs_retail::HourSteps;
@@ -186,14 +185,13 @@ pub unsafe extern "C" fn hs_machine_load(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hs_machine_restore(
-    checkpoint: *const u8,
-    len: usize,
+pub unsafe extern "C" fn hs_machine_clone(
+    machine: *const HsMachine,
     out: *mut *mut HsMachine,
 ) -> i32 {
     guard(|| {
-        let checkpoint = Checkpoint::decode(unsafe { bytes(checkpoint, len)? })?;
-        new_handle(HsMachine(Machine::from_checkpoint(&checkpoint)), out)
+        let machine = unsafe { shared(machine)? };
+        new_handle(HsMachine(machine.0.clone()), out)
     })
 }
 
@@ -438,7 +436,7 @@ pub unsafe extern "C" fn hs_run_until(
     })
 }
 
-// Save states and checkpoints.
+// Save states.
 
 #[repr(C)]
 pub struct HsSaveOptions {
@@ -537,14 +535,6 @@ pub unsafe extern "C" fn hs_save_state_inspect(
             utc_offset_minutes: info.wall.map_or(0, |w| w.utc_offset_minutes),
         };
         unsafe { store(out, info) }
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_checkpoint(machine: *const HsMachine, out: *mut HsBytes) -> i32 {
-    guard(|| {
-        let machine = unsafe { shared(machine)? };
-        unsafe { store(out, HsBytes::from(machine.0.checkpoint().encode()?)) }
     })
 }
 

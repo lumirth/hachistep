@@ -165,8 +165,9 @@ int32_t hs_machine_new(const uint8_t *firmware, size_t firmware_len,
 /* Load a save state. firmware may be NULL when the state holds its flash. */
 int32_t hs_machine_load(const uint8_t *state, size_t len, const uint8_t *firmware,
                         size_t firmware_len, HsMachine **out);
-/* Resume from hs_checkpoint bytes made by the same hachistep revision. */
-int32_t hs_machine_restore(const uint8_t *checkpoint, size_t len, HsMachine **out);
+/* An independent copy of a walker at this instant, work in progress included,
+ * for undo or lookahead. Persist walkers as save states instead. */
+int32_t hs_machine_clone(const HsMachine *machine, HsMachine **out);
 void hs_machine_free(HsMachine *machine);
 uint64_t hs_now_ns(const HsMachine *machine);
 
@@ -188,8 +189,6 @@ int32_t hs_run_to_save_state(HsMachine *machine, uint64_t end_ns,
                              const HsSaveOptions *options, HsRunResult *result,
                              HsBytes *out);
 int32_t hs_save_state_inspect(const uint8_t *state, size_t len, HsSaveStateInfo *out);
-/* hachistep's whole internal state, for undo within one revision. */
-int32_t hs_checkpoint(const HsMachine *machine, HsBytes *out);
 
 int32_t hs_read(const HsMachine *machine, uint32_t domain, size_t offset,
                 uint8_t *buf, size_t len);

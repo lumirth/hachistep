@@ -207,7 +207,7 @@ walker with `Error::Busy`; run it on and try again.
 
 `crates/hs-ffi` builds `libhachistep` with the C interface in
 `crates/hs-ffi/include/hachistep.h`: walkers, input, display, audio, infrared bytes,
-save states, checkpoints and catch-up. `crates/hs-ffi/examples/walker.c` uses
+save states, copies and catch-up. `crates/hs-ffi/examples/walker.c` uses
 each of them.
 
 Run `cargo doc -p hs-core --no-deps --open` for the API reference, including event
