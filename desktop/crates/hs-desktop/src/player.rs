@@ -86,6 +86,20 @@ fn title(source: &Source) -> Option<String> {
     }
 }
 
+/// A state without some of its model refinements continues compatibly.
+const COMPATIBLE: &str =
+    "Loaded without some of its timing detail; the walker may run slightly differently from where it was saved";
+
+struct Pending {
+    player: Player,
+    firmware: Option<PathBuf>,
+    title: Option<String>,
+    /// The document it opens, so another open of it comes here.
+    document: Option<PathBuf>,
+    /// The recovery snapshot it reopens.
+    recovered: Option<PathBuf>,
+}
+
 pub(crate) struct PlayerView {
     entity_id: EntityId,
     player: Player,
@@ -105,7 +119,8 @@ pub(crate) struct PlayerView {
     walk_held: Option<bool>,
     notice: Option<(String, Instant, bool)>,
     /// A walker being opened, with its firmware and title.
-    pending: Option<(Player, Option<PathBuf>, Option<String>)>,
+    /// A walker opening to replace this one.
+    pending: Option<Pending>,
     focus: FocusHandle,
     buttons: Buttons,
     scale: u8,
@@ -269,12 +284,17 @@ impl PlayerView {
                 .map_or(self.status, |(status, _, _)| status);
             self.layout(status, margin, window);
         }
-        if let Some((player, _, _)) = &self.pending {
+        if let Some(Pending { player, .. }) = &self.pending {
             let view = player.presentation();
             if view.ready
                 && (!self.presentation.ready || !self.player.presentation().is_connection_active())
             {
-                let (player, firmware, title) = self.pending.take().unwrap();
+                let Pending {
+                    player,
+                    firmware,
+                    title,
+                    ..
+                } = self.pending.take().unwrap();
                 self.player.send(Command::Close {
                     save: false,
                     keep: false,
@@ -296,6 +316,9 @@ impl PlayerView {
                 if let Some(behind) = view.behind {
                     self.offer_catch_up(behind, window, cx);
                 }
+                if view.compatible {
+                    self.notify(COMPATIBLE.into(), false, cx);
+                }
                 let mapping = cx
                     .global::<Desktop>()
                     .preferences
@@ -315,8 +338,11 @@ impl PlayerView {
                     save: false,
                     keep: false,
                 });
-                self.pending = None;
-                self.error = Some(error);
+                let pending = self.pending.take().unwrap();
+                match pending.recovered {
+                    Some(path) => self.offer_salvage(path, pending.document, error, window, cx),
+                    None => self.error = Some(error),
+                }
             }
         }
         let presentation = self.player.presentation();
@@ -390,7 +416,8 @@ impl PlayerView {
                             format!("Saved {name}")
                         }
                     }
-                    Completion::LoadedState => {
+                    Completion::LoadedState { exact: false } => COMPATIBLE.into(),
+                    Completion::LoadedState { exact: true } => {
                         let undo = commands::shortcuts()
                             .into_iter()
                             .find(|shortcut| shortcut.intent == Intent::UndoLoadState)
@@ -500,7 +527,8 @@ impl PlayerView {
             if self.last_error.as_ref() != Some(&error) {
                 self.last_error = Some(error.clone());
                 let saving = self.presentation.save_error.is_some();
-                if self.closing.pending() || saving && matches!(self.closing, Closing::Committed) {
+                let closing = saving && matches!(self.closing, Closing::Committed);
+                if self.closing.pending() || closing {
                     self.cancel_close(cx);
                 }
                 self.release();
@@ -517,6 +545,7 @@ impl PlayerView {
                     let save = owner.clone();
                     let state = owner.clone();
                     let retry = owner.clone();
+                    let discard = owner.clone();
                     dialog.footer(
                         div()
                             .flex()
@@ -543,7 +572,18 @@ impl PlayerView {
                                         view.choose(FileCommand::SaveState, window, cx)
                                     });
                                 },
-                            )),
+                            ))
+                            .when(closing, |footer| {
+                                footer.child(
+                                    Button::new("discard")
+                                        .label("Close Without Saving")
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            let _ = discard
+                                                .update(cx, |view, _| view.close(false, false));
+                                        }),
+                                )
+                            }),
                     )
                 });
             }
@@ -614,8 +654,8 @@ impl PlayerView {
             save: false,
             keep: false,
         };
-        if let Some((pending, _, _)) = self.pending.take() {
-            pending.send(close);
+        if let Some(pending) = self.pending.take() {
+            pending.player.send(close);
         }
         self.closing = Closing::Committed;
         self.player.send(Command::Close { save, keep });
@@ -717,6 +757,58 @@ impl PlayerView {
             player.send(match receiver.await {
                 Ok(0) => Command::CatchUp,
                 _ => Command::KeepTime,
+            });
+        })
+        .detach();
+    }
+
+    /// A recovery snapshot that no longer opens, after an update say, still
+    /// holds the EEPROM: offer to start the walker from it, losing the clock
+    /// and work since the last save to EEPROM, or to set the snapshot aside.
+    /// Dismissed, it opens again at the next launch.
+    fn offer_salvage(
+        &mut self,
+        path: PathBuf,
+        document: Option<PathBuf>,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = window.prompt(
+            PromptLevel::Warning,
+            "A walker kept from the last session could not reopen",
+            Some(&format!(
+                "{error}\n\nStart it from its saved EEPROM, which loses the clock, today's steps and progress since its last save, or set it aside in the recovery folder."
+            )),
+            &["Start From EEPROM", "Set Aside", "Later"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let answer = receiver.await.unwrap_or(2);
+            let _ = cx.update(|_, cx| {
+                view.update(cx, |view, cx| match answer {
+                    0 => view.open(Source::Salvaged { path, document }, None, cx),
+                    1 => {
+                        let aside = path.with_file_name("set-aside");
+                        let moved = std::fs::create_dir_all(&aside).and_then(|()| {
+                            let name = path.file_name().unwrap_or_default();
+                            std::fs::rename(&path, aside.join(name))?;
+                            let beside = path.with_extension("document");
+                            match std::fs::rename(
+                                &beside,
+                                aside.join(beside.file_name().unwrap_or_default()),
+                            ) {
+                                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                                _ => Ok(()),
+                            }
+                        });
+                        if let Err(error) = moved {
+                            view.error = Some(format!("Could not set the walker aside: {error}"));
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                })
             });
         })
         .detach();
@@ -923,6 +1015,14 @@ impl PlayerView {
                 }
             }
         }
+        let (document, recovered) = match &source {
+            Source::Document(path) => (Some(path.clone()), None),
+            Source::Recovered { path, document } => (document.clone(), Some(path.clone())),
+            Source::Salvaged { document, .. } => (document.clone(), None),
+            _ => (None, None),
+        };
+        // A recovered snapshot holds its own work: it opens even beside its
+        // document.
         if let Source::Document(path) = &source {
             let canonical = path.canonicalize().ok();
             let existing: Vec<_> = cx
@@ -933,7 +1033,9 @@ impl PlayerView {
                 .collect();
             for (handle, view) in existing {
                 if let Some(view) = view.upgrade() {
-                    let open = view.read(cx).presentation.document.as_ref();
+                    let view = view.read(cx);
+                    let opening = view.pending.as_ref().and_then(|p| p.document.as_ref());
+                    let open = view.presentation.document.as_ref().or(opening);
                     if canonical.is_some() && open.and_then(|p| p.canonicalize().ok()) == canonical
                     {
                         let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -953,8 +1055,8 @@ impl PlayerView {
             );
             return;
         }
-        if let Some((pending, _, _)) = self.pending.take() {
-            pending.send(Command::Close {
+        if let Some(pending) = self.pending.take() {
+            pending.player.send(Command::Close {
                 save: false,
                 keep: false,
             });
@@ -965,7 +1067,13 @@ impl PlayerView {
             source,
             firmware: firmware.clone(),
         });
-        self.pending = Some((candidate, firmware, name));
+        self.pending = Some(Pending {
+            player: candidate,
+            firmware,
+            title: name,
+            document,
+            recovered,
+        });
         self.error = None;
         cx.notify();
     }
@@ -1191,10 +1299,16 @@ impl PlayerView {
                 }
                 let candidate = cx.global::<Desktop>().runtime.player();
                 candidate.send(Command::Open {
-                    source: Source::Document(document),
+                    source: Source::Document(document.clone()),
                     firmware: None,
                 });
-                view.pending = Some((candidate, None, None));
+                view.pending = Some(Pending {
+                    player: candidate,
+                    firmware: None,
+                    title: None,
+                    document: Some(document),
+                    recovered: None,
+                });
                 view.error = None;
                 cx.notify();
             });

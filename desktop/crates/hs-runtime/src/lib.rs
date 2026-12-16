@@ -194,6 +194,9 @@ pub struct Presentation {
     pub metadata: Arc<[u8]>,
     /// Seconds the clock fell behind while the session was closed.
     pub behind: Option<u64>,
+    /// The walker opened without some of its state's model refinements, so
+    /// its timing can differ from where it was saved.
+    pub compatible: bool,
     pub firmware: String,
     pub peer: Option<Id>,
     pub connection: Connection,
@@ -227,7 +230,10 @@ pub enum Completion {
     Saved(PathBuf),
     SavedState(PathBuf),
     CaughtUp(hs_retail::CatchUp),
-    LoadedState,
+    /// A slot loaded; `exact` without missing model refinements.
+    LoadedState {
+        exact: bool,
+    },
     UndidLoad,
     ReloadedFirmware(PathBuf),
     Written(PathBuf),
@@ -253,6 +259,7 @@ impl Default for Presentation {
             document: None,
             metadata: Arc::from([]),
             behind: None,
+            compatible: false,
             firmware: String::new(),
             peer: None,
             connection: Connection::Disconnected,
@@ -1280,6 +1287,7 @@ impl Worker {
                     recovery,
                     metadata,
                     behind,
+                    exact,
                 } = *opened;
                 let identity = hex(&machine.firmware_origin());
                 let fresh = recovery.is_none();
@@ -1300,6 +1308,7 @@ impl Worker {
                             view.document = document;
                             view.metadata = metadata.into();
                             view.behind = behind;
+                            view.compatible = !exact;
                             view.firmware = identity;
                         });
                     }
@@ -1347,9 +1356,16 @@ impl Worker {
             Reply::Written { id, path, kind } => {
                 if let Some(session) = self.sessions.get_mut(&id) {
                     match kind {
-                        Written::Document(at, _) => {
-                            session.document = Some(path.clone());
-                            session.saved = Some(at);
+                        // An autosave queued before Save As finished writes
+                        // the old path: only the user's save moves the
+                        // document.
+                        Written::Document(at, notify) => {
+                            if notify {
+                                session.document = Some(path.clone());
+                            }
+                            if session.document.as_ref() == Some(&path) {
+                                session.saved = Some(at);
+                            }
                         }
                         Written::Recovery(at) => session.recorded = Some(at),
                         _ => (),
@@ -1357,7 +1373,9 @@ impl Worker {
                 }
                 self.view(id, |view| match kind {
                     Written::Document(_, notify) => {
-                        view.document = Some(path.clone());
+                        if notify {
+                            view.document = Some(path.clone());
+                        }
                         view.save_error = None;
                         if notify {
                             view.completed(Completion::Saved(path));
@@ -1400,18 +1418,16 @@ impl Worker {
                 self.views.remove(&id);
             }
             Reply::Loaded { id, bytes } => {
-                let error = self
-                    .restore(id, &bytes)
-                    .err()
-                    .map(|error| format!("{error:#}"));
-                if error.is_none() {
+                let result = self.restore(id, &bytes);
+                if result.is_ok() {
                     self.publish();
                 }
-                self.view(id, |view| {
-                    view.error = error;
-                    if view.error.is_none() {
-                        view.completed(Completion::LoadedState);
+                self.view(id, |view| match result {
+                    Ok(exact) => {
+                        view.error = None;
+                        view.completed(Completion::LoadedState { exact });
                     }
+                    Err(error) => view.error = Some(format!("{error:#}")),
                 });
             }
         }
@@ -1548,17 +1564,40 @@ impl Worker {
         Ok(())
     }
     /// Capture a save state for each session with files to write. A walker
-    /// finishes the instruction under way first, unless it is linked, where
-    /// that would leave its peer behind; then it waits for an instruction to
-    /// end as it runs.
+    /// finishes the instruction under way first, unless it is linked or
+    /// connected, where that would leave its peer behind; then it waits for an
+    /// instruction to end as it runs. A walker closing without a document or
+    /// snapshot to write needs no state, and one that cannot be captured
+    /// closes keeping its last snapshot, unless it has a document to save.
     fn serve_requests(&mut self) {
         let linked: Vec<_> = self.links.iter().flat_map(|link| link.ids).collect();
         let mut failures = Vec::new();
+        let mut save_failures = Vec::new();
         for (&id, session) in &mut self.sessions {
             if session.requests.is_empty() {
                 continue;
             }
-            let state = if linked.contains(&id) {
+            if let [Request::Close {
+                document: None,
+                keep: false,
+            }] = session.requests[..]
+            {
+                session.requests.clear();
+                let recovery = Recovery {
+                    path: session.recovery.clone(),
+                    snapshot: None,
+                };
+                if let Err(error) = self.jobs.send(Job::Close {
+                    id,
+                    document: None,
+                    recovery: Some(recovery),
+                }) {
+                    failures.push((id, error));
+                }
+                continue;
+            }
+            let connected = session.tcp.as_ref().is_some_and(tcp::Tcp::active);
+            let state = if connected || linked.contains(&id) {
                 match session.machine.save_state(&state_options()) {
                     Err(hs_core::Error::Busy(_)) if !session.paused => continue,
                     Err(hs_core::Error::Busy(_)) => Err(anyhow::anyhow!(
@@ -1573,8 +1612,34 @@ impl Worker {
             let state = match state {
                 Ok(state) => state,
                 Err(error) => {
-                    session.closing = false;
-                    failures.push((id, error));
+                    for request in requests {
+                        match request {
+                            Request::Close {
+                                document: None,
+                                keep,
+                            } => {
+                                let recovery = (!keep).then(|| Recovery {
+                                    path: session.recovery.clone(),
+                                    snapshot: None,
+                                });
+                                let job = Job::Close {
+                                    id,
+                                    document: None,
+                                    recovery,
+                                };
+                                if let Err(error) = self.jobs.send(job) {
+                                    failures.push((id, error));
+                                }
+                            }
+                            Request::Close { .. } | Request::Document(..) => {
+                                session.closing = false;
+                                save_failures.push((id, format!("{error:#}")));
+                            }
+                            Request::State(_) | Request::Recovery => {
+                                failures.push((id, anyhow::anyhow!("{error:#}")));
+                            }
+                        }
+                    }
                     continue;
                 }
             };
@@ -1621,6 +1686,9 @@ impl Worker {
             self.view(id, |view| {
                 view.error = Some(format!("Save state: {error:#}"))
             });
+        }
+        for (id, error) in save_failures {
+            self.view(id, |view| view.save_error = Some(error));
         }
     }
     /// Every half minute, write each session's recovery snapshot and, with

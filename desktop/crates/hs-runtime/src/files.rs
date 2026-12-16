@@ -22,6 +22,12 @@ pub enum Source {
         path: PathBuf,
         document: Option<PathBuf>,
     },
+    /// A recovery snapshot that cannot be loaded, started from power-on with
+    /// its EEPROM and sensor calibration (docs/save-state.md#compatibility).
+    Salvaged {
+        path: PathBuf,
+        document: Option<PathBuf>,
+    },
 }
 
 pub(crate) enum Job {
@@ -127,6 +133,8 @@ pub(crate) struct Opened {
     pub metadata: Vec<u8>,
     /// Seconds the clock fell behind since the state was captured.
     pub behind: Option<u64>,
+    /// Whether the state continues exactly (docs/save-state.md#compatibility).
+    pub exact: bool,
 }
 
 pub(crate) enum Reply {
@@ -180,6 +188,7 @@ fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
         recovery: None,
         metadata: Vec::new(),
         behind: None,
+        exact: true,
     };
     let (path, document, recovery) = match source {
         Source::Blank => {
@@ -190,6 +199,23 @@ fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
         Source::State(path) => (path, None, None),
         Source::Document(path) => (path.clone(), Some(path), None),
         Source::Recovered { path, document } => (path.clone(), document, Some(path)),
+        Source::Salvaged { path, document } => {
+            let bytes = document::read(&path)?;
+            let images = match hs_core::Images::recover(&bytes, None) {
+                Err(hs_core::Error::BadInput(_)) => {
+                    hs_core::Images::recover(&bytes, Some(&firmware()?))?
+                }
+                images => images?,
+            };
+            return Ok(Opened {
+                machine: Machine::new(&images)?,
+                metadata: document::metadata(&bytes),
+                document,
+                recovery: Some(path),
+                behind: None,
+                exact: true,
+            });
+        }
     };
     let bytes = document::read(&path)?;
     let info = SaveStateInfo::inspect(&bytes)?;
@@ -206,6 +232,7 @@ fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
         document,
         recovery,
         behind,
+        exact: info.exact(),
     })
 }
 
@@ -276,8 +303,16 @@ pub(crate) fn start() -> (Files, Receiver<Reply>) {
                             if let Some((path, bytes)) = document {
                                 document::atomic(&path, &bytes)?;
                             }
-                            if let Some(recovery) = recovery {
-                                recovery.apply()?;
+                            // A snapshot left behind only reopens at the next
+                            // launch; one that could not be written loses work.
+                            match recovery {
+                                Some(r) if r.snapshot.is_some() => r
+                                    .apply()
+                                    .context("Could not keep this walker for the next launch")?,
+                                Some(r) => {
+                                    let _ = r.apply();
+                                }
+                                None => {}
                             }
                             Ok(Reply::Closed(id))
                         })(),

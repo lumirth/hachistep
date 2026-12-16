@@ -55,7 +55,8 @@ impl Worker {
     /// Load a save state into this walker. The state must come from the
     /// firmware this walker started from; one without its flash runs this
     /// walker's. The load can be undone.
-    pub(crate) fn restore(&mut self, id: Id, bytes: &[u8]) -> Result<()> {
+    /// Load a slot, reporting whether it continues exactly.
+    pub(crate) fn restore(&mut self, id: Id, bytes: &[u8]) -> Result<bool> {
         let session = self.sessions.get(&id).context("Open firmware first")?;
         let info = hs_core::SaveStateInfo::inspect(bytes)?;
         ensure!(
@@ -89,7 +90,7 @@ impl Worker {
             self.forget_undo(*member);
         }
         self.undos.insert(id, undo);
-        Ok(())
+        Ok(info.exact())
     }
 
     fn apply_point(&mut self, id: Id, point: RestorePoint) -> Result<()> {

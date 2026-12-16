@@ -412,7 +412,7 @@ fn slots_load_undo_and_refuse_other_firmware() {
 
     // Loading slot 1 turns the LCD off again and pauses, with undo.
     let loaded = complete(&player, Command::LoadState(slot1.clone()), |c| {
-        matches!(c, Completion::LoadedState)
+        matches!(c, Completion::LoadedState { exact: true })
     });
     assert!(!loaded.display_enabled && loaded.paused && loaded.can_undo);
     let undone = complete(&player, Command::UndoLoadState, |c| {
@@ -439,4 +439,27 @@ fn slots_load_undo_and_refuse_other_firmware() {
         failed.error
     );
     close(&player, false, false);
+}
+
+#[test]
+fn a_faulted_walker_still_closes() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let recovery = root.join("recovery");
+    let fw_path = root.join("fw.bin");
+    let mut guest = Guest::new();
+    guest.code.extend_from_slice(&[0x5A, 0x00, 0xC0, 0x00]); // jmp @0xc000, unmapped
+    fs::write(&fw_path, guest.finish(50)).unwrap();
+
+    // No state can be captured, so quitting closes without a recovery copy
+    // and Don't Save closes as ever.
+    for keep in [true, false] {
+        let (player, _) = open(&runtime, Source::Blank, Some(&fw_path));
+        wait_for(&player, Duration::from_secs(5), |p| p.error.is_some());
+        close(&player, false, keep);
+    }
+    assert!(hs_runtime::recovered(&recovery).is_empty());
 }

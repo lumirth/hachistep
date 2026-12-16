@@ -38,6 +38,11 @@ from their last copies. A reopened session's clock resumes where it was saved. W
 that was more than a minute ago, hachistep offers to catch the clock up as the
 retail firmware would have counted the time; **System → Catch Up Clock** does so
 later. Loading a slot or fast-forwarding never makes the clock owe time.
+A session or slot from a state without some of hachistep's timing detail
+([compatible continuation](save-state.md#compatibility)) says so when it loads. A
+recovery copy that no longer opens, after an update say, offers to start the walker
+from its EEPROM, losing the clock and today's progress, or to set the copy aside in
+the recovery folder.
 
 **File → Reload Firmware** (`Cmd/Ctrl+R`) reads the firmware file again and cold-boots
 the walker with its current EEPROM, M95512 status and sensor calibration. **File →
@@ -47,7 +52,7 @@ Firmware** or `--watch-firmware` reloads whenever the file changes.
 
 State slots 1–10 belong to a session and live in hachistep's data folder; copies of
 a `.hachi` share them. A slot saves at once, finishing the instruction under way; a
-linked walker waits for an instruction to end. Loading a state pauses emulation and
+linked or connected walker waits for an instruction to end. Loading a state pauses emulation and
 can be undone, and refuses a state from other firmware than the walker runs.
 
 The **System** menu controls playback, mute, walking, and save states (**Quick Save**,

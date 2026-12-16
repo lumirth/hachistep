@@ -22,7 +22,8 @@ They run small H8/300H programs through `hs-runtime`, the session layer the desk
 uses: an imported EEPROM left untouched while the session document carries the
 work through a firmware rebuild, an earlier version's `.hachistep` file applied on
 import, every session kept at quit and reopened without firmware, a failed save
-leaving the walker open, and slots with undo refusing other firmware.
+leaving the walker open, a faulted walker still closing, and slots with undo
+refusing other firmware.
 Check windows, menus, audio output, and melonDS links by hand on each platform.
 
 ## Check hardware behavior
