@@ -115,9 +115,12 @@ const TAGS: [(&[u8; 4], usize); 10] = [
 ];
 /// Critical chunks present only while what they describe is under way, and
 /// their least sizes.
-const ACTIVITIES: [(&[u8; 4], usize); 2] = [
+const ACTIVITIES: [(&[u8; 4], usize); 5] = [
     (b"EEPA", m95512::ACTIVITY_SIZE),
+    (b"SENA", Bma150::ACTIVITY_SIZE),
+    (b"LCDA", Nt7508::ACTIVITY_SIZE),
     (b"SSUA", crate::mcu::ssu::Ssu::ACTIVITY_SIZE),
+    (b"SCIA", crate::mcu::sci::Sci::ACTIVITY_SIZE),
 ];
 const INFO: usize = 0;
 const CPU: usize = 1;
@@ -325,7 +328,9 @@ impl Machine {
         let (eeprom, status, wel) = b.eeprom.save_state();
         activities.extend(b.eeprom.save_activity(now).map(|a| (*b"EEPA", a)));
         let (sensor, sensor_model) = b.sensor.save_state(now)?;
+        activities.extend(b.sensor.save_activity(now).map(|a| (*b"SENA", a)));
         let (lcd, scan) = b.lcd.save_state(now)?;
+        activities.extend(b.lcd.save_activity(now).map(|a| (*b"LCDA", a)));
         let flash = b.mcu.firmware(now);
         if !options.flash && Sha256::digest(&flash[..])[..] != b.firmware_origin[..] {
             return Err(Error::BadInput(
@@ -596,13 +601,18 @@ impl Machine {
         b.eeprom.load_state(wel, chunks.activity(b"EEPA"), now)?;
         b.sensor = Bma150::load_state(
             sens,
+            chunks.activity(b"SENA"),
             chunks.refinements[HBMA],
             acceleration,
             conditions.temperature_millicelsius,
             now,
         )?;
-        b.lcd
-            .load_state(chunks.get(LCD), chunks.refinements[HLCD], now)?;
+        b.lcd.load_state(
+            chunks.get(LCD),
+            chunks.activity(b"LCDA"),
+            chunks.refinements[HLCD],
+            now,
+        )?;
         m.cpu = Cpu::load_state(
             cpu,
             matches!(

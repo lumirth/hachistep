@@ -8,7 +8,9 @@ mod interrupts;
 use super::nv::WriteCycle;
 use crate::{
     error::Error,
+    save_state::{Reader, Writer},
     signals::{Acceleration, Domain, Drive, Event, Output},
+    state::require,
     time::{Clock, Duration, Time},
 };
 const COUNT: usize = 0x3e;
@@ -746,36 +748,135 @@ impl Bma150 {
 impl Bma150 {
     pub(crate) const SAVE_STATE_SIZE: usize = 92 + interrupts::Interrupts::SAVE_STATE_SIZE;
     pub(crate) const MODEL_SIZE: usize = 17 + 3 * 24 + filter::Filter::SAVE_STATE_SIZE;
+    pub(crate) const ACTIVITY_SIZE: usize =
+        6 + 3 + 3 + 3 + i2c::State::SAVE_STATE_SIZE + 17 * 6 + 16 + 2 + 3 + 2 + 33 + 2;
+    /// The `SENA` chunk while a command, start-up, wake-up interrupt cycle or
+    /// calibration write is under way.
+    pub(crate) fn save_activity(&self, now: Time) -> Option<Vec<u8>> {
+        let idle = !self.selected
+            && self.serial == Serial::Address
+            && self.rx_bits == 0
+            && self.tx.is_none()
+            && !self.turnaround
+            && self.i2c == i2c::State::default()
+            && self.wake_deadline.is_none()
+            && self.serial_ready.is_none()
+            && self.unpowered_since.is_none()
+            && self.test_phases.is_none()
+            && !self.automatic()
+            && self.pause_deadline.is_none()
+            && self.quiet_deadline.is_none()
+            && self.irq_hold.is_none()
+            && self.nv_operation.is_none()
+            && self.image_deadline.is_none();
+        if idle {
+            return None;
+        }
+        let mut w = Writer::default();
+        let (serial, address) = match self.serial {
+            Serial::Address => (0, 0),
+            Serial::Read(a) => (1, a),
+            Serial::Write(a) => (2, a),
+        };
+        w.flag(self.selected).u8(serial).u8(address);
+        w.u8(self.rx).u8(self.rx_bits).flag(self.turnaround);
+        w.flag(self.tx.is_some())
+            .u8(self.tx.unwrap_or(0))
+            .u8(self.tx_bit);
+        w.u8(self.driven as u8)
+            .flag(self.tx_pair.is_some())
+            .flag(self.tx_shadow);
+        let pair = self.tx_pair.unwrap_or([0; 2]);
+        w.u8(pair[0]).u8(pair[1]).u8(0);
+        self.i2c.save_state(&mut w);
+        for at in [
+            self.wake_deadline,
+            self.serial_ready,
+            self.pause_deadline,
+            self.quiet_deadline,
+            self.irq_hold,
+            self.image_deadline,
+        ] {
+            w.after(at, now);
+        }
+        w.before(self.unpowered_since.unwrap_or(now), now);
+        w.flag(self.unpowered_since.is_some()).flag(self.cold);
+        w.flag(self.test_phases.is_some())
+            .u8(self.test_phases.unwrap_or(0))
+            .u8(0);
+        w.u16(self.auto_cycles);
+        match self.nv_operation {
+            Some((cycle, address, value)) => {
+                w.before(cycle.started, now)
+                    .after(Some(cycle.deadline), now);
+                w.u8(address).u8(value);
+            }
+            None => {
+                w.u128(0).after(None, now).u8(0).u8(0);
+            }
+        }
+        debug_assert_eq!(w.0.len(), Self::ACTIVITY_SIZE);
+        Some(w.0)
+    }
+    fn load_activity(&mut self, b: &[u8], now: Time) -> Result<(), Error> {
+        let mut r = Reader::new(b);
+        let selected = r.flag()?;
+        let (serial, address) = (r.u8()?, r.u8()?);
+        let (rx, rx_bits, turnaround) = (r.u8()?, r.u8()?, r.flag()?);
+        let (has_tx, tx, tx_bit) = (r.flag()?, r.u8()?, r.u8()?);
+        let (driven, has_pair, tx_shadow) = (r.u8()?, r.flag()?, r.flag()?);
+        let pair = [r.u8()?, r.u8()?];
+        r.u8()?;
+        let i2c = i2c::State::load_state(&mut r)?;
+        let mut at = [None; 6];
+        for a in &mut at {
+            *a = r.after(now)?;
+        }
+        let unpowered = r.before(now)?;
+        let (is_unpowered, cold) = (r.flag()?, r.flag()?);
+        let (has_test, test) = (r.flag()?, r.u8()?);
+        r.u8()?;
+        let auto_cycles = r.u16()?;
+        let started = r.before(now)?;
+        let deadline = r.after(now)?;
+        let (nv_address, nv_value) = (r.u8()?, r.u8()?);
+        require(
+            serial <= 2 && rx_bits < 8 && tx_bit <= 8 && driven <= 2,
+            "invalid sensor activity",
+        )?;
+        self.selected = selected;
+        self.serial = match serial {
+            0 => Serial::Address,
+            1 => Serial::Read(address),
+            _ => Serial::Write(address),
+        };
+        (self.rx, self.rx_bits, self.turnaround) = (rx, rx_bits, turnaround);
+        self.tx = has_tx.then_some(tx);
+        self.tx_bit = tx_bit;
+        self.driven = [Drive::Floating, Drive::Low, Drive::High][usize::from(driven)];
+        self.tx_pair = has_pair.then_some(pair);
+        self.tx_shadow = tx_shadow;
+        self.i2c = i2c;
+        [
+            self.wake_deadline,
+            self.serial_ready,
+            self.pause_deadline,
+            self.quiet_deadline,
+            self.irq_hold,
+            self.image_deadline,
+        ] = at;
+        self.unpowered_since = is_unpowered.then_some(unpowered);
+        self.cold = cold;
+        self.test_phases = has_test.then_some(test);
+        self.auto_cycles = auto_cycles;
+        self.nv_operation =
+            deadline.map(|deadline| (WriteCycle { started, deadline }, nv_address, nv_value));
+        Ok(())
+    }
     /// The registers, calibration and interface state, then the `hbma`
     /// refinement: conversion timing, analog response and filter history as
     /// hachistep models them.
     pub(crate) fn save_state(&self, now: Time) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        if self.nv_operation.is_some() || self.image_deadline.is_some() {
-            return Err(crate::save_state::busy("a sensor calibration write"));
-        }
-        if self.selected
-            || self.serial != Serial::Address
-            || self.rx_bits != 0
-            || self.tx.is_some()
-            || self.turnaround
-            || self.i2c != i2c::State::default()
-        {
-            return Err(crate::save_state::busy("a sensor command"));
-        }
-        if self.wake_deadline.is_some()
-            || self.serial_ready.is_some()
-            || self.unpowered_since.is_some()
-            || self.test_phases.is_some()
-        {
-            return Err(crate::save_state::busy("sensor start-up"));
-        }
-        if self.automatic()
-            || self.pause_deadline.is_some()
-            || self.quiet_deadline.is_some()
-            || self.irq_hold.is_some()
-        {
-            return Err(crate::save_state::busy("a sensor interrupt"));
-        }
         let mut b = Vec::with_capacity(Self::SAVE_STATE_SIZE);
         b.extend_from_slice(&self.registers);
         b.extend_from_slice(&self.nonvolatile);
@@ -816,6 +917,7 @@ impl Bma150 {
     /// filtered code, and the conversion cycle at its first step.
     pub(crate) fn load_state(
         b: &[u8],
+        activity: Option<&[u8]>,
         model: Option<&[u8]>,
         input: Acceleration,
         temperature_millicelsius: i32,
@@ -840,6 +942,9 @@ impl Bma150 {
         s.filter = filter::Filter::new(s.registers[0x14] & 7);
         s.interrupts = interrupts::Interrupts::load_state(&b[92..])?;
         s.wake_deadline = None;
+        if let Some(a) = activity {
+            s.load_activity(a, now)?;
+        }
         s.sample_clock = Clock::new(now, 12000, 1)?;
         let Some(m) = model else {
             let input = [input.x, input.y, input.z];

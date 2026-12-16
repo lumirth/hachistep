@@ -48,3 +48,28 @@ impl Format {
         word | (((1 << self.stops) - 1) << self.stop())
     }
 }
+
+impl Format {
+    /// Synchronous, data bits, parity, odd, stop bits, basic clocks per bit.
+    pub fn save_state(self, w: &mut crate::save_state::Writer) {
+        w.flag(self.synchronous).u8(self.data).flag(self.parity);
+        w.flag(self.odd).u8(self.stops).u8(self.half_bit as u8);
+    }
+    pub fn load_state(r: &mut crate::save_state::Reader) -> Result<Self, crate::error::Error> {
+        let f = Self {
+            synchronous: r.flag()?,
+            data: r.u8()?,
+            parity: r.flag()?,
+            odd: r.flag()?,
+            stops: r.u8()?,
+            half_bit: u64::from(r.u8()?),
+        };
+        crate::state::require(
+            matches!(f.data, 5 | 7 | 8)
+                && matches!(f.stops, 1 | 2)
+                && matches!(f.half_bit, 16 | 32),
+            "invalid SCI3 character format",
+        )?;
+        Ok(f)
+    }
+}

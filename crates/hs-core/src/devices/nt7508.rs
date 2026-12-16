@@ -435,15 +435,33 @@ impl Nt7508 {
 impl Nt7508 {
     pub(crate) const SAVE_STATE_SIZE: usize = 4389;
     pub(crate) const SCAN_SIZE: usize = scan::Scan::SAVE_STATE_SIZE;
+    pub(crate) const ACTIVITY_SIZE: usize = 4 + 17;
+    /// The `LCDA` chunk while a byte is partly shifted in, a two-byte
+    /// command awaits its second byte, or the controller is starting up.
+    pub(crate) fn save_activity(&self, now: Time) -> Option<Vec<u8>> {
+        if self.bits == 0 && self.pending.is_none() && self.ready.is_none() {
+            return None;
+        }
+        let mut w = crate::save_state::Writer::default();
+        w.u8(self.shift).u8(self.bits);
+        w.flag(self.pending.is_some()).u8(self.pending.unwrap_or(0));
+        w.after(self.ready, now);
+        Some(w.0)
+    }
+    fn load_activity(&mut self, b: &[u8], now: Time) -> Result<(), Error> {
+        let mut r = crate::save_state::Reader::new(b);
+        let (shift, bits) = (r.u8()?, r.u8()?);
+        let (pending, byte) = (r.flag()?, r.u8()?);
+        let ready = r.after(now)?;
+        crate::state::require(bits < 8, "invalid LCD activity")?;
+        (self.shift, self.bits) = (shift, bits);
+        self.pending = pending.then_some(byte);
+        self.ready = ready;
+        Ok(())
+    }
     /// The controller's memory and settings, then the `hlcd` refinement: the
     /// scan as hachistep models it.
     pub(crate) fn save_state(&self, now: Time) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        if self.bits != 0 || self.pending.is_some() {
-            return Err(crate::save_state::busy("an LCD command"));
-        }
-        if self.ready.is_some() {
-            return Err(crate::save_state::busy("LCD power-up"));
-        }
         let mut b = Vec::with_capacity(Self::SAVE_STATE_SIZE);
         b.extend_from_slice(&self.ram);
         b.extend_from_slice(&self.icons);
@@ -493,6 +511,7 @@ impl Nt7508 {
     pub(crate) fn load_state(
         &mut self,
         b: &[u8],
+        activity: Option<&[u8]>,
         scan: Option<&[u8]>,
         now: Time,
     ) -> Result<(), Error> {
@@ -532,6 +551,9 @@ impl Nt7508 {
         self.saved_column = flag(4386)?.then(|| u16::from_le_bytes([b[4387], b[4388]]));
         self.cold = false;
         self.ready = None;
+        if let Some(a) = activity {
+            self.load_activity(a, now)?;
+        }
         match scan {
             Some(scan) => {
                 self.scan = scan::Scan::load_state(scan, now)?;

@@ -834,7 +834,27 @@ impl ClockWait {
         let (kind, value) = (r.u8()?, r.u128()?);
         let edges = u64::try_from(value).map_err(|_| Error::State("clock wait out of range"))?;
         match kind {
-            0 => Self::after(now, edges, tap, clocks),
+            // Running, even when its edge falls at `now` (`after` would
+            // make that Ready).
+            0 => {
+                crate::state::require(divide != 0, "zero clock divider")?;
+                let target = clocks
+                    .ticks(now, tap)
+                    .checked_add(edges)
+                    .ok_or(TimeError::Overflow)?;
+                Ok(Self {
+                    tap,
+                    state: WaitState::Running {
+                        target,
+                        cached: if clocks.available(tap) {
+                            clocks.edge(target, tap)?
+                        } else {
+                            Time::MAX
+                        },
+                        revision: clocks.revision.0,
+                    },
+                })
+            }
             1 => {
                 crate::state::require(divide != 0, "zero clock divider")?;
                 Ok(Self {

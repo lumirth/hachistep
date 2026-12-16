@@ -95,13 +95,14 @@ These run the retail firmware from your own images:
 
 ```sh
 cargo run --release -p hs-retail --example rom_check -- firmware.bin save.bin...
-cargo run --release -p hs-ir --example peer_bytes -- firmware.bin save-with-pokemon.bin
+cargo run --release -p hs-ir --example peer_bytes -- firmware.bin save-with-pokemon.bin 3
 cargo build --release -p hs-ffi
 cc -std=c11 -I crates/hs-ffi/include crates/hs-ffi/examples/walker.c \
   target/release/libhachistep.a -o walker && ./walker firmware.bin save-with-pokemon.bin
 ```
 
 `rom_check` compares instant catch-up with the firmware running through the same
-hours. `peer_bytes` carries peer play over bytes. `walker` is a frontend loop
+hours. `peer_bytes` carries peer play over bytes, then plays again replacing both
+walkers by their loaded save states every 3 ms, mid-transfer included. `walker` is a frontend loop
 over the C interface: peer play over bytes, a save state loaded and run beside the
 original, and catch-up. Each exits nonzero on a mismatch.

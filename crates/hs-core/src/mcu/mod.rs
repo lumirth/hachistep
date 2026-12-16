@@ -445,7 +445,7 @@ impl Mcu {
         self.control.save_state()?;
         self.flash.save_state()?;
         self.ssu.save_state(hidden);
-        self.sci.save_state(hidden)?;
+        self.sci.save_state(hidden);
         self.iic.save_state(hidden)?;
         self.timer_w.save_state(hidden)?;
         self.adc.save_state()?;
@@ -468,6 +468,9 @@ impl Mcu {
         if let Some(a) = self.ssu.save_activity(now, &self.clocks)? {
             out.push((*b"SSUA", a));
         }
+        if let Some(a) = self.sci.save_activity(now, &self.clocks)? {
+            out.push((*b"SCIA", a));
+        }
         Ok(out)
     }
     /// Resume the work in a loaded state's activity chunks, after `load_state`.
@@ -478,6 +481,9 @@ impl Mcu {
     ) -> Result<(), Error> {
         if let Some(b) = get(b"SSUA") {
             self.ssu.load_activity(b, now, &self.clocks)?;
+        }
+        if let Some(b) = get(b"SCIA") {
+            self.sci.load_activity(b, now, &self.clocks)?;
         }
         Ok(())
     }

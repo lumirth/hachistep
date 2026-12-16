@@ -231,3 +231,51 @@ impl Bma150 {
         self.i2c.phase = Phase::Read { sampled: 0 };
     }
 }
+
+impl State {
+    pub(super) const SAVE_STATE_SIZE: usize = 7;
+    /// Phase and its detail, then pointer, bits, shift and SDA held low.
+    pub(super) fn save_state(&self, w: &mut crate::save_state::Writer) {
+        let (phase, detail, edge) = match self.phase {
+            Phase::Idle => (0, 0, 0),
+            Phase::Receive(r) => (1, r as u8, 0),
+            Phase::Acknowledge { following, edge } => (2, following as u8, edge),
+            Phase::Read { sampled } => (3, sampled, 0),
+            Phase::MasterAcknowledge(a) => (4, a.map_or(2, u8::from), 0),
+        };
+        w.u8(phase).u8(detail).u8(edge);
+        w.u8(self.pointer)
+            .u8(self.bits)
+            .u8(self.shift)
+            .flag(self.low);
+    }
+    pub(super) fn load_state(r: &mut crate::save_state::Reader) -> Result<Self, Error> {
+        let (phase, detail, edge) = (r.u8()?, r.u8()?, r.u8()?);
+        let invalid = Error::State("invalid sensor I2C state");
+        let phase = match (phase, detail) {
+            (0, _) => Phase::Idle,
+            (1, 0) => Phase::Receive(Receive::Address),
+            (1, 1) => Phase::Receive(Receive::Control),
+            (1, 2) => Phase::Receive(Receive::Data),
+            (2, f @ 0..=3) if edge <= 2 => Phase::Acknowledge {
+                following: [
+                    Following::Control,
+                    Following::Data,
+                    Following::Read,
+                    Following::Idle,
+                ][usize::from(f)],
+                edge,
+            },
+            (3, sampled) if sampled <= 8 => Phase::Read { sampled },
+            (4, a @ 0..=2) => Phase::MasterAcknowledge((a < 2).then_some(a == 1)),
+            _ => return Err(invalid),
+        };
+        Ok(Self {
+            phase,
+            pointer: r.u8()?,
+            bits: r.u8()?,
+            shift: r.u8()?,
+            low: r.flag()?,
+        })
+    }
+}

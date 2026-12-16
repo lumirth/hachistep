@@ -25,6 +25,8 @@ struct Character {
     format: Format,
     word: u16,
 }
+/// A saved character: the presence flag, its format, then its frame.
+const CHARACTER: usize = 1 + 6 + 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Tx {
@@ -1365,25 +1367,187 @@ impl Sci {
 }
 
 impl Sci {
-    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) -> Result<(), Error> {
-        if self.holding.is_some()
-            || self.tx.is_some()
-            || self.rx.is_some()
-            || self.pulse_start.is_some()
-            || self.pulse_end.is_some()
-            || self.receive_pulse.is_some()
-            || self.sync_next.is_some()
-            || self.mux_glitch.is_some()
-            || !self.uart
-            || self.infrared
-        {
-            return Err(crate::save_state::busy("an SCI3 transfer"));
-        }
+    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) {
         let (counter, level, half) = self.baud.position();
         hidden.sci_counter = counter;
         hidden.sci_level = level;
         hidden.sci_halves = half as u8;
         hidden.seen[1] = self.seen;
+    }
+    pub(crate) const ACTIVITY_SIZE: usize = 1
+        + CHARACTER
+        + 1
+        + 9
+        + 1
+        + CHARACTER
+        + 4
+        + 9
+        + 2
+        + 5
+        + 8
+        + 9
+        + 1
+        + 8
+        + ClockWait::SAVE_STATE_SIZE
+        + 9
+        + 9
+        + 17;
+    /// The `SCIA` chunk while a character is held, shifting in or out, the
+    /// line is low or an infrared pulse is under way. Steps are counted in
+    /// basic-clock halves from the present one.
+    pub(crate) fn save_activity(&self, now: Time, c: &Clocks) -> Result<Option<Vec<u8>>, Error> {
+        if self.holding.is_none()
+            && self.tx.is_none()
+            && self.rx.is_none()
+            && self.pulse_start.is_none()
+            && self.pulse_end.is_none()
+            && self.receive_pulse.is_none()
+            && self.sync_next.is_none()
+            && self.mux_glitch.is_none()
+            && self.uart
+            && !self.infrared
+        {
+            return Ok(None);
+        }
+        let half = self.baud.half;
+        let mut w = crate::save_state::Writer::default();
+        let offset = |w: &mut crate::save_state::Writer, at: Option<u64>| {
+            w.flag(at.is_some())
+                .u64(at.map_or(0, |at| at.wrapping_sub(half)));
+        };
+        let character = |w: &mut crate::save_state::Writer, c: Option<Character>| {
+            w.flag(c.is_some());
+            let c = c.unwrap_or(Character {
+                format: Format::new(0, 0),
+                word: 0,
+            });
+            c.format.save_state(w);
+            w.u16(c.word);
+        };
+        let (kind, ch, cell, next) = match self.tx {
+            None => (0, None, 0, None),
+            Some(Tx::Blocked { character }) => (1, Some(character), 0, None),
+            Some(Tx::Mark { next }) => (2, None, 0, Some(next)),
+            Some(Tx::Start { character, next }) => (3, Some(character), 0, Some(next)),
+            Some(Tx::Data {
+                character,
+                cell,
+                next,
+            }) => (4, Some(character), cell, next),
+            Some(Tx::Tail { loaded, next }) => (5, loaded, 0, next),
+        };
+        w.u8(kind);
+        character(&mut w, ch);
+        w.u8(cell);
+        offset(&mut w, next);
+        w.flag(self.rx.is_some());
+        let rx = self.rx.unwrap_or(Rx {
+            format: Format::new(0, 0),
+            value: 0,
+            position: 0,
+            parity: false,
+            error: 0,
+            next: None,
+        });
+        character(
+            &mut w,
+            Some(Character {
+                format: rx.format,
+                word: 0,
+            }),
+        );
+        w.u8(rx.value)
+            .u8(rx.position as u8)
+            .flag(rx.parity)
+            .u8(rx.error);
+        offset(&mut w, rx.next);
+        w.flag(self.holding.is_some()).u8(self.holding.unwrap_or(0));
+        w.flag(self.uart).flag(self.infrared).flag(self.input);
+        w.flag(self.input_clock).flag(self.sck);
+        w.u64(self.bit_start.wrapping_sub(half));
+        offset(&mut w, self.pulse_start);
+        match self.pulse_end {
+            None => {
+                w.u8(0).u64(0).bytes(&[0; ClockWait::SAVE_STATE_SIZE]);
+            }
+            Some(PulseEnd::Basic(at)) => {
+                w.u8(1).u64(at.wrapping_sub(half));
+                w.bytes(&[0; ClockWait::SAVE_STATE_SIZE]);
+            }
+            Some(PulseEnd::Phi(wait)) => {
+                w.u8(2).u64(0);
+                wait.save_state(&mut w, now, c)?;
+            }
+        }
+        offset(&mut w, self.receive_pulse);
+        offset(&mut w, self.sync_next);
+        w.after(self.mux_glitch, now);
+        debug_assert_eq!(w.0.len(), Self::ACTIVITY_SIZE);
+        Ok(Some(w.0))
+    }
+    /// After `load_state` and the board powering the module.
+    pub(crate) fn load_activity(&mut self, b: &[u8], now: Time, c: &Clocks) -> Result<(), Error> {
+        let mut r = crate::save_state::Reader::new(b);
+        let half = self.baud.half;
+        let offset = |r: &mut crate::save_state::Reader| -> Result<Option<u64>, Error> {
+            let (some, at) = (r.flag()?, r.u64()?);
+            Ok(some.then(|| half.wrapping_add(at)))
+        };
+        let character = |r: &mut crate::save_state::Reader| -> Result<Option<Character>, Error> {
+            let some = r.flag()?;
+            let format = Format::load_state(r)?;
+            let word = r.u16()?;
+            Ok(some.then_some(Character { format, word }))
+        };
+        let kind = r.u8()?;
+        let ch = character(&mut r)?;
+        let cell = r.u8()?;
+        let next = offset(&mut r)?;
+        let invalid = Error::State("invalid SCI3 activity");
+        self.tx = match (kind, ch, next) {
+            (0, _, _) => None,
+            (1, Some(character), _) => Some(Tx::Blocked { character }),
+            (2, _, Some(next)) => Some(Tx::Mark { next }),
+            (3, Some(character), Some(next)) => Some(Tx::Start { character, next }),
+            (4, Some(character), next) => Some(Tx::Data {
+                character,
+                cell,
+                next,
+            }),
+            (5, loaded, next) => Some(Tx::Tail { loaded, next }),
+            _ => return Err(invalid),
+        };
+        let receiving = r.flag()?;
+        let format = character(&mut r)?
+            .ok_or(Error::State("invalid SCI3 activity"))?
+            .format;
+        let (value, position, parity, error) = (r.u8()?, r.u8()? as i8, r.flag()?, r.u8()?);
+        let next = offset(&mut r)?;
+        self.rx = receiving.then_some(Rx {
+            format,
+            value,
+            position,
+            parity,
+            error,
+            next,
+        });
+        let (held, value) = (r.flag()?, r.u8()?);
+        self.holding = held.then_some(value);
+        (self.uart, self.infrared, self.input) = (r.flag()?, r.flag()?, r.flag()?);
+        (self.input_clock, self.sck) = (r.flag()?, r.flag()?);
+        self.bit_start = half.wrapping_add(r.u64()?);
+        self.pulse_start = offset(&mut r)?;
+        let (end, basic) = (r.u8()?, r.u64()?);
+        let wait = ClockWait::load_state(&mut r, now, c);
+        self.pulse_end = match end {
+            0 => None,
+            1 => Some(PulseEnd::Basic(half.wrapping_add(basic))),
+            2 => Some(PulseEnd::Phi(wait?)),
+            _ => return Err(Error::State("invalid SCI3 activity")),
+        };
+        self.receive_pulse = offset(&mut r)?;
+        self.sync_next = offset(&mut r)?;
+        self.mux_glitch = r.after(now)?;
         Ok(())
     }
     /// Load before the board powers the module, which selects its clock.
@@ -1403,10 +1567,12 @@ impl Sci {
         self.semr = io.get(0xffa6) & 8;
         self.ircr = io.get(0xffa7) & 0xf0;
         self.seen = hidden.seen[1] & 0xfc;
+        // Only the half's parity and low bits mean anything; the base leaves
+        // room for steps counted from before it.
         self.baud.set_position(
             hidden.sci_counter,
             hidden.sci_level,
-            u64::from(hidden.sci_halves),
+            1 << 32 | u64::from(hidden.sci_halves),
             now,
         );
     }
