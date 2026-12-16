@@ -511,18 +511,13 @@ impl Mcu {
         self.sci.load_state(io, hidden, now);
         self.iic.load_state(io, hidden);
         self.control.synchronize_clock(now, &mut self.clocks)?;
+        // Gating the loaded configuration starts its oscillators as if just
+        // enabled. They were running at capture, so they are ready at once,
+        // and the gates are applied again with them ready.
         self.apply_gates(now, &mut ())?;
         self.startup.settle();
         self.apply_gates(now, &mut ())?;
         self.adc.settle();
         Ok(())
-    }
-    /// After the board resolves pins: interrupt pins start at their levels,
-    /// comparisons start settled, and no flag the load raised remains.
-    pub(crate) fn finish_load(&mut self, io: &crate::save_state::Io) {
-        self.comparators.settle();
-        self.control
-            .load_state(io, self.control.mode, self.gpio.irq_levels());
-        self.aec.take_requests();
     }
 }

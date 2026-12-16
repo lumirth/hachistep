@@ -662,5 +662,13 @@ impl Gpio {
             io.get(0xffeb) & 0x1c,
             io.get(0xffec) & 15,
         ];
+        // Port data reads give input pins' levels, so interrupt and counter
+        // inputs start at their captured levels and the board's first
+        // resolution finds no edge on them.
+        for (i, address) in [0xffd4, 0xffd6, 0xffdb, 0xffdc].into_iter().enumerate() {
+            self.levels[i] =
+                io.get(address) & !self.direction[i] | self.latch[i] & self.direction[i];
+        }
+        self.levels[4] = io.get(0xffde);
     }
 }

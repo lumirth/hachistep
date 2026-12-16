@@ -81,6 +81,33 @@ impl Axis {
         Ok(round(i128::from(self.output), SIGNAL) as i64)
     }
 
+    /// The response as a save state holds it: its age at `now`, output and
+    /// rate of change.
+    pub(super) fn save_state(&self, now: Time, b: &mut Vec<u8>) {
+        // Past 8 ms the response has fully settled (`decay`), so an older
+        // age is written as 16 ms with the same result.
+        let age = (now.raw() - self.at.raw()).min((16u128 << 64) / 1000);
+        b.extend_from_slice(&(age as u64).to_le_bytes());
+        b.extend_from_slice(&self.output.to_le_bytes());
+        b.extend_from_slice(&self.velocity.to_le_bytes());
+    }
+    pub(super) fn load_state(b: &[u8], now: Time) -> Result<Self, Error> {
+        let word = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("sized"));
+        let at = now
+            .raw()
+            .checked_sub(u128::from(word(0)))
+            .ok_or(Error::State(
+                "save-state sensor response is older than the machine",
+            ))?;
+        let axis = Self {
+            at: Time::from_raw(at),
+            output: word(8) as i64,
+            velocity: word(16) as i64,
+        };
+        axis.validate(now)?;
+        Ok(axis)
+    }
+
     pub(super) fn resume(&mut self, now: Time) {
         self.at = now;
     }

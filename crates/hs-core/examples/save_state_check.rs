@@ -132,6 +132,13 @@ impl Tally {
         self.failed += 1;
         let wrong: Vec<&str> = checks.iter().filter(|c| !c.1).map(|c| c.0).collect();
         println!("{name} at {t0:?}: {wrong:?} differ");
+        if wrong.contains(&"registers") {
+            println!(
+                "  original {:?}\n  loaded   {:?}",
+                original.registers(),
+                loaded.registers()
+            );
+        }
         if let Some(i) = first {
             let show = |e: Option<&(Time, String)>, base: Time| {
                 e.map(|(at, text)| format!("{:?} {text}", since(*at, base)))

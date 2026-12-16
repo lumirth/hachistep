@@ -7,7 +7,8 @@ mod link;
 mod output;
 mod timeline;
 use hs_core::{
-    diagnostic::Internals, Conditions, Duration, Images, Machine, StopReason, Stops, Time,
+    diagnostic::Internals, Conditions, Duration, Images, Machine, SaveOptions, StopReason, Stops,
+    Time,
 };
 use std::{fs, io, process::ExitCode, time::Instant};
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,6 +24,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         eeprom,
         load_checkpoint,
         save_checkpoint,
+        load_state,
+        save_state,
         milliseconds,
         input: inputs,
         out: out_dir,
@@ -56,6 +59,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .take((hs_core::Checkpoint::MAX_ENCODED_SIZE + 1) as u64)
             .read_to_end(&mut bytes)?;
         Machine::from_checkpoint(&hs_core::Checkpoint::decode(&bytes)?)
+    } else if let Some(path) = load_state {
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(16 << 20)
+            .read_to_end(&mut bytes)?;
+        let firmware = firmware.map(fs::read).transpose()?;
+        Machine::from_save_state(&bytes, firmware.as_deref())?
     } else {
         let firmware = fs::read(firmware.ok_or("--firmware is required")?)?;
         let eeprom = fs::read(eeprom.ok_or("--eeprom is required")?)?;
@@ -247,6 +257,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(e) = failure {
         return Err(e.into());
+    }
+    if let Some(path) = save_state {
+        let limit = m
+            .now()
+            .checked_add(Duration::from_millis(1000))
+            .ok_or("time overflow")?;
+        let (_, state) = m.run_to_save_state(limit, &[], &mut (), &SaveOptions::default())?;
+        let state = state.ok_or("the device stayed busy for a second after the run")?;
+        output::write_new(&path, &state)?;
+        println!("save_state_time={:?}", m.now());
     }
     Ok(())
 }

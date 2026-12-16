@@ -23,7 +23,7 @@ Integers are little-endian unless a field says otherwise. The file starts with a
 | --- | --- |
 | 0–7 | `PWSTATE\0` |
 | 8–9 | Format version, 1 |
-| 10–11 | Flags, 0 |
+| 10–11 | Flags, 0; a reader refuses any other value |
 
 Chunks follow until the end of the file. Each is a four-byte ASCII tag, a `u32`
 payload length, and the payload. A tag that starts with an uppercase letter is
@@ -125,7 +125,9 @@ State the hardware manual describes that no register shows.
 
 The oscillator phases keep the two crystals and the on-chip oscillator in step
 as they were. They are asynchronous on real hardware; keeping their phase is
-what makes a loaded walker repeat the original exactly.
+what makes a loaded walker repeat the original exactly. The remainder is finer
+than any hardware measures: a writer without one writes 0, and a reader may
+ignore it.
 
 ### `EEPR`, 65,538 bytes
 
@@ -135,7 +137,7 @@ what makes a loaded walker repeat the original exactly.
 | 65536 | Status register's nonvolatile bits: SRWD, BP1, BP0 |
 | 65537 | Write enable latch, 0 or 1 |
 
-### `SENS`, 124 bytes
+### `SENS`, 609 bytes
 
 | Bytes | Field |
 | --- | --- |
@@ -145,6 +147,10 @@ what makes a loaded walker repeat the original exactly.
 | 82 | 1 while new data awaits reading |
 | 83–91 | Shadowed acceleration for x, y, z: three bytes each, 1 if an LSB read has locked the MSB, then LSB and MSB |
 | 92–123 | Interrupt criteria, below |
+| 124–140 | Conversion cycle: `u64` time to its next step in 2⁻⁶⁴ s, `u64` remainder as in `HIDN`, then the last step taken, counted within each millisecond's 12, 0–11. 0 while the sensor sleeps or starts up |
+| 141–212 | Analog front end for x, y, z: `u64` age in 2⁻⁶⁴ s (at most 16 ms; it has settled by 8 ms), then `i64` output and `i64` rate of change, in 2⁻²⁴ µg |
+| 213–218 | Latest filtered codes for x, y, z, `i16` |
+| 219–608 | Bandwidth filter for x, y, z: next history slot, samples held (up to 64), then the last 64 ADC codes, `i16` each |
 
 The interrupt criteria follow Bosch's description of low-g, high-g and
 any-motion detection:
@@ -161,11 +167,6 @@ any-motion detection:
 | 120 | Any-motion clear count |
 | 121 | Bit 0 motion active, 1 motion output, 2 motion latched, 3 alert mode |
 | 122–123 | Low-g and high-g durations in effect |
-
-The filter's history isn't kept. A reader fills the filter from the
-acceleration in `PINS` and restarts the conversion cycle, so samples in the
-first filter period can differ from the original's when acceleration was
-changing.
 
 ### `LCD `, 4,389 bytes
 
@@ -236,5 +237,7 @@ start at their captured levels without an edge.
 
 Given the same inputs, a loaded state behaves as the walker it came from did:
 the same RAM, EEPROM, display and events at the same times after capture. The
-exceptions are sensor samples in the first filter period while acceleration
-changes, and the display's scan phase.
+exception is the display's scan phase.
+
+A firmware image given with a state must match `INFO`'s hash, even when `FLSH`
+makes it unnecessary.

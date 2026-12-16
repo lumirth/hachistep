@@ -21,12 +21,15 @@ pub enum Error {
     Framing,
     /// A time beyond the representable range.
     Overflow,
+    /// An edge earlier than one already taken.
+    Order,
 }
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Framing => "infrared signal is not 115200 baud 8N1",
             Self::Overflow => "infrared time overflow",
+            Self::Order => "infrared edges arrived out of time order",
         })
     }
 }
@@ -53,7 +56,8 @@ impl Decoder {
         match &mut self.frame {
             None => self.frame = Some((at, 1)),
             Some((start, pulses)) => {
-                let cell = (at.raw() - start.raw() + BIT.raw() / 2) / BIT.raw();
+                let since = at.raw().checked_sub(start.raw()).ok_or(Error::Order)?;
+                let cell = (since + BIT.raw() / 2) / BIT.raw();
                 if cell < 10 {
                     *pulses |= 1 << cell;
                 } else {

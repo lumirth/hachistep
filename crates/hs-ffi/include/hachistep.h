@@ -180,7 +180,8 @@ int32_t hs_run_until(HsMachine *machine, uint64_t end_ns, const HsInput *inputs,
 int32_t hs_save_state(const HsMachine *machine, const HsSaveOptions *options,
                       HsBytes *out);
 /* Run on to the first instant a save state can be captured, at most to end_ns,
- * and capture it there. out is empty if end_ns or a stop came first. */
+ * and capture it there. If end_ns or a stop came first, returns HS_BUSY with out
+ * empty; result still says how far the machine ran. */
 int32_t hs_run_to_save_state(HsMachine *machine, uint64_t end_ns,
                              const HsInput *inputs, size_t count,
                              HsEventFn on_event, void *context, uint32_t flags,
@@ -220,6 +221,8 @@ int32_t hs_ir_decoder_new(HsIrDecoder **out);
 int32_t hs_ir_decoder_edge(HsIrDecoder *decoder, uint64_t at_ns, bool emitting,
                            HsBytes *burst);
 int32_t hs_ir_decoder_burst(HsIrDecoder *decoder, uint64_t now_ns, HsBytes *burst);
+/* Whether a byte or burst is still arriving. */
+bool hs_ir_decoder_busy(const HsIrDecoder *decoder);
 void hs_ir_decoder_free(HsIrDecoder *decoder);
 /* The encoder turns bytes into light inputs for a receiving walker, sent from
  * at_ns or after its previous bytes. inputs needs room for 18 per byte. */

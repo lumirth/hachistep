@@ -168,8 +168,13 @@ impl Cpu {
     /// Registers, then interrupt deferral and the retained next fetch;
     /// `mode` fills byte 35.
     /// An instruction begun without an access yet is saved from its origin.
+    /// Whether the CPU can be captured: between instructions, with no
+    /// interrupt being accepted.
+    pub(crate) fn capturable(&self) -> bool {
+        self.between_instructions() && self.accepted_vector.is_none()
+    }
     pub(crate) fn save_state(&self, mode: u8) -> Result<[u8; Self::SAVE_STATE_SIZE], Error> {
-        if !self.between_instructions() || self.accepted_vector.is_some() {
+        if !self.capturable() {
             return Err(crate::save_state::busy("an instruction"));
         }
         let mut origin;

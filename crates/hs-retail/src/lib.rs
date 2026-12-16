@@ -152,7 +152,7 @@ pub fn catch_up(machine: &mut Machine, clock: u32, steps: &[HourSteps]) -> Resul
     for hour in first..=last {
         let steps = credits.get(&hour).copied().unwrap_or(0);
         walker.credit(steps);
-        result.steps += steps;
+        result.steps = result.steps.saturating_add(steps);
         if hour == last {
             break;
         }
@@ -170,9 +170,11 @@ pub fn catch_up(machine: &mut Machine, clock: u32, steps: &[HourSteps]) -> Resul
         .set_u32(save::RTC_SECONDS, clock.wrapping_add(drift));
     walker.minutes(clock / 60 - minute);
     // A resting walker takes one motion sample each second.
-    let sample = u32::from(walker.state.byte(ram::SAMPLE_INDEX)) + (clock - start);
-    walker.state.0[ram::SAMPLE_INDEX] = (sample % ram::SAMPLES) as u8;
-    let social = u32::from(walker.state.u16(ram::SOCIAL_SECONDS)) + (clock - start);
+    let seconds = clock - start;
+    let sample =
+        (u32::from(walker.state.byte(ram::SAMPLE_INDEX)) + seconds % ram::SAMPLES) % ram::SAMPLES;
+    walker.state.0[ram::SAMPLE_INDEX] = sample as u8;
+    let social = u32::from(walker.state.u16(ram::SOCIAL_SECONDS)).saturating_add(seconds);
     walker
         .state
         .set_u16(ram::SOCIAL_SECONDS, social.min(3600) as u16);
@@ -194,8 +196,11 @@ pub fn catch_up(machine: &mut Machine, clock: u32, steps: &[HourSteps]) -> Resul
         ..time
     };
 
-    walker.write(machine)?;
-    machine.set_rtc(calendar, rest.since_second)?;
+    // Apply to a copy so a failure leaves the machine as it was.
+    let mut caught_up = machine.clone();
+    walker.write(&mut caught_up)?;
+    caught_up.set_rtc(calendar, rest.since_second)?;
+    *machine = caught_up;
     Ok(result)
 }
 
@@ -239,10 +244,22 @@ impl State {
     /// How far the seconds counter runs ahead of the RTC, within half a day.
     /// The counter loses a second whenever two RTC second interrupts merge
     /// while the firmware masks interrupts, as it does through a slow link.
+    /// Zero until the firmware has read a valid time from the RTC, as just
+    /// after boot.
     fn drift(&self) -> u32 {
-        let digits = |bcd: u8| u32::from(bcd >> 4) * 10 + u32::from(bcd & 15);
+        let digits = |bcd: u8, limit: u32| {
+            let (tens, ones) = (u32::from(bcd >> 4), u32::from(bcd & 15));
+            (ones < 10 && tens * 10 + ones < limit).then_some(tens * 10 + ones)
+        };
         let shadow = &self.0[ram::TIME..ram::TIME + 3];
-        let rtc = digits(shadow[2]) * 3600 + digits(shadow[1]) * 60 + digits(shadow[0]);
+        let (Some(hours), Some(minutes), Some(seconds)) = (
+            digits(shadow[2], 24),
+            digits(shadow[1], 60),
+            digits(shadow[0], 60),
+        ) else {
+            return 0;
+        };
+        let rtc = hours * 3600 + minutes * 60 + seconds;
         let ahead = (self.u32(save::RTC_SECONDS) % 86_400 + 86_400 - rtc) % 86_400;
         if ahead > 43_200 {
             ahead.wrapping_sub(86_400)
@@ -353,9 +370,13 @@ impl Walker {
         s.set_u32(ram::DAILY_STEPS, today.min(save::DAILY_STEPS_MAX));
         let total = s.u32(save::TOTAL_STEPS).saturating_add(steps);
         s.set_u32(save::TOTAL_STEPS, total.min(save::TOTAL_STEPS_MAX));
-        let toward = u32::from(s.byte(save::STEPS_TOWARD_WATT)) + steps;
-        let watts = u32::from(s.u16(save::WATTS)).saturating_add(toward / save::STEPS_PER_WATT);
-        s.0[save::STEPS_TOWARD_WATT] = (toward % save::STEPS_PER_WATT) as u8;
+        // Whole watts and the remainder, without summing past u32::MAX.
+        let pending = u32::from(s.byte(save::STEPS_TOWARD_WATT));
+        let earned = steps / save::STEPS_PER_WATT
+            + (pending + steps % save::STEPS_PER_WATT) / save::STEPS_PER_WATT;
+        let watts = u32::from(s.u16(save::WATTS)).saturating_add(earned);
+        s.0[save::STEPS_TOWARD_WATT] =
+            ((pending + steps % save::STEPS_PER_WATT) % save::STEPS_PER_WATT) as u8;
         s.set_u16(save::WATTS, watts.min(save::WATTS_MAX) as u16);
     }
 

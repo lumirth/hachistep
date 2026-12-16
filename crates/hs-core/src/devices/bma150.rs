@@ -801,8 +801,13 @@ impl Bma150 {
 }
 
 impl Bma150 {
-    pub(crate) const SAVE_STATE_SIZE: usize = 92 + interrupts::Interrupts::SAVE_STATE_SIZE;
-    pub(crate) fn save_state(&self) -> Result<Vec<u8>, Error> {
+    pub(crate) const SAVE_STATE_SIZE: usize = 92
+        + interrupts::Interrupts::SAVE_STATE_SIZE
+        + 17
+        + 3 * 24
+        + 6
+        + filter::Filter::SAVE_STATE_SIZE;
+    pub(crate) fn save_state(&self, now: Time) -> Result<Vec<u8>, Error> {
         if self.nv_operation.is_some() || self.image_deadline.is_some() {
             return Err(crate::save_state::busy("a sensor calibration write"));
         }
@@ -841,6 +846,28 @@ impl Bma150 {
             }
         }
         self.interrupts.save_state(&mut b);
+        // The conversion cycle: time to its next step, and which of the
+        // twelve steps in each millisecond that is.
+        match self
+            .next_sample()
+            .map(|_| self.sample_clock.next_after(now))
+        {
+            Some(Ok((next, fraction))) => {
+                b.extend_from_slice(&((next.raw() - now.raw()) as u64).to_le_bytes());
+                b.extend_from_slice(&fraction.to_le_bytes());
+                b.push((self.sample_clock.ordinal() % 12) as u8);
+            }
+            _ => b.extend_from_slice(&[0; 17]),
+        }
+        // The analog front end, the latest filtered codes and the digital
+        // filter's sample history.
+        for axis in &self.analog {
+            axis.save_state(now, &mut b);
+        }
+        for code in self.filtered {
+            b.extend_from_slice(&code.to_le_bytes());
+        }
+        self.filter.save_state(&mut b);
         debug_assert_eq!(b.len(), Self::SAVE_STATE_SIZE);
         Ok(b)
     }
@@ -868,24 +895,36 @@ impl Bma150 {
         }
         s.set_temperature(temperature_millicelsius);
         s.input = input;
-        let inputs = [input.x, input.y, input.z];
-        s.analog = core::array::from_fn(|axis| analog::Axis::new(now, inputs[axis]));
         s.filter = filter::Filter::new(s.registers[0x14] & 7);
         s.interrupts = interrupts::Interrupts::load_state(&b[92..])?;
         s.wake_deadline = None;
         s.sample_clock = Clock::new(now, 12000, 1)?;
-        let range = s.range_g();
-        let codes = core::array::from_fn(|axis| {
-            if s.registers[0x0a] & 8 != 0 {
-                return 0;
+        let mut at = 92 + interrupts::Interrupts::SAVE_STATE_SIZE;
+        let cycle = &b[at..at + 17];
+        let ahead = u64::from_le_bytes(cycle[..8].try_into().expect("sized"));
+        if ahead != 0 {
+            let fraction = u64::from_le_bytes(cycle[8..16].try_into().expect("sized"));
+            if u128::from(ahead) > s.sample_clock.whole + 1 || cycle[16] >= 12 {
+                return Err(Error::State("save-state sensor cycle out of range"));
             }
-            let offset = (i64::from(s.registers[0x1a + axis]) << 2)
-                | i64::from(s.registers[0x16 + axis] >> 6);
-            let acceleration = i64::from(inputs[axis]) + (offset - 512) * 31_250;
-            ((acceleration * 512) / (range * 1_000_000)).clamp(-512, 511) as i16
-        });
-        s.filter.settle(codes);
-        s.filtered = codes;
+            let next = Time::from_raw(now.raw() + u128::from(ahead));
+            s.sample_clock = s.sample_clock.ending_before(next, fraction)?;
+            s.sample_clock.ordinal = u64::from(cycle[16]);
+        }
+        at += 17;
+        for axis in 0..3 {
+            s.analog[axis] = analog::Axis::load_state(&b[at..at + 24], now)?;
+            at += 24;
+        }
+        for axis in 0..3 {
+            s.filtered[axis] = i16::from_le_bytes([b[at], b[at + 1]]);
+            at += 2;
+        }
+        s.filter
+            .load_state(&b[at..at + filter::Filter::SAVE_STATE_SIZE])?;
+        if !s.filtered.iter().all(|v| (-512..=511).contains(v)) {
+            return Err(Error::State("save-state sensor code out of range"));
+        }
         Ok(s)
     }
 }

@@ -37,18 +37,27 @@ pub struct LinkOptions {
 }
 #[derive(Args, Clone)]
 pub struct Options {
+    /// Firmware image. With --load-state, optional, and checked against the
+    /// state's firmware hash.
     #[arg(
         long,
-        required_unless_present = "load_checkpoint",
+        required_unless_present_any = ["load_checkpoint", "load_state"],
         conflicts_with = "load_checkpoint"
     )]
     pub firmware: Option<PathBuf>,
     #[arg(
         long,
-        required_unless_present = "load_checkpoint",
-        conflicts_with = "load_checkpoint"
+        required_unless_present_any = ["load_checkpoint", "load_state"],
+        conflicts_with_all = ["load_checkpoint", "load_state"]
     )]
     pub eeprom: Option<PathBuf>,
+    /// Load a save state (docs/save-state.md). The device resumes at 1000 ms.
+    #[arg(long, conflicts_with_all = ["load_checkpoint", "sensor_nv", "status", "supply_mv", "avcc_mv", "battery_drop_mv"])]
+    pub load_state: Option<PathBuf>,
+    /// After the run, run on to the first instant a save state can be
+    /// captured, at most a second, and write it to a new file there.
+    #[arg(long)]
+    pub save_state: Option<PathBuf>,
     /// Restore a checkpoint: the full session, including flash and all nonvolatile contents.
     #[arg(long, conflicts_with_all = ["sensor_nv", "status", "supply_mv", "avcc_mv", "battery_drop_mv"])]
     pub load_checkpoint: Option<PathBuf>,

@@ -91,11 +91,13 @@ let machine = Machine::from_save_state(&fs::read("walker.pwstate")?, None)?;
 A save state holds nothing in progress, so `machine.save_state(&options)` refuses
 with `Error::Busy` while a bus access, transfer, conversion or nonvolatile write is
 under way. `run_to_save_state` runs on to the next instant capture succeeds,
-usually within microseconds, and is the same run `run_until` would make. Its
+usually within a millisecond of walker time, and is the same run `run_until`
+would make. Its
 result says how many inputs it consumed. The flash is included by default;
 `SaveOptions { flash: false, .. }` leaves it out, for sharing a state without the
 firmware, when the firmware hasn't reprogrammed it. Loading such a state needs
-the firmware: `from_save_state(bytes, Some(firmware))`. `SaveStateInfo::inspect`
+the firmware: `from_save_state(bytes, Some(firmware))`. Firmware given with any
+state must match the one it names. `SaveStateInfo::inspect`
 reads a state's firmware hash, whether it holds the flash, and its capture time
 without loading it. A loaded machine starts at one second, so schedule inputs from
 `machine.now()`, and apply the frontend's live inputs as it resumes.

@@ -95,6 +95,10 @@ impl<'a> Chunks<'a> {
             u16::from_le_bytes([bytes[8], bytes[9]]) == VERSION,
             "save state from an unknown format version",
         )?;
+        require(
+            bytes[10] == 0 && bytes[11] == 0,
+            "save state uses header flags this version does not know",
+        )?;
         let mut chunks = Self {
             critical: [None; 10],
             wall: None,
@@ -212,33 +216,11 @@ impl Machine {
     /// [`Machine::run_to_save_state`]. This neither advances the machine nor
     /// changes it.
     pub fn save_state(&self, options: &SaveOptions) -> Result<Vec<u8>, Error> {
+        self.board_capturable()?;
         let inputs = self.inputs();
-        if inputs.reset_pin == Some(false)
-            || !inputs.nmi_pin
-            || inputs.digital_pins.iter().any(Option::is_some)
-            || inputs.analog_pins.iter().any(Option::is_some)
-            || self.board.conditions.avcc_override_millivolts.is_some()
-        {
-            return Err(Error::BadInput("save states hold no test fixtures"));
-        }
         let mut view = self.clone_state();
         let b = &mut view.board;
         let now = b.now;
-        if b.fault.is_some() {
-            return Err(Error::BadInput("the machine has faulted"));
-        }
-        if !b.connected || b.power.deadline().is_some() || !b.power.mcu() {
-            return Err(busy("a power change"));
-        }
-        if b.reset_asserted || b.reset_release.is_some() || b.watchdog_reset.is_some() {
-            return Err(busy("a reset"));
-        }
-        if b.pending.is_some() {
-            return Err(busy("a bus access"));
-        }
-        if b.resume_after.is_some() {
-            return Err(busy("a sleep or wake transition"));
-        }
         b.sensor.sync_local_until(now, true)?;
         if b.mcu.sync(now, &mut ())? {
             return Err(busy("a watchdog reset"));
@@ -251,17 +233,20 @@ impl Machine {
             .save_state(mode_byte(view.board.mcu.control.mode))?;
         let b = &view.board;
         let (eeprom, status, wel) = b.eeprom.save_state()?;
-        let sensor = b.sensor.save_state()?;
+        let sensor = b.sensor.save_state(now)?;
         let lcd = b.lcd.save_state()?;
         let flash = b.mcu.firmware(now);
-        let modified = Sha256::digest(&flash[..])[..] != b.firmware_origin[..];
-        if !options.flash && modified {
+        if !options.flash && Sha256::digest(&flash[..])[..] != b.firmware_origin[..] {
             return Err(Error::BadInput(
                 "the firmware has reprogrammed the flash, so the state must include it",
             ));
         }
 
-        let mut out = Vec::with_capacity(200 * 1024);
+        let chunks: usize = TAGS.iter().map(|(_, size)| 8 + size).sum();
+        let flash_chunk = 8 + crate::mcu::FLASH_SIZE;
+        let mut out = Vec::with_capacity(
+            12 + chunks - usize::from(!options.flash) * flash_chunk + 2 * 8 + 10 + 26,
+        );
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -316,6 +301,40 @@ impl Machine {
         Ok(out)
     }
 
+    /// What [`Machine::save_state`] can check without copying the machine:
+    /// test fixtures, faults, and work in flight on the board or in the CPU.
+    fn board_capturable(&self) -> Result<(), Error> {
+        let inputs = self.inputs();
+        if inputs.reset_pin == Some(false)
+            || !inputs.nmi_pin
+            || inputs.digital_pins.iter().any(Option::is_some)
+            || inputs.analog_pins.iter().any(Option::is_some)
+            || self.board.conditions.avcc_override_millivolts.is_some()
+        {
+            return Err(Error::BadInput("save states hold no test fixtures"));
+        }
+        let b = &self.board;
+        if b.fault.is_some() {
+            return Err(Error::BadInput("the machine has faulted"));
+        }
+        if !b.connected || b.power.deadline().is_some() || !b.power.mcu() {
+            return Err(busy("a power change"));
+        }
+        if b.reset_asserted || b.reset_release.is_some() || b.watchdog_reset.is_some() {
+            return Err(busy("a reset"));
+        }
+        if b.pending.is_some() {
+            return Err(busy("a bus access"));
+        }
+        if !self.cpu.capturable() {
+            return Err(busy("an instruction"));
+        }
+        if b.resume_after.is_some() {
+            return Err(busy("a sleep or wake transition"));
+        }
+        Ok(())
+    }
+
     /// Run on to the first instant a save state can be captured, no later
     /// than `end`, and capture it there; `None` if `end` or a stop requested
     /// by `out` came first. The run is [`Machine::run_until`] stopped early,
@@ -329,43 +348,47 @@ impl Machine {
         out: &mut dyn Output,
         options: &SaveOptions,
     ) -> Result<(RunResult, Option<Vec<u8>>), Error> {
-        // A debugger's watch hit carried to its next run waits aside.
-        let carried = self.board.stops.take();
-        let result = self.seek_save_state(end, inputs, out, options);
-        *self.board.stops = carried;
-        result
-    }
-    fn seek_save_state(
-        &mut self,
-        end: Time,
-        inputs: &[TimedInput],
-        out: &mut dyn Output,
-        options: &SaveOptions,
-    ) -> Result<(RunResult, Option<Vec<u8>>), Error> {
         let mut result = RunResult {
             now: self.board.now,
             inputs_consumed: 0,
             reason: StopReason::Horizon,
         };
+        // Work in the CPU or on the bus ends within an instruction, so the run
+        // advances one instruction at a time while it lasts. A busy device can
+        // take milliseconds, so the run skips ahead in growing steps instead
+        // of copying the machine to check after every instruction.
+        let mut skip = Duration::from_micros(10);
+        let mut every_instruction = Some(access::StopSet::every_instruction());
+        // As in run_until, a debugger's watch hit carried to its next run
+        // does not survive a plain run.
+        *self.board.stops = None;
         loop {
-            match self.save_state(options) {
-                Ok(state) => return Ok((result, Some(state))),
-                Err(Error::Busy(_)) => {}
+            let step = match self.board_capturable() {
+                Ok(()) => match self.save_state(options) {
+                    Ok(state) => return Ok((result, Some(state))),
+                    Err(Error::Busy(_)) => {
+                        let at = self.board.now.checked_add(skip);
+                        skip = Duration::from_raw(
+                            (skip.raw() * 2).min(Duration::from_micros(100).raw()),
+                        );
+                        at.map_or(end, |t| t.min(end))
+                    }
+                    Err(e) => return Err(e),
+                },
+                Err(Error::Busy(_)) => {
+                    // A sleeping CPU begins no instruction, so a device can
+                    // finish within the step instead.
+                    let at = self.board.now.checked_add(Duration::from_micros(100));
+                    *self.board.stops = every_instruction.take();
+                    at.map_or(end, |t| t.min(end))
+                }
                 Err(e) => return Err(e),
-            }
+            };
             if self.board.now >= end || result.reason == StopReason::Output {
                 return Ok((result, None));
             }
-            // A sleeping CPU begins no instruction, so devices finish within
-            // short horizons instead.
-            let step = self
-                .board
-                .now
-                .checked_add(Duration::from_micros(100))
-                .map_or(end, |t| t.min(end));
-            *self.board.stops = Some(access::StopSet::every_instruction());
             let run = self.run(step, &inputs[result.inputs_consumed..], out);
-            *self.board.stops = None;
+            every_instruction = self.board.stops.take().or(every_instruction);
             let run = run?;
             result = RunResult {
                 now: run.now,
@@ -380,20 +403,21 @@ impl Machine {
 
     /// Load a save state into a new machine. `firmware` is the 48 KiB flash
     /// image the walker started from; a state that includes its flash needs
-    /// none. The machine's first instant is one second, not zero, so that
+    /// none, and runs from its own flash. Given either way, it must be the
+    /// firmware the state names. The machine's first instant is one second, not zero, so that
     /// each oscillator can keep its phase; inputs follow [`Machine::now`].
     pub fn from_save_state(bytes: &[u8], firmware: Option<&[u8]>) -> Result<Self, Error> {
         let chunks = Chunks::parse(bytes)?;
         let info = chunks.info()?;
+        if let Some(firmware) = firmware {
+            require(
+                Sha256::digest(firmware)[..] == info.firmware_sha256[..],
+                "the firmware is not the one this save state started from",
+            )?;
+        }
         let flash = match (chunks.critical[FLSH], firmware) {
             (Some(flash), _) => &flash[..crate::mcu::FLASH_SIZE],
-            (None, Some(firmware)) => {
-                require(
-                    Sha256::digest(firmware)[..] == info.firmware_sha256[..],
-                    "the firmware is not the one this save state started from",
-                )?;
-                firmware
-            }
+            (None, Some(firmware)) => firmware,
             (None, None) => {
                 return Err(Error::BadInput(
                     "this save state needs the firmware it started from",
@@ -468,7 +492,6 @@ impl Machine {
         let b = &mut m.board;
         b.assume_serial_levels();
         b.resolve_board(&mut ())?;
-        b.mcu.finish_load(&io);
         b.changed_peripherals = schedule::ALL;
         b.refresh_deadline()?;
         Ok(m)

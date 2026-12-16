@@ -108,6 +108,13 @@ device's images and initial conditions, and needs the matching hachistep revisio
 
 `--save-checkpoint NEW_FILE` saves a checkpoint without requesting the whole output directory.
 A checkpoint preserves work in progress, such as a partly completed EEPROM write.
+
+A [save state](save-state.md) lasts across hachistep revisions and other emulators.
+`--save-state NEW_FILE` runs on past the horizon to the first instant one can be
+captured, at most a second, writes it there and prints `save_state_time`; the other
+outputs describe the horizon. `--load-state FILE` resumes it at 1000 ms, so give a
+later `--milliseconds`. `--firmware` is optional with it and must match the state's
+firmware.
 Loading exported EEPROM and firmware images starts a fresh device using those bytes.
 
 ## Connect two devices

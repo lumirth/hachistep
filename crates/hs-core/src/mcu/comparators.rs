@@ -325,15 +325,3 @@ impl Comparators {
         self.channels.iter().any(|c| c.due.is_some())
     }
 }
-
-impl Comparators {
-    /// Comparisons a load started finish at once, without raising flags.
-    pub(crate) fn settle(&mut self) {
-        for c in &mut self.channels {
-            if c.due.take().is_some() {
-                c.settling = false;
-                c.result = c.target;
-            }
-        }
-    }
-}

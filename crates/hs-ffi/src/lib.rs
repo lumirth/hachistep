@@ -350,6 +350,8 @@ fn event(event: &Event) -> Option<HsEvent> {
             [domain_index(domain), offset.into(), length.into()],
         ),
         Event::Reset { at, watchdog } => (at, EVENT_RESET, [u32::from(watchdog), 0, 0]),
+        // Only `Event::Bus` reaches here: it exists when another crate in the
+        // build enables hs-core's `trace` feature, so it can't be named here.
         #[allow(unreachable_patterns)]
         _ => return None,
     };
@@ -499,7 +501,14 @@ pub unsafe extern "C" fn hs_run_to_save_state(
         if !result.is_null() {
             unsafe { result.write(run_result(run)) };
         }
-        unsafe { store(out, state.map_or(HsBytes::EMPTY, HsBytes::from)) }
+        let Some(state) = state else {
+            unsafe { store(out, HsBytes::EMPTY)? };
+            return Err(Failure(
+                BUSY,
+                "no instant to capture a save state came before the end or a stop".into(),
+            ));
+        };
+        unsafe { store(out, HsBytes::from(state)) }
     })
 }
 
@@ -782,6 +791,12 @@ pub unsafe extern "C" fn hs_ir_decoder_burst(
     })
 }
 
+/// Whether a byte or burst is still arriving; false for a null decoder.
+#[no_mangle]
+pub unsafe extern "C" fn hs_ir_decoder_busy(decoder: *const HsIrDecoder) -> bool {
+    unsafe { decoder.as_ref() }.is_some_and(|d| d.0.busy())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hs_ir_decoder_free(decoder: *mut HsIrDecoder) {
     if !decoder.is_null() {
@@ -807,10 +822,14 @@ pub unsafe extern "C" fn hs_ir_encoder_bytes(
     guard(|| {
         let encoder = unsafe { handle(encoder)? };
         let data = unsafe { bytes(data, len)? };
-        if cap < data.len() * 18 || (inputs.is_null() && !data.is_empty()) {
+        let needed = data
+            .len()
+            .checked_mul(18)
+            .ok_or_else(|| fail("too many bytes"))?;
+        if cap < needed || (inputs.is_null() && !data.is_empty()) {
             return Err(fail("inputs need room for 18 per byte"));
         }
-        let mut pulses = Vec::with_capacity(data.len() * 18);
+        let mut pulses = Vec::with_capacity(needed);
         encoder.0.bytes(time(at_ns), data, &mut pulses)?;
         for (i, pulse) in pulses.iter().enumerate() {
             let Input::InfraredLevel(light) = pulse.input else {

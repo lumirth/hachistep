@@ -403,7 +403,7 @@ impl Session {
         }
     }
     fn image(&self) -> storage::Persistent {
-        storage::Persistent::capture(&self.machine, storage::hash(&self.firmware))
+        storage::Persistent::capture(&self.machine)
     }
     fn target(&self) -> Time {
         let micros = self.anchor.elapsed().as_micros().min(u64::MAX as u128) as u64;
@@ -561,7 +561,6 @@ impl Session {
     }
     fn capture_state(&self) -> PendingSession {
         PendingSession {
-            firmware: storage::hash(&self.firmware),
             checkpoint: self.machine.checkpoint(),
             motion: self.motion.clone(),
             next_motion: self.next_motion,

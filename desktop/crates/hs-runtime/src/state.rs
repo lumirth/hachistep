@@ -43,7 +43,6 @@ pub(crate) struct SavedSession {
 }
 
 pub(crate) struct PendingSession {
-    pub firmware: [u8; 32],
     pub checkpoint: Checkpoint,
     pub motion: Motion,
     pub next_motion: hs_core::Time,
@@ -53,7 +52,7 @@ pub(crate) struct PendingSession {
 impl PendingSession {
     pub(crate) fn encode(self) -> Result<SavedSession> {
         Ok(SavedSession {
-            firmware: self.firmware,
+            firmware: self.checkpoint.firmware_origin(),
             machine: self.checkpoint.encode()?,
             motion: self.motion,
             next_motion: self.next_motion,
@@ -91,7 +90,6 @@ impl Capture {
 impl SavedSession {
     fn decode(self) -> Result<PendingSession> {
         Ok(PendingSession {
-            firmware: self.firmware,
             checkpoint: Checkpoint::decode(&self.machine)?,
             motion: self.motion,
             next_motion: self.next_motion,
@@ -162,7 +160,7 @@ impl Worker {
         for (side, (member, saved)) in sessions.iter().enumerate() {
             let session = self.sessions.get(member).context("Player closed")?;
             ensure!(
-                storage::hash(&session.firmware) == saved.firmware,
+                session.machine.firmware_origin() == saved.checkpoint.firmware_origin(),
                 "Save state belongs to different firmware"
             );
             if let Some(link) = &capture.link {

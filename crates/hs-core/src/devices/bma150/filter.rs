@@ -79,12 +79,25 @@ impl Filter {
 }
 
 impl Filter {
-    /// A full window of `codes`, as after steady input.
-    pub(super) fn settle(&mut self, codes: [i16; 3]) {
-        for (axis, code) in codes.into_iter().enumerate() {
-            for _ in 0..self.window() {
-                self.push(axis, code);
+    pub(super) const SAVE_STATE_SIZE: usize = 3 * (2 + 64 * 2);
+    /// Each axis's next history slot, sample count and last 64 samples.
+    pub(super) fn save_state(&self, b: &mut Vec<u8>) {
+        for axis in 0..3 {
+            b.push(self.next[axis]);
+            b.push(self.count[axis]);
+            for code in self.history[axis] {
+                b.extend_from_slice(&code.to_le_bytes());
             }
         }
+    }
+    pub(super) fn load_state(&mut self, b: &[u8]) -> Result<(), crate::Error> {
+        for (axis, b) in b.chunks(2 + 64 * 2).take(3).enumerate() {
+            self.next[axis] = b[0];
+            self.count[axis] = b[1];
+            for (slot, code) in b[2..].chunks(2).enumerate() {
+                self.history[axis][slot] = i16::from_le_bytes([code[0], code[1]]);
+            }
+        }
+        self.rebuild()
     }
 }

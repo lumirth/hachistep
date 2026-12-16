@@ -42,9 +42,9 @@ struct LegacyTransaction {
 }
 
 impl Persistent {
-    pub fn capture(machine: &Machine, firmware_origin: [u8; 32]) -> Self {
+    pub fn capture(machine: &Machine) -> Self {
         Self {
-            firmware_origin,
+            firmware_origin: machine.firmware_origin(),
             images: machine.images(),
         }
     }
