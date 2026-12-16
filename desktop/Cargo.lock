@@ -3018,7 +3018,6 @@ name = "hs-core"
 version = "0.7.2"
 dependencies = [
  "blip_buf",
- "borsh",
  "sha2 0.10.9",
 ]
 
@@ -3058,6 +3057,7 @@ version = "0.7.2"
 dependencies = [
  "anyhow",
  "borsh",
+ "chrono",
  "cpal",
  "gilrs",
  "hs-core",

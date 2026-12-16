@@ -325,7 +325,7 @@ impl PlayerView {
                         let name = settings::filename(path);
                         if let Some(slot) = name
                             .strip_prefix("slot-")
-                            .and_then(|s| s.strip_suffix(".hstepstate"))
+                            .and_then(|s| s.strip_suffix(".pwstate"))
                         {
                             format!("Saved slot {slot}")
                         } else {
@@ -1279,7 +1279,7 @@ impl PlayerView {
             } else {
                 let name = match operation {
                     FileCommand::SaveEepromAs => "walker.bin",
-                    FileCommand::SaveState => "walker.hstepstate",
+                    FileCommand::SaveState => "walker.pwstate",
                     FileCommand::Screenshot => "screen.png",
                     _ => unreachable!(),
                 };

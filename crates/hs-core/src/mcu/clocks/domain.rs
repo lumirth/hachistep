@@ -5,7 +5,7 @@ use crate::{
     time::{Clock, Time},
 };
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Domain {
     pub clock: Clock,
     pub running: bool,
@@ -64,20 +64,4 @@ impl Domain {
     }
 }
 
-impl Domain {
-    pub(super) fn validate(&self, now: Time) -> Result<(), Error> {
-        crate::state::require(
-            self.held_at <= now && (self.running || self.held_at >= self.clock.at),
-            "invalid held clock phase",
-        )?;
-        self.clock.validate(self.time(now))?;
-        crate::state::require(
-            self.running
-                || self
-                    .clock
-                    .edges_before(Time::from_raw(self.held_at.raw().saturating_add(1)))
-                    == 0,
-            "stopped clock has unsettled edges",
-        )
-    }
-}
+impl Domain {}

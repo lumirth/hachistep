@@ -7,7 +7,6 @@ pub use access::{Debugger, Stops, Watch};
 mod execution;
 mod save_state;
 mod serial;
-mod state;
 use crate::{
     cpu::{alu::I, Action, Cpu, Registers, Width},
     devices::{bma150::Bma150, m95512::M95512, nt7508::Nt7508},
@@ -76,7 +75,7 @@ impl Images {
 }
 /// Physical conditions at construction. Use timestamped [`Input`] changes for
 /// conditions that vary during execution.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conditions {
     pub clocks: Frequencies,
     pub supply_millivolts: u16,
@@ -119,7 +118,7 @@ pub struct RunResult {
     pub inputs_consumed: usize,
     pub reason: StopReason,
 }
-/// Execution-cost counters. Captures exclude them and restoration resets
+/// Execution-cost counters. Save states exclude them and loading resets
 /// them; they do not describe guest-visible state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Statistics {
@@ -128,7 +127,7 @@ pub struct Statistics {
     pub resets: u64,
     pub peripheral_boundaries: u64,
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pending {
     action: Action,
     wait: ClockWait,
@@ -137,9 +136,8 @@ struct Pending {
     lane: u8,
     high: u8,
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 enum Resume {
     Sleep(ClockWait) = 0,
     Wake { wait: ClockWait, direct: bool } = 1,
@@ -151,26 +149,12 @@ impl Resume {
         }
     }
 }
-/// In-memory hardware checkpoint, including unfinished operations and emulated
-/// time. Host input queues, delivered events and audio history remain caller state.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Checkpoint {
-    state: Machine,
-}
-
 /// One device with owned hardware state. Run calls require exclusive mutable
 /// access; independent instances share no hardware state or callbacks.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Machine {
     cpu: Cpu,
     board: Board,
-}
-impl Clone for Checkpoint {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone_state(),
-        }
-    }
 }
 impl Clone for Machine {
     fn clone(&self) -> Self {
@@ -342,7 +326,8 @@ impl Machine {
         self.board.lcd.contrast()
     }
     /// Latched core failure. The session rejects further execution and edits;
-    /// restore a healthy checkpoint or construct a new machine to recover.
+    /// load a save state, use a clone made earlier, or construct a new machine
+    /// to recover.
     /// Rejected input validation and host callback failures do not latch a fault.
     pub fn fault(&self) -> Option<&Error> {
         self.board.fault.as_ref()
@@ -365,34 +350,6 @@ impl Machine {
         let t = self.board.observation_time();
         view.sync(t, &mut ())?;
         view.peek8(address)
-    }
-    /// Capture without advancing execution or emitting events. Diagnostic totals
-    /// are excluded. Record the caller's input cursor and output position alongside it.
-    pub fn checkpoint(&self) -> Checkpoint {
-        let mut state = self.clone_state();
-        state.cpu.retired = 0;
-        state.cpu.interrupt_entries = 0;
-        state.board.stats = Statistics::default();
-        state.board.mcu.ssu.transmitted = 0;
-        state.board.mcu.ssu.received = 0;
-        state.board.mcu.sci.transmitted = 0;
-        state.board.mcu.sci.received = 0;
-        *state.board.stops = None;
-        Checkpoint { state }
-    }
-    /// Atomically restore the same firmware lineage, including all saved NV cells.
-    pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<(), Error> {
-        crate::state::require(
-            self.board.firmware_origin == checkpoint.state.board.firmware_origin,
-            "checkpoint belongs to different firmware",
-        )?;
-        *self = checkpoint.state.clone();
-        Ok(())
-    }
-    /// Construct from captured state, including its firmware identity.
-    /// Diagnostic counters start at zero after either typed or file restoration.
-    pub fn from_checkpoint(checkpoint: &Checkpoint) -> Self {
-        checkpoint.state.clone()
     }
     /// Captures and projections need hardware state without runnable caches.
     fn clone_state(&self) -> Self {

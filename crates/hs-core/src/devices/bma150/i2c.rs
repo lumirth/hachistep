@@ -2,18 +2,16 @@
 //! SPI. The BMA150 datasheet section 4.1 defines the serial edge sequences.
 use super::*;
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 enum Receive {
     Address = 0,
     Control = 1,
     Data = 2,
 }
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 enum Following {
     Control = 0,
     Data = 1,
@@ -21,9 +19,8 @@ enum Following {
     Idle = 3,
 }
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 enum Phase {
     Idle = 0,
     Receive(Receive) = 1,
@@ -33,7 +30,7 @@ enum Phase {
     MasterAcknowledge(Option<bool>) = 4,
 }
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct State {
     phase: Phase,
     pointer: u8,
@@ -80,32 +77,6 @@ impl State {
             pointer: self.pointer,
             ..Self::default()
         };
-    }
-
-    pub(super) fn validate(&self, available: bool) -> Result<(), Error> {
-        use crate::state::require;
-        require(
-            self.pointer < 128
-                && (available || self.phase == Phase::Idle)
-                && match self.phase {
-                    Phase::Receive(_) => {
-                        !self.low && self.bits < 8 && u16::from(self.shift) < (1 << self.bits)
-                    }
-                    phase => {
-                        self.bits == 0
-                            && self.shift == 0
-                            && match phase {
-                                Phase::Idle | Phase::MasterAcknowledge(_) => !self.low,
-                                Phase::Acknowledge { edge, .. } => {
-                                    edge <= 2 && self.low == (edge != 0)
-                                }
-                                Phase::Read { sampled } => sampled <= 8,
-                                Phase::Receive(_) => unreachable!(),
-                            }
-                    }
-                },
-            "invalid sensor I2C state",
-        )
     }
 }
 

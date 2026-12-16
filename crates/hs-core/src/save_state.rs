@@ -58,6 +58,11 @@ pub(crate) struct Hidden {
     /// Main, watch and on-chip oscillators: the time to each one's next
     /// edge, or zero while it is stopped.
     pub phases: [Phase; 3],
+    /// Main, watch and on-chip oscillators: the time until each starting one
+    /// oscillates, or zero.
+    pub starting: [u128; 3],
+    /// Whether the main crystal's next start is from cold, after supply loss.
+    pub cold_main: bool,
 }
 /// When an oscillator's next edge comes: `ahead` units of 2^-64 s after
 /// capture, plus `fraction`/frequency of a unit.
@@ -67,7 +72,7 @@ pub(crate) struct Phase {
     pub fraction: u64,
 }
 impl Hidden {
-    pub const SIZE: usize = 80;
+    pub const SIZE: usize = 129;
     pub fn encode(&self) -> [u8; Self::SIZE] {
         let mut b = [0; Self::SIZE];
         b[0..2].copy_from_slice(&self.prescaler_s.to_le_bytes());
@@ -92,6 +97,10 @@ impl Hidden {
             b[at..at + 8].copy_from_slice(&phase.ahead.to_le_bytes());
             b[at + 8..at + 16].copy_from_slice(&phase.fraction.to_le_bytes());
         }
+        for (i, left) in self.starting.iter().enumerate() {
+            b[80 + i * 16..96 + i * 16].copy_from_slice(&left.to_le_bytes());
+        }
+        b[128] = u8::from(self.cold_main);
         b
     }
     pub fn decode(b: &[u8]) -> Result<Self, Error> {
@@ -127,6 +136,10 @@ impl Hidden {
                     fraction: u64_at(40 + i * 16),
                 }
             }),
+            starting: core::array::from_fn(|i| {
+                u128::from_le_bytes(b[80 + i * 16..96 + i * 16].try_into().expect("sized"))
+            }),
+            cold_main: flag(128)?,
         };
         crate::state::require(
             hidden.prescaler_s < 8192
@@ -136,6 +149,7 @@ impl Hidden {
                 && hidden.timer_w_outputs < 32
                 && hidden.comparators < 64
                 && hidden.watch_phase < 4
+                && hidden.starting.iter().all(|left| *left <= 4 << 64)
                 && (1..=256).contains(&hidden.sci_counter),
             "save-state hidden counter out of range",
         )?;

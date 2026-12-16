@@ -79,7 +79,7 @@ impl SerialRoute {
     }
 }
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Gpio {
     pub pfcr: u8,
     pmr: [u8; 3],
@@ -99,7 +99,7 @@ pub struct Gpio {
     incident_light: bool,
     pub levels: [u8; 5],
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SerialLevels {
     pub lcd_selected: bool,
     pub data: bool,
@@ -607,25 +607,7 @@ impl Gpio {
     }
 }
 
-impl Gpio {
-    pub(crate) fn validate(&self) -> Result<(), Error> {
-        crate::state::require(
-            self.pfcr & !31 == 0
-                && self.open_drain9 & !15 == 0
-                && self
-                    .pmr
-                    .iter()
-                    .zip([0x3f, 1, 0x0b])
-                    .all(|(v, mask)| v & !mask == 0)
-                && [self.direction, self.pull].iter().all(|a| {
-                    a.iter()
-                        .zip([7, 7, 0x1c, 15])
-                        .all(|(v, mask)| v & !mask == 0)
-                }),
-            "invalid GPIO storage bits",
-        )
-    }
-}
+impl Gpio {}
 
 impl Gpio {
     pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) {

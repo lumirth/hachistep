@@ -6,7 +6,7 @@ use crate::{
     time::{Duration, Time, TimeError},
 };
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct Channel {
     control: u8,
     result: bool,
@@ -21,7 +21,7 @@ struct Channel {
     event_at: Option<Time>,
     flag_before_event: bool,
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Comparators {
     channels: [Channel; 2],
     gate: bool,
@@ -270,20 +270,7 @@ impl Comparators {
     }
 }
 
-impl Comparators {
-    pub(crate) fn validate(&self, now: Time) -> Result<(), Error> {
-        crate::state::require(
-            self.synchronized_at <= now
-                && self.unpowered_since.is_none_or(|at| at <= now)
-                && self.response != Duration::ZERO
-                && self
-                    .channels
-                    .iter()
-                    .all(|c| c.event_at.is_none_or(|at| at <= now)),
-            "invalid comparator timing",
-        )
-    }
-}
+impl Comparators {}
 
 impl Comparators {
     pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) {

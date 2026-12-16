@@ -1,24 +1,22 @@
 use crate::Id;
 use anyhow::{ensure, Context, Result};
-use borsh::{BorshDeserialize, BorshSerialize};
 use hs_core::{Event, Input, Machine, Output, Time, TimedInput};
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
 
-#[derive(Clone, BorshSerialize, BorshDeserialize)]
+#[derive(Clone)]
 pub(crate) struct Edge {
     pub at: Time,
     pub emitting: bool,
 }
 
-#[derive(Clone, BorshSerialize, BorshDeserialize)]
+#[derive(Clone)]
 pub(crate) struct Link {
     pub ids: [Id; 2],
     pub origins: [Time; 2],
     pub elapsed: Time,
     pub sender: u8,
     pub incoming: [VecDeque<Edge>; 2],
-    #[borsh(skip)]
     pub prediction: [Option<Box<Prediction>>; 2],
 }
 

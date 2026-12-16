@@ -1,9 +1,8 @@
 //! Incremental H8/300H normal-mode decoder. It consumes instruction words
 //! as the CPU fetches them.
 //! Reference: ADE-602-053A tables 2-3 through 2-6; H8/38602R target restrictions.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 pub enum Size {
     Byte = 0,
     Word = 1,
@@ -91,9 +90,8 @@ pub enum Target {
     Reg(u8),
     Memory(Address),
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 pub enum Bit {
     Set = 0,
     Clear = 1,

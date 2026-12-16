@@ -201,7 +201,7 @@ const EMPTY: Entry = Entry {
 
 /// Decoded instructions by word address. A CPU made for running owns them
 /// from the start, so ordinary runs never allocate. Non-running CPU projections
-/// and checkpoints leave these disposable tables empty.
+/// leave these disposable tables empty.
 pub(crate) struct Code(Option<Tables>);
 struct Tables {
     flash: Box<[Entry; FLASH_ENTRIES]>,

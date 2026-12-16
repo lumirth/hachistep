@@ -49,13 +49,11 @@ fn check(images: &Images) -> bool {
     rest(&mut m, Duration::seconds(5));
     let mut ok = true;
     for (behind, walking) in [(0, false), (0, true), (37, false), (37, true)] {
-        let mut a = Machine::new(images).unwrap();
-        a.restore(&m.checkpoint()).unwrap();
+        let mut a = m.clone();
         let counter = u32::from_be_bytes(a.ram()[8..12].try_into().unwrap());
         a.edit(Domain::Ram, 8, &(counter - behind).to_be_bytes())
             .unwrap();
-        let mut b = Machine::new(images).unwrap();
-        b.restore(&a.checkpoint()).unwrap();
+        let mut b = a.clone();
         let (start, c0) = (a.now(), clock(&a));
         let held = walk(&b).unwrap().hour_steps;
         let day = c0 - c0 % 86_400;
@@ -123,7 +121,7 @@ fn check(images: &Images) -> bool {
             walk(a).unwrap() == walk(b).unwrap() && eeprom(a) == eeprom(b)
         };
         let matched = at_rest(&a).is_ok() && same(&a, &b) && a.rtc() == b.rtc() && state_ok;
-        let before = b.checkpoint().encode().unwrap();
+        let before = b.clone();
         let again = catch_up(&mut b, target, &[]).unwrap();
         let late = catch_up(
             &mut b,
@@ -133,9 +131,7 @@ fn check(images: &Images) -> bool {
                 steps: 1,
             }],
         );
-        let idempotent = again.steps == 0
-            && late == Err(Error::Future)
-            && before == b.checkpoint().encode().unwrap();
+        let idempotent = again.steps == 0 && late == Err(Error::Future) && before == b;
         run_for(&mut a, Duration::seconds(3700));
         run_for(&mut b, Duration::seconds(3700));
         let later = same(&a, &b);

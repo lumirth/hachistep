@@ -2,9 +2,8 @@ use crate::time::Time;
 use core::ops::ControlFlow;
 
 /// Electrical pin drive. Board pulls and drivers resolve high impedance.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 pub enum Drive {
     Floating = 0,
     Low = 1,
@@ -12,9 +11,8 @@ pub enum Drive {
 }
 /// Differential buzzer polarity. It contains no voltage amplitude or measured
 /// acoustic response.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 pub enum Piezo {
     Negative = 0,
     Neutral = 1,
@@ -213,7 +211,7 @@ impl Output for Vec<Event> {
 /// Specific force in micro-g in sensor coordinates, including gravity. Input
 /// values are held until the next acceleration input, forming a piecewise-constant
 /// trajectory. The sensor samples and filters it independently.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Acceleration {
     pub x: i32,
     pub y: i32,
@@ -227,9 +225,7 @@ impl Acceleration {
         z: 1_000_000,
     };
 }
-#[derive(
-    borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, Default, PartialEq, Eq,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Buttons {
     pub left: bool,
     pub center: bool,

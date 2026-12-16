@@ -1,11 +1,10 @@
 //! Power-of-two moving averages over actual ADC samples. Retaining 64 samples
 //! allows a bandwidth change to select a new window without inventing history.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Filter {
     history: [[i16; 64]; 3],
     next: [u8; 3],
     count: [u8; 3],
-    #[borsh(skip)]
     sum: [i32; 3],
     shift: u8,
 }

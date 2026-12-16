@@ -7,7 +7,7 @@ mod state;
 mod storage;
 mod tcp;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use files::{Job, Reply};
 pub use gilrs::Button as GamepadButton;
 pub use hs_core::Buttons;
@@ -32,7 +32,6 @@ use std::{
 pub use tcp::Connection;
 
 pub type Id = u64;
-pub const CORE_REVISION: &str = env!("HS_CORE_REVISION");
 
 #[derive(Clone)]
 pub struct Player {
@@ -307,6 +306,11 @@ struct Session {
     saving: bool,
     closing: bool,
     pending_save: Option<SaveTarget>,
+    /// A save state to write once the walker reaches an instant with nothing
+    /// in flight, and the walker time by which it must.
+    state_request: Option<(PathBuf, Time)>,
+    /// A save state captured while running, awaiting its file.
+    captured: Option<Vec<u8>>,
     anchor: Instant,
     anchor_time: Time,
     speed_start: (Instant, Time),
@@ -344,6 +348,8 @@ impl Session {
             saving: false,
             closing: false,
             pending_save: None,
+            state_request: None,
+            captured: None,
             anchor: wall,
             anchor_time: now,
             speed_start: (wall, now),
@@ -444,11 +450,14 @@ impl Session {
         inputs.sort_by_key(|input| input.at);
         inputs
     }
+    /// Run to `end`. With `capture`, a pending save state is taken at the
+    /// first instant with nothing in flight, where the run then stops.
     fn advance(
         &mut self,
         end: Time,
         mut inputs: Vec<TimedInput>,
         stop_on_ir: bool,
+        capture: bool,
     ) -> Result<Vec<Edge>> {
         let now = self.machine.now();
         if let Some(tcp) = &mut self.tcp {
@@ -463,7 +472,14 @@ impl Session {
             error: None,
             stop_on_ir,
         };
-        self.machine.run_until(end, &inputs, &mut sink)?;
+        if capture && self.state_request.is_some() && self.captured.is_none() {
+            let (_, state) =
+                self.machine
+                    .run_to_save_state(end, &inputs, &mut sink, &state_options())?;
+            self.captured = state;
+        } else {
+            self.machine.run_until(end, &inputs, &mut sink)?;
+        }
         if let Some(error) = sink.error {
             return Err(error);
         }
@@ -506,6 +522,41 @@ impl Session {
         }
         self.enqueue_audio(samples);
         Ok(edges)
+    }
+    /// Run a paused walker on to the first instant a save state can be
+    /// captured. Sound from the interval is dropped.
+    fn seek_state(&mut self) -> Result<()> {
+        let end = self
+            .machine
+            .now()
+            .checked_add(hs_core::Duration::from_millis(1000))
+            .context("Walker time overflow")?;
+        let inputs = self.planned_inputs(end, Vec::new());
+        let mut sink = Sink {
+            sound: &mut self.sound,
+            samples: Vec::new(),
+            edges: Vec::new(),
+            dirty: false,
+            error: None,
+            stop_on_ir: false,
+        };
+        let (_, state) =
+            self.machine
+                .run_to_save_state(end, &inputs, &mut sink, &state_options())?;
+        if let Some(error) = sink.error {
+            return Err(error);
+        }
+        self.captured = state;
+        self.dirty |= sink.dirty;
+        let now = self.machine.now();
+        let count = self.inputs.partition_point(|input| input.at < now);
+        self.inputs.drain(..count);
+        self.next_motion = self.next_motion.max(now);
+        if self.reset_release.is_some_and(|at| at < now) {
+            self.reset_release = None;
+        }
+        self.reanchor();
+        Ok(())
     }
     fn finish_audio(&mut self) -> Result<()> {
         let mut samples = Vec::new();
@@ -561,14 +612,16 @@ impl Session {
     }
     fn capture_state(&self) -> PendingSession {
         PendingSession {
-            checkpoint: self.machine.checkpoint(),
+            machine: self.machine.clone(),
             motion: self.motion.clone(),
             next_motion: self.next_motion,
             reset_release: self.reset_release,
         }
     }
     fn restore(&mut self, saved: PendingSession, rate: u32, linked: bool) -> Result<()> {
-        self.machine = Machine::from_checkpoint(&saved.checkpoint);
+        self.machine = saved.machine;
+        self.state_request = None;
+        self.captured = None;
         self.motion = saved.motion;
         self.motion_samples.clear();
         self.activity.clear();
@@ -603,6 +656,16 @@ impl Session {
     }
 }
 
+fn state_options() -> hs_core::SaveOptions {
+    let now = chrono::Local::now();
+    hs_core::SaveOptions {
+        wall: Some(hs_core::WallClock {
+            unix_millis: now.timestamp_millis(),
+            utc_offset_minutes: (now.offset().local_minus_utc() / 60) as i16,
+        }),
+        ..hs_core::SaveOptions::default()
+    }
+}
 struct Sink<'a> {
     sound: &'a mut Audio,
     samples: Vec<i16>,
@@ -828,16 +891,7 @@ impl Worker {
                 });
                 return Ok(());
             }
-            Command::SaveState(path) => {
-                let point = self.capture_point(id)?;
-                self.jobs.send(Job::Capture {
-                    id,
-                    path,
-                    sessions: point.sessions.into_iter().map(|(_, saved)| saved).collect(),
-                    link: point.link,
-                })?;
-                return Ok(());
-            }
+            Command::SaveState(path) => return self.request_state(id, path),
             Command::Close => {
                 self.disconnect(id)?;
                 self.sessions.remove(&id);
@@ -1006,6 +1060,7 @@ impl Worker {
                         at: now,
                         input: Input::ResetPin(false),
                     }],
+                    false,
                     false,
                 )?;
                 session.reset_release = Some(Time::from_raw(
@@ -1200,6 +1255,8 @@ impl Worker {
                         .collect();
                     session.machine = machine;
                     session.firmware = firmware;
+                    session.state_request = None;
+                    session.captured = None;
                     session.release();
                     session.fast = false;
                     session.turbo_toggle = false;
@@ -1275,9 +1332,9 @@ impl Worker {
                 });
                 self.views.remove(&id);
             }
-            Reply::Loaded { id, capture } => {
+            Reply::Loaded { id, bytes } => {
                 let error = self
-                    .restore(id, capture)
+                    .restore(id, &bytes)
                     .err()
                     .map(|error| format!("{error:#}"));
                 if error.is_none() {
@@ -1311,7 +1368,7 @@ impl Worker {
             )
             .min(target);
             if end > session.machine.now() {
-                if let Err(error) = session.advance(end, Vec::new(), false) {
+                if let Err(error) = session.advance(end, Vec::new(), false, true) {
                     session.paused = true;
                     self.view(id, |view| view.error = Some(format!("{error:#}")));
                 }
@@ -1359,7 +1416,7 @@ impl Worker {
                         .sessions
                         .get_mut(&ids[other])
                         .unwrap()
-                        .advance(horizon, inputs, true)?;
+                        .advance(horizon, inputs, true, false)?;
                     let to = Time::from_raw(
                         self.sessions[&ids[other]].machine.now().raw()
                             - self.links[ix].origins[other].raw(),
@@ -1370,7 +1427,7 @@ impl Worker {
                         .sessions
                         .get_mut(&ids[first])
                         .unwrap()
-                        .advance(horizon, inputs, false)?;
+                        .advance(horizon, inputs, false, false)?;
                     let link = &mut self.links[ix];
                     for side in [first, other] {
                         link.consume(side, to);
@@ -1404,6 +1461,7 @@ impl Worker {
                 }
             }
         }
+        self.capture_states();
         for (&id, session) in &mut self.sessions {
             if let Err(error) = session.finish_audio() {
                 session.paused = true;
@@ -1411,6 +1469,56 @@ impl Worker {
                     view.lock().unwrap().error = Some(error.to_string());
                 }
             }
+        }
+    }
+    /// Save a state once the walker reaches an instant with nothing in flight,
+    /// usually within milliseconds of running. A paused walker runs on to
+    /// one, unless it is linked, where that would leave its peer behind.
+    fn request_state(&mut self, id: Id, path: PathBuf) -> Result<()> {
+        let linked = self.links.iter().any(|link| link.ids.contains(&id));
+        let session = self.sessions.get_mut(&id).context("Open firmware first")?;
+        let deadline = session
+            .machine
+            .now()
+            .checked_add(hs_core::Duration::from_millis(1000))
+            .context("Walker time overflow")?;
+        session.state_request = Some((path, deadline));
+        if session.paused && !linked {
+            session.seek_state()?;
+        }
+        self.capture_states();
+        let session = &mut self.sessions.get_mut(&id).unwrap();
+        if session.paused && session.state_request.take().is_some() {
+            bail!("The walker is busy. Resume it to finish saving the state");
+        }
+        Ok(())
+    }
+    fn capture_states(&mut self) {
+        let mut failures = Vec::new();
+        for (&id, session) in &mut self.sessions {
+            let Some((path, deadline)) = session.state_request.take() else {
+                continue;
+            };
+            let state = match session.captured.take() {
+                Some(bytes) => Ok(bytes),
+                None => session.machine.save_state(&state_options()),
+            };
+            match state {
+                Ok(bytes) => {
+                    if let Err(error) = self.jobs.send(Job::Capture { id, path, bytes }) {
+                        failures.push((id, error));
+                    }
+                }
+                Err(hs_core::Error::Busy(_)) if session.machine.now() < deadline => {
+                    session.state_request = Some((path, deadline));
+                }
+                Err(error) => failures.push((id, anyhow::Error::from(error))),
+            }
+        }
+        for (id, error) in failures {
+            self.view(id, |view| {
+                view.error = Some(format!("Save state: {error:#}"))
+            });
         }
     }
     fn flush(&mut self) {

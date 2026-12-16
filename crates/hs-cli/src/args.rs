@@ -39,31 +39,23 @@ pub struct LinkOptions {
 pub struct Options {
     /// Firmware image. With --load-state, optional, and checked against the
     /// state's firmware hash.
-    #[arg(
-        long,
-        required_unless_present_any = ["load_checkpoint", "load_state"],
-        conflicts_with = "load_checkpoint"
-    )]
+    #[arg(long, required_unless_present = "load_state")]
     pub firmware: Option<PathBuf>,
     #[arg(
         long,
-        required_unless_present_any = ["load_checkpoint", "load_state"],
-        conflicts_with_all = ["load_checkpoint", "load_state"]
+        required_unless_present = "load_state",
+        conflicts_with = "load_state"
     )]
     pub eeprom: Option<PathBuf>,
-    /// Load a save state (docs/save-state.md). The device resumes at 1000 ms.
-    #[arg(long, conflicts_with_all = ["load_checkpoint", "sensor_nv", "status", "supply_mv", "avcc_mv", "battery_drop_mv"])]
+    /// Load a save state (docs/save-state.md). The device resumes at the
+    /// state's captured time.
+    #[arg(long, conflicts_with_all = ["sensor_nv", "status", "supply_mv", "avcc_mv", "battery_drop_mv"])]
     pub load_state: Option<PathBuf>,
-    /// After the run, run on to the first instant a save state can be
-    /// captured, at most a second, and write it to a new file there.
+    /// Capture a save state into a new file. The run continues past the
+    /// horizon to the first instant one can be captured, at most a second,
+    /// and ends there.
     #[arg(long)]
     pub save_state: Option<PathBuf>,
-    /// Restore a checkpoint: the full session, including flash and all nonvolatile contents.
-    #[arg(long, conflicts_with_all = ["sensor_nv", "status", "supply_mv", "avcc_mv", "battery_drop_mv"])]
-    pub load_checkpoint: Option<PathBuf>,
-    /// Write a checkpoint of the final state to a new file.
-    #[arg(long)]
-    pub save_checkpoint: Option<PathBuf>,
     /// Exclusive absolute horizon, in milliseconds from device time zero.
     #[arg(long, default_value_t = 1000)]
     pub milliseconds: u64,

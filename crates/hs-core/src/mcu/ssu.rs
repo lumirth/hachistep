@@ -2,9 +2,8 @@
 //! The board routes each emitted edge to the attached devices.
 use super::clocks::{ClockWait, Clocks, Tap};
 use crate::{error::Error, signals::Drive, time::Time};
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 enum Phase {
     Load = 0,
     Edge = 1,
@@ -22,7 +21,7 @@ pub struct Pins {
     /// SOOS also applies to GPIO use of SSO/SSI, independently of TE/RE.
     pub data_open_drain: bool,
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ssu {
     high: u8,
     low: u8,
@@ -50,9 +49,7 @@ pub struct Ssu {
     next: Option<ClockWait>,
     phase: Phase,
     gate: bool,
-    #[borsh(skip)]
     pub transmitted: u64,
-    #[borsh(skip)]
     pub received: u64,
 }
 impl Default for Ssu {
@@ -818,28 +815,7 @@ impl Ssu {
     }
 }
 
-impl Ssu {
-    pub(crate) fn validate(&self, faulted: bool) -> Result<(), Error> {
-        crate::state::require(
-            self.edges <= 16
-                && self.high & 0x18 == 8
-                && self.status & !0x4f == 0
-                && self.seen & !0x4f == 0
-                && self.shifted <= 8
-                && self.sampled <= 8
-                && (faulted || !self.active || self.edges < 16)
-                && (self.next.is_none() || self.phase != Phase::Edge || self.edges < 16)
-                && self.low & !0x58 == 0
-                && self.mode & !0xe7 == 0
-                && self.enable & !0xef == 0,
-            "invalid SSU shift progress",
-        )?;
-        if let Some(w) = self.next {
-            w.validate()?;
-        }
-        Ok(())
-    }
-}
+impl Ssu {}
 
 /// An event time, with the CPU clock ordinal of the edge it falls on when
 /// known, which places clock waits without converting the time back.

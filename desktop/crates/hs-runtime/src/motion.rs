@@ -1,7 +1,6 @@
-use borsh::{BorshDeserialize, BorshSerialize};
 use hs_core::{Acceleration, Duration, Input, Time, TimedInput};
 
-#[derive(Clone, BorshSerialize, BorshDeserialize)]
+#[derive(Clone)]
 pub(crate) struct Motion {
     pub walking: bool,
     pub cadence: u16,
@@ -19,10 +18,6 @@ impl Default for Motion {
 }
 
 impl Motion {
-    pub fn valid(&self) -> bool {
-        (30..=240).contains(&self.cadence) && self.phase < 120_000
-    }
-
     pub fn inputs(&mut self, next: &mut Time, now: Time, end: Time) -> Vec<TimedInput> {
         let mut inputs = Vec::new();
         while *next < end {

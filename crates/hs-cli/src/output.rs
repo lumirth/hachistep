@@ -221,8 +221,6 @@ pub fn export(m: &Machine, dir: &Path, report: &str) -> io::Result<()> {
         };
         write_new(&dir.join(name), &domain(m, d))?;
     }
-    let saved = m.checkpoint().encode().map_err(io::Error::other)?;
-    write_new(&dir.join("checkpoint.bin"), &saved)?;
     write_new(&dir.join("frame.pgm"), &frame(m))?;
     let drive = m.display_drive().map_err(io::Error::other)?;
     let supply = [Some(drive.voltages.target), drive.voltages.pump]

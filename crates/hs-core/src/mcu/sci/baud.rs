@@ -11,7 +11,7 @@ use crate::{
 /// (or its count was last loaded at) and `remaining` the ticks from there
 /// to the next half, so synchronizing between halves changes nothing; while
 /// it does not, `consumed` follows the clock and `remaining` is retained.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Baud {
     tap: Tap,
     consumed: u64,
@@ -21,10 +21,8 @@ pub(super) struct Baud {
     last: Time,
     running: bool,
     external: bool,
-    #[borsh(skip)]
     next: NextHalf,
     /// `last` awaits the edge time of the half `step_to` reached.
-    #[borsh(skip)]
     stale: bool,
 }
 /// The time of the next half's edge under one clock revision; not state.
@@ -200,28 +198,7 @@ impl Baud {
     }
 }
 
-impl Baud {
-    pub(super) fn validate(&self, now: Time) -> Result<(), Error> {
-        self.tap.validate()?;
-        crate::state::require(
-            [
-                Tap::system(1),
-                Tap::system(16),
-                Tap::system(64),
-                Tap::watch(1),
-            ]
-            .contains(&self.tap),
-            "invalid baud clock",
-        )?;
-        crate::state::require(
-            (1..=256).contains(&self.remaining)
-                && self.last <= now
-                && self.half.checked_add(1024).is_some()
-                && self.consumed.checked_add(65536).is_some(),
-            "invalid baud counter",
-        )
-    }
-}
+impl Baud {}
 
 impl Baud {
     /// Counts left to the basic clock's next half, its level, and the halves

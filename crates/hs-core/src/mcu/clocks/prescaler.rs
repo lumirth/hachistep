@@ -2,7 +2,7 @@
 //! divider changes its phase without rewinding an owner's consumed-edge count.
 use crate::{error::Error, time::TimeError};
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Prescaler<const N: usize> {
     anchor: u64,
     phase: u16,
@@ -82,21 +82,7 @@ impl<const N: usize> Prescaler<N> {
     }
 }
 
-impl<const N: usize> Prescaler<N> {
-    pub(super) fn validate(&self, parent: u64) -> Result<(), Error> {
-        crate::state::require(
-            self.phase < (1 << N)
-                && self.anchor <= parent
-                // A loaded divider starts part-way through its count.
-                && self
-                    .emitted
-                    .iter()
-                    .enumerate()
-                    .all(|(i, n)| *n <= (self.anchor + (1 << N)) >> (i + 1)),
-            "invalid divider phase",
-        )
-    }
-}
+impl<const N: usize> Prescaler<N> {}
 
 impl<const N: usize> Prescaler<N> {
     /// The divider's count at parent edge `parent`.

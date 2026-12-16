@@ -10,9 +10,8 @@ pub const EEPROM_SIZE: usize = 65536;
 pub const PAGE_SIZE: usize = 128;
 const PERSISTENT_MASK: u8 = 0x8c;
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 enum Command {
     Opcode = 0,
     Enable = 1,
@@ -24,17 +23,15 @@ enum Command {
     Write = 7,
     Ignore = 8,
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 enum Programming {
     None = 0,
     Page { cycle: WriteCycle, base: u16 } = 1,
     Status { cycle: WriteCycle, value: u8 } = 2,
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct M95512 {
-    #[borsh(deserialize_with = "crate::state::read_bytes")]
     array: Box<[u8; EEPROM_SIZE]>,
     status: u8,
     wel: bool,
@@ -484,30 +481,7 @@ impl M95512 {
     }
 }
 
-impl M95512 {
-    pub(crate) fn validate(&self, now: Time) -> Result<(), Error> {
-        use crate::state::require;
-        require(
-            self.status & !PERSISTENT_MASK == 0
-                && self.rx_bits < 8
-                && self.tx_bit <= 8
-                && self.write_time != Duration::ZERO,
-            "invalid EEPROM state",
-        )?;
-        match self.programming {
-            Programming::None => Ok(()),
-            Programming::Page { cycle, base } => {
-                require(base & 127 == 0, "unaligned EEPROM write page")?;
-                require(self.written != [0; 2], "empty EEPROM write operation")?;
-                cycle.validate(now)
-            }
-            Programming::Status { cycle, value } => {
-                require(value & !PERSISTENT_MASK == 0, "invalid EEPROM status write")?;
-                cycle.validate(now)
-            }
-        }
-    }
-}
+impl M95512 {}
 
 impl M95512 {
     /// The array, nonvolatile status bits and write-enable latch, with no

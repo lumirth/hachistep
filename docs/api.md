@@ -99,27 +99,13 @@ firmware, when the firmware hasn't reprogrammed it. Loading such a state needs
 the firmware: `from_save_state(bytes, Some(firmware))`. Firmware given with any
 state must match the one it names. `SaveStateInfo::inspect`
 reads a state's firmware hash, whether it holds the flash, and its capture time
-without loading it. A loaded machine starts at one second, so schedule inputs from
+without loading it. A loaded machine continues from the time the state was captured, so schedule inputs from
 `machine.now()`, and apply the frontend's live inputs as it resumes.
 
-A checkpoint is hachistep's whole internal state:
-
-```rust
-use hs_core::Checkpoint;
-
-fs::write("session.state", machine.checkpoint().encode()?)?;
-let saved = Checkpoint::decode(&fs::read("session.state")?)?;
-machine.restore(&saved)?;
-```
-
-Keep the matching core revision with saved sessions. Also retain your input cursor
-and discard queued audio when restoring, so the application resumes at the same
-point as the device. Recreate the audio renderer after restoration.
-
-A checkpoint holds the whole board, including work in progress such as an EEPROM
-page partway through programming, so it resumes exactly at any instant. It belongs
-to the core revision that made it, which suits undo and rewind rather than files a
-user keeps.
+For undo or lookahead within one run, clone the machine: a clone keeps the whole
+board, work in progress included, and resumes at the same instant. Keep your
+input cursor with it, discard queued audio when you switch back, and recreate the
+audio renderer.
 
 `machine.images()` returns what survives removing the battery: the flash, EEPROM,
 EEPROM status bits and sensor calibration. `Machine::new` boots a walker from them,

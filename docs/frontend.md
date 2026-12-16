@@ -32,11 +32,12 @@ status bits, or BMA150 calibration, hachistep saves that extra state in an adjac
 `.hachistep` file. Swapping or rebuilding firmware replaces flash while keeping the
 EEPROM, status, and calibration.
 
-State slots 1–10 live in `<eeprom>.states/`. The selected slot is remembered per
-EEPROM. Loading a state pauses emulation and can be undone. Locally linked captures include
-both machines and their optical queues. Connect the same two EEPROMs in the same
-order before loading a linked state. Untitled EEPROMs can use state files; numbered
-slots become available after the EEPROM is saved.
+State slots 1–10 live in `<eeprom>.states/` as [save states](save-state.md) of one
+walker, which later versions and other emulators can load. A save waits for an
+instant with nothing in flight, usually milliseconds; a paused, linked walker has to
+resume first. The selected slot is remembered per EEPROM. Loading a state pauses
+emulation and can be undone. Untitled EEPROMs can use state files; numbered slots
+become available after the EEPROM is saved.
 
 The **System** menu controls playback, mute, walking, and save states (**Quick Save**,
 **Quick Load**, and the **Save States** submenu). F1–F10 load slots; Shift+F1 through
@@ -61,7 +62,7 @@ its live preview.
 
 Infrared connections require 100% speed. Pausing, resetting, or closing a player
 disconnects it. Local links preserve each machine's clock state and forward optical
-transitions at the next 64.64 time unit after emission. Snapshot lookahead finds the
+transitions at the next 64.64 time unit after emission. Lookahead on a copy of each walker finds the
 next transition before either recipient runs past it. TCP exchanges decoded
 115200-baud 8N1 bytes, groups outgoing optical bursts into socket writes, and
 reconstructs optical input at observed arrival times. The wire format carries no

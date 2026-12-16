@@ -1,5 +1,5 @@
 use crate::{
-    state::{self, Capture, PendingSession},
+    state,
     storage::{self, Binding, Persistent},
     Id,
 };
@@ -45,8 +45,7 @@ pub(crate) enum Job {
     Capture {
         id: Id,
         path: PathBuf,
-        sessions: Vec<PendingSession>,
-        link: Option<crate::optical::Link>,
+        bytes: Vec<u8>,
     },
     Close(Id),
 }
@@ -80,7 +79,7 @@ pub(crate) enum Reply {
     },
     Loaded {
         id: Id,
-        capture: Capture,
+        bytes: Vec<u8>,
     },
     Failed {
         id: Id,
@@ -224,32 +223,16 @@ pub(crate) fn start() -> (Files, Receiver<Reply>) {
                     Job::Load { id, path } => (
                         id,
                         "Load state",
-                        storage::read(&path)
-                            .and_then(|bytes| Capture::decode(&bytes))
-                            .map(|capture| Reply::Loaded { id, capture }),
+                        storage::read(&path).map(|bytes| Reply::Loaded { id, bytes }),
                     ),
-                    Job::Capture {
-                        id,
-                        path,
-                        sessions,
-                        link,
-                    } => (
+                    Job::Capture { id, path, bytes } => (
                         id,
                         "Save state",
                         (|| {
-                            let sessions = sessions
-                                .into_iter()
-                                .map(PendingSession::encode)
-                                .collect::<Result<Vec<_>>>()?;
-                            let capture = Capture {
-                                revision: crate::CORE_REVISION.into(),
-                                sessions,
-                                link,
-                            };
                             if let Some(parent) = path.parent() {
                                 std::fs::create_dir_all(parent)?;
                             }
-                            storage::atomic(&path, &storage::pack(b"HSTEPst2", &capture)?)?;
+                            storage::atomic(&path, &bytes)?;
                             let slots = bindings
                                 .get(&id)
                                 .and_then(|(binding, _)| binding.as_ref())

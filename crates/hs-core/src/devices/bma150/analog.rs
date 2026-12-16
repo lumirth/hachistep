@@ -43,7 +43,7 @@ const fn decay(dt: u128) -> (i64, i64) {
     (re as i64, im as i64)
 }
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Axis {
     at: Time,
     output: i64,

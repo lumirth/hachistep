@@ -5,7 +5,7 @@ use crate::{
     save_state::{Hidden, Io},
     time::Time,
 };
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimerB1 {
     mode: u8,
     count: u8,
@@ -107,14 +107,7 @@ impl TimerB1 {
     }
 }
 
-impl TimerB1 {
-    pub(crate) fn validate(&self) -> Result<(), Error> {
-        crate::state::require(
-            self.mode & 0x38 == 0x38 && self.last.checked_add(256).is_some(),
-            "invalid Timer B1 progress",
-        )
-    }
-}
+impl TimerB1 {}
 
 impl TimerB1 {
     pub(crate) fn save_state(&self, hidden: &mut Hidden) {

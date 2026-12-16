@@ -41,8 +41,9 @@ shows how to select a case and inspect its observations.
 
 ## Check a continuation
 
-A checkpoint taken during a save has to preserve the pending write as well as its
-current bytes. From the hachiware directory:
+A session captured while the firmware saves has to continue exactly: the capture
+waits for the write to finish, and the resumed walker has to match one that never
+stopped. From the hachiware directory:
 
 ```sh
 uv run session.py --firmware /path/to/firmware.bin --eeprom /path/to/eeprom.bin \

@@ -21,7 +21,7 @@ mkdir -p out
 
 This advances the device to ten seconds. `--milliseconds` is an absolute endpoint,
 which also matters when resuming a capture later. `--out` saves the final screen,
-persistent images, `checkpoint.bin`, and `report.json`. The report records the reached
+persistent images and `report.json`. The report records the reached
 time, execution counters, input identities, and any fault.
 
 Create the parent directory first and choose new paths for output files and
@@ -94,27 +94,23 @@ fit. CPU bus accesses also need a [trace build](build.md#trace-bus-accesses) and
 
 ## Continue a saved session
 
-Every `--out` capture contains `checkpoint.bin`. Resume the first example and advance to
-twenty seconds:
+Add `--save-state NEW_FILE` to keep the device as a [save state](save-state.md), which
+any later hachistep or another emulator can load. Resume the first example and
+advance to twenty seconds:
 
 ```sh
-./target/release/hachistep run --load-checkpoint out/session/checkpoint.bin \
+./target/release/hachistep run --firmware firmware.bin --eeprom eeprom.bin \
+  --milliseconds 10000 --save-state out/walker.pwstate
+./target/release/hachistep run --load-state out/walker.pwstate \
   --milliseconds 20000 --out out/continued
 ```
 
-The device resumes at ten seconds and runs to twenty. You can supply the same input
-CSV again; the CLI skips records before the restored time. The checkpoint includes the
-device's images and initial conditions, and needs the matching hachistep revision.
-
-`--save-checkpoint NEW_FILE` saves a checkpoint without requesting the whole output directory.
-A checkpoint preserves work in progress, such as a partly completed EEPROM write.
-
-A [save state](save-state.md) lasts across hachistep revisions and other emulators.
-`--save-state NEW_FILE` runs on past the horizon to the first instant one can be
-captured, at most a second, writes it there and prints `save_state_time`; the other
-outputs describe the horizon. `--load-state FILE` resumes it at 1000 ms, so give a
-later `--milliseconds`. `--firmware` is optional with it and must match the state's
-firmware.
+A save state holds nothing in flight, so the first run continues past ten seconds
+to the first instant with no transfer or write under way, usually within a
+millisecond, and ends there; `save_state_time` and the report give that time. The
+second run resumes there. You can supply the same input CSV to both; the first
+applies records up to its capture and the second skips them. `--firmware` is
+optional with `--load-state` and must match the state's firmware.
 Loading exported EEPROM and firmware images starts a fresh device using those bytes.
 
 ## Connect two devices
@@ -151,8 +147,8 @@ Look under `out/link/peer/` for the second device's captures.
 value with `--status` when starting a new session from exported persistent images.
 Store private images in ignored `inputs/` or pass paths directly.
 
-Without `--continue`, a run ends at the first stop; `--save-checkpoint` then captures
-the device there, and `--load-checkpoint` resumes it. The report lists stops with their
+Without `--continue`, a run ends at the first stop; `--save-state` then captures the
+device there if nothing is in flight, and otherwise says what is. The report lists stops with their
 times. Reports preserve exact time as raw unsigned 64.64 seconds. The microsecond
 display truncates that value. Before editing memory, see
 [how edits interact](api.md#inspect-and-change-the-device) with instructions and

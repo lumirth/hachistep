@@ -65,7 +65,7 @@ impl LcdDrive {
     }
 }
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Scan {
     clock: Option<Clock>,
     rate: (u64, u64),
@@ -113,6 +113,9 @@ impl Default for Scan {
 impl Scan {
     pub(super) fn stop(&mut self) {
         self.clock = None;
+    }
+    pub(super) fn running(&self) -> bool {
+        self.clock.is_some()
     }
     fn rows(self) -> u64 {
         u64::from(self.duty) + u64::from(self.icon)
@@ -381,7 +384,92 @@ impl Nt7508 {
     }
 }
 
+impl Nt7508 {
+    /// The scan as it stands at `now`: the oscillator's phase, the rate in
+    /// effect, the frame settings latched at the frame's start, the position
+    /// within the frame, and the output latch.
+    pub(super) fn save_scan(&self, now: Time, b: &mut Vec<u8>) -> Result<(), Error> {
+        let scan = self.project_scan(now)?;
+        match scan.clock {
+            Some(clock) => {
+                let (next, fraction) = clock.next_after(now)?;
+                b.push(1);
+                b.extend_from_slice(&((next.raw() - now.raw()) as u64).to_le_bytes());
+                b.extend_from_slice(&fraction.to_le_bytes());
+            }
+            None => b.extend_from_slice(&[0; 17]),
+        }
+        b.extend_from_slice(&scan.rate.0.to_le_bytes());
+        b.extend_from_slice(&scan.rate.1.to_le_bytes());
+        b.extend_from_slice(&[
+            scan.duty,
+            u8::from(scan.icon),
+            scan.initial_com,
+            u8::from(scan.common_reverse),
+            scan.start_line,
+            scan.frc_count,
+            scan.pwm,
+            scan.row,
+            scan.step,
+            scan.frc,
+            scan.inversion_lines,
+            scan.inversion_count,
+            u8::from(scan.inverted),
+        ]);
+        for word in self.segments(scan) {
+            b.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
 impl Scan {
+    pub(super) const SAVE_STATE_SIZE: usize = 17 + 16 + 13 + 16;
+    pub(super) fn load_state(b: &[u8], now: Time) -> Result<Self, Error> {
+        let flag = |v: u8| match v {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::State("save-state flag is neither 0 nor 1")),
+        };
+        let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("sized"));
+        let rate = (u64_at(17), u64_at(25));
+        let clock = if flag(b[0])? {
+            let ahead = u64_at(1);
+            let rate_clock = Clock::new(now, rate.0, rate.1)?;
+            crate::state::require(
+                ahead != 0 && u128::from(ahead) <= rate_clock.whole + 1,
+                "save-state LCD scan phase out of range",
+            )?;
+            Some(
+                rate_clock
+                    .ending_before(Time::from_raw(now.raw() + u128::from(ahead)), u64_at(9))?,
+            )
+        } else {
+            None
+        };
+        let f = &b[33..46];
+        let scan = Self {
+            clock,
+            rate,
+            duty: f[0],
+            icon: flag(f[1])?,
+            initial_com: f[2],
+            common_reverse: flag(f[3])?,
+            start_line: f[4],
+            frc_count: f[5],
+            pwm: f[6],
+            row: f[7],
+            step: f[8],
+            frc: f[9],
+            inversion_lines: f[10],
+            inversion_count: f[11],
+            inverted: flag(f[12])?,
+            segments: [u64_at(46), u64_at(54)],
+            latched: true,
+        };
+        scan.validate(now)?;
+        Ok(scan)
+    }
     pub(super) fn validate(&self, now: Time) -> Result<(), Error> {
         crate::state::require(
             self.rate.0 > 0

@@ -23,7 +23,7 @@ pub struct Calendar {
 pub(crate) const SECOND_TICKS: u16 = 8192;
 /// The calendar update starts here and finishes at the second's end (BSY).
 pub(crate) const BUSY_TICKS: u16 = 7680;
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rtc {
     pub flags: u8,
     data: [u8; 4],
@@ -35,7 +35,7 @@ pub struct Rtc {
     enabled: bool,
     pending: Option<CalendarUpdate>,
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CalendarUpdate {
     data: [u8; 4],
     pm: u8,
@@ -297,28 +297,7 @@ impl Rtc {
     }
 }
 
-impl Rtc {
-    pub(crate) fn validate(&self) -> Result<(), Error> {
-        crate::state::require(
-            self.phase < 8192
-                && self.data[1] & !0x7f == 0
-                && self.data[2] & !0x3f == 0
-                && self.data[3] < 8
-                && self.pending.is_none_or(|p| {
-                    p.data[0] < 128
-                        && p.data[1] < 128
-                        && p.data[2] < 64
-                        && p.data[3] < 8
-                        && p.pm & !0x20 == 0
-                        && p.flags & !0x7c == 0
-                })
-                && self.control1 & 7 == 0
-                && self.source & !0x7f == 0
-                && self.last.checked_add(8192).is_some(),
-            "invalid RTC progress",
-        )
-    }
-}
+impl Rtc {}
 
 impl Rtc {
     pub(crate) fn save_state(&self, hidden: &mut Hidden) {

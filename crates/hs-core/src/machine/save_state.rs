@@ -15,9 +15,10 @@ const VERSION: u16 = 1;
 const POKEWALKER: u8 = 0;
 const PINS_SIZE: usize = 20;
 const EEPROM_CHUNK: usize = 0x10000 + 2;
-/// A loaded machine's first instant, which leaves room for each oscillator's
-/// last edge before capture.
+/// A loaded machine's first instant when the state has no `time` chunk. It
+/// leaves room for each oscillator's last edge before capture.
 const LOADED_START: Time = Time::from_raw(1 << 64);
+const SUM_SIZE: usize = 32;
 
 /// What a save state includes besides the hardware.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +53,9 @@ pub struct SaveStateInfo {
     /// Whether the state holds the flash, or needs that firmware to load.
     pub flash: bool,
     pub wall: Option<WallClock>,
+    /// The emulated time at capture, when the writer recorded it. A loaded
+    /// machine continues from here.
+    pub time: Option<Time>,
     pub clocks: Frequencies,
     /// The board's battery-sensing drop, as [`Conditions`] names it.
     pub battery_sense_drop_millivolts: u16,
@@ -61,6 +65,7 @@ struct Chunks<'a> {
     critical: [Option<&'a [u8]>; 10],
     wall: Option<&'a [u8]>,
     cond: Option<&'a [u8]>,
+    time: Option<&'a [u8]>,
 }
 const TAGS: [(&[u8; 4], usize); 10] = [
     (b"INFO", 33),
@@ -103,14 +108,29 @@ impl<'a> Chunks<'a> {
             critical: [None; 10],
             wall: None,
             cond: None,
+            time: None,
         };
         let mut rest = &bytes[12..];
+        let mut summed = false;
         while !rest.is_empty() {
             require(rest.len() >= 8, "truncated save-state chunk")?;
             let tag: [u8; 4] = rest[..4].try_into().expect("sized");
             let size = u32::from_le_bytes(rest[4..8].try_into().expect("sized")) as usize;
             require(rest.len() - 8 >= size, "truncated save-state chunk")?;
             let payload = &rest[8..8 + size];
+            if &tag == b"SUM " {
+                let before = bytes.len() - rest.len();
+                require(
+                    size == SUM_SIZE && rest.len() == 8 + SUM_SIZE,
+                    "save state continues past its checksum",
+                )?;
+                require(
+                    Sha256::digest(&bytes[..before])[..] == payload[..],
+                    "save state is corrupt: its checksum does not match",
+                )?;
+                summed = true;
+                break;
+            }
             rest = &rest[8 + size..];
             let slot = if let Some(i) = TAGS.iter().position(|(t, _)| **t == tag) {
                 require(payload.len() >= TAGS[i].1, "short save-state chunk")?;
@@ -121,6 +141,9 @@ impl<'a> Chunks<'a> {
             } else if &tag == b"cond" {
                 require(payload.len() >= 26, "short save-state chunk")?;
                 &mut chunks.cond
+            } else if &tag == b"time" {
+                require(payload.len() >= 16, "short save-state chunk")?;
+                &mut chunks.time
             } else if tag[0].is_ascii_uppercase() {
                 return Err(Error::State(
                     "save state needs a chunk this version does not know",
@@ -131,6 +154,7 @@ impl<'a> Chunks<'a> {
             require(slot.is_none(), "repeated save-state chunk")?;
             *slot = Some(payload);
         }
+        require(summed, "save state lacks its checksum")?;
         require(
             chunks.critical[..FLSH].iter().all(Option::is_some),
             "save state lacks a required chunk",
@@ -170,6 +194,9 @@ impl<'a> Chunks<'a> {
                 unix_millis: i64::from_le_bytes(w[..8].try_into().expect("sized")),
                 utc_offset_minutes: i16::from_le_bytes([w[8], w[9]]),
             }),
+            time: self
+                .time
+                .map(|t| Time::from_raw(u128::from_le_bytes(t[..16].try_into().expect("sized")))),
             clocks,
             battery_sense_drop_millivolts,
         })
@@ -234,7 +261,7 @@ impl Machine {
         let b = &view.board;
         let (eeprom, status, wel) = b.eeprom.save_state()?;
         let sensor = b.sensor.save_state(now)?;
-        let lcd = b.lcd.save_state()?;
+        let lcd = b.lcd.save_state(now)?;
         let flash = b.mcu.firmware(now);
         if !options.flash && Sha256::digest(&flash[..])[..] != b.firmware_origin[..] {
             return Err(Error::BadInput(
@@ -245,7 +272,12 @@ impl Machine {
         let chunks: usize = TAGS.iter().map(|(_, size)| 8 + size).sum();
         let flash_chunk = 8 + crate::mcu::FLASH_SIZE;
         let mut out = Vec::with_capacity(
-            12 + chunks - usize::from(!options.flash) * flash_chunk + 2 * 8 + 10 + 26,
+            12 + chunks - usize::from(!options.flash) * flash_chunk
+                + 8 * 4
+                + 10
+                + 26
+                + 16
+                + SUM_SIZE,
         );
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
@@ -298,6 +330,9 @@ impl Machine {
             c.extend_from_slice(&conditions.battery_sense_drop_millivolts.to_le_bytes());
             chunk(&mut out, b"cond", &c);
         }
+        chunk(&mut out, b"time", &now.raw().to_le_bytes());
+        let sum = Sha256::digest(&out);
+        chunk(&mut out, b"SUM ", &sum);
         Ok(out)
     }
 
@@ -404,8 +439,9 @@ impl Machine {
     /// Load a save state into a new machine. `firmware` is the 48 KiB flash
     /// image the walker started from; a state that includes its flash needs
     /// none, and runs from its own flash. Given either way, it must be the
-    /// firmware the state names. The machine's first instant is one second, not zero, so that
-    /// each oscillator can keep its phase; inputs follow [`Machine::now`].
+    /// firmware the state names. The machine continues from the state's
+    /// recorded time, or from one second when it has none, so that each
+    /// oscillator can keep its phase; schedule inputs from [`Machine::now`].
     pub fn from_save_state(bytes: &[u8], firmware: Option<&[u8]>) -> Result<Self, Error> {
         let chunks = Chunks::parse(bytes)?;
         let info = chunks.info()?;
@@ -454,7 +490,7 @@ impl Machine {
             "save state's supply holds the walker in reset",
         )?;
         // The oscillators' last edges before capture need room before it.
-        let mut m = Self::starting(&images, conditions, LOADED_START)?;
+        let mut m = Self::starting(&images, conditions, info.time.unwrap_or(LOADED_START))?;
         let io = Io(chunks.get(IO)[..IO_SIZE].try_into().expect("sized"));
         let hidden = Hidden::decode(chunks.get(HIDN))?;
         let cpu = chunks.get(CPU);

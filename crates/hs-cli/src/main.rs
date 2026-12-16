@@ -22,8 +22,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args::Options {
         firmware,
         eeprom,
-        load_checkpoint,
-        save_checkpoint,
         load_state,
         save_state,
         milliseconds,
@@ -53,13 +51,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if bus_trace && !cfg!(feature = "trace") {
         return Err("--bus-trace requires cargo build -p hs-cli --features trace".into());
     }
-    let mut m = if let Some(path) = load_checkpoint {
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take((hs_core::Checkpoint::MAX_ENCODED_SIZE + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        Machine::from_checkpoint(&hs_core::Checkpoint::decode(&bytes)?)
-    } else if let Some(path) = load_state {
+    if peer.is_some() && save_state.is_some() {
+        return Err("link does not capture save states".into());
+    }
+    let mut m = if let Some(path) = load_state {
         let mut bytes = Vec::new();
         fs::File::open(path)?
             .take(16 << 20)
@@ -202,6 +197,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             events.check()?;
         }
     }
+    let state = match save_state {
+        Some(path) if failure.is_none() => {
+            Some((path, capture(&mut m, &changes[cursor..], &mut events, end)?))
+        }
+        _ => None,
+    };
     let elapsed = wall.elapsed().as_secs_f64();
     events.finish()?;
     if audio.is_some() {
@@ -230,8 +231,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         failure_message.as_deref(),
     );
-    if let Some(path) = save_checkpoint {
-        output::write_new(&path, &m.checkpoint().encode()?)?;
+    if let Some((path, state)) = state {
+        output::write_new(&path, &state)?;
+        println!("save_state_time={:?}", m.now());
     }
     if let Some(path) = frame {
         output::write_new(&path, &output::frame(&m))?;
@@ -258,17 +260,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(e) = failure {
         return Err(e.into());
     }
-    if let Some(path) = save_state {
-        let limit = m
-            .now()
-            .checked_add(Duration::from_millis(1000))
-            .ok_or("time overflow")?;
-        let (_, state) = m.run_to_save_state(limit, &[], &mut (), &SaveOptions::default())?;
-        let state = state.ok_or("the device stayed busy for a second after the run")?;
-        output::write_new(&path, &state)?;
-        println!("save_state_time={:?}", m.now());
-    }
     Ok(())
+}
+/// A save state where the run ended. After a stop, only that instant will
+/// do; after the horizon, run on to the first instant one can be captured,
+/// applying inputs scheduled meanwhile.
+fn capture(
+    m: &mut Machine,
+    inputs: &[hs_core::TimedInput],
+    events: &mut output::Events,
+    end: Time,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let options = SaveOptions::default();
+    if m.now() < end {
+        return Ok(m.save_state(&options)?);
+    }
+    let limit = m
+        .now()
+        .checked_add(Duration::from_millis(1000))
+        .ok_or("time overflow")?;
+    let (_, state) = m.run_to_save_state(limit, inputs, events, &options)?;
+    events.check()?;
+    Ok(state.ok_or("the device stayed busy for a second past the horizon")?)
 }
 fn main() -> ExitCode {
     let r = run();

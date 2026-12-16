@@ -5,15 +5,14 @@ use crate::{
     time::{Duration, Time, TimeError},
 };
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 enum State {
     Stopped = 0,
     Starting(Time) = 1,
     Ready = 2,
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Startup {
     rail: u16,
     sources: [State; 3], // main crystal, ROSC, watch crystal
@@ -99,13 +98,48 @@ impl Startup {
     }
 }
 
-impl Startup {
-    pub(crate) fn validate(&self, now: Time) -> Result<(), Error> {
-        crate::state::future(self.deadline(), now)
-    }
-}
+impl Startup {}
 
 impl Startup {
+    /// The time until each starting source oscillates, in save-state order:
+    /// main crystal, watch crystal, on-chip oscillator; and whether the main
+    /// crystal starts cold.
+    pub(crate) fn save_state(&self, now: Time) -> ([u128; 3], bool) {
+        let left = |state: State| match state {
+            State::Starting(at) => at.raw().saturating_sub(now.raw()),
+            _ => 0,
+        };
+        (
+            [
+                left(self.sources[0]),
+                left(self.sources[2]),
+                left(self.sources[1]),
+            ],
+            self.cold_main,
+        )
+    }
+    /// Resume the start-ups a save state recorded. Sources it records as
+    /// running are ready.
+    pub(crate) fn load_state(
+        &mut self,
+        starting: [u128; 3],
+        cold_main: bool,
+        now: Time,
+    ) -> Result<(), Error> {
+        self.settle();
+        for (source, left) in [(0, starting[0]), (2, starting[1]), (1, starting[2])] {
+            if left != 0 {
+                self.sources[source] = State::Starting(
+                    now.raw()
+                        .checked_add(left)
+                        .map(Time::from_raw)
+                        .ok_or(TimeError::Overflow)?,
+                );
+            }
+        }
+        self.cold_main = cold_main;
+        Ok(())
+    }
     /// Sources a loaded machine needs start already running.
     pub(crate) fn settle(&mut self) {
         for source in &mut self.sources {

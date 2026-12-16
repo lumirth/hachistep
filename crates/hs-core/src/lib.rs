@@ -34,8 +34,8 @@ pub use time::{Duration, Time, TimeError};
 
 mod machine;
 pub use machine::{
-    Checkpoint, Conditions, Debugger, Images, Machine, RunResult, SaveOptions, SaveStateInfo,
-    StopReason, Stops, WallClock, Watch,
+    Conditions, Debugger, Images, Machine, RunResult, SaveOptions, SaveStateInfo, StopReason,
+    Stops, WallClock, Watch,
 };
 pub use mcu::rtc::Calendar;
 
@@ -68,9 +68,9 @@ pub mod diagnostic {
         fn instruction_pc(&self) -> u16;
         /// Executor phase label. Use [`crate::Machine::sleeping`] for control.
         fn phase_name(&self) -> &'static str;
-        /// Instructions retired since construction or restoration.
+        /// Instructions retired since construction or loading.
         fn retired(&self) -> u64;
-        /// Exceptions accepted since construction or restoration.
+        /// Exceptions accepted since construction or loading.
         fn interrupt_entries(&self) -> u64;
         fn statistics(&self) -> Statistics;
         /// SSU frames transmitted and received.

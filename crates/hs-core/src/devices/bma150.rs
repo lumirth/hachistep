@@ -17,15 +17,14 @@ const COUNT: usize = 0x3e;
 pub(crate) const NONVOLATILE_DEFAULT: [u8; 0x13] = [
     3, 20, 150, 160, 150, 0, 0, 162, 13, 0x0e, 0x80, 0, 0, 0, 0, 128, 128, 128, 0,
 ];
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 enum Serial {
     Address = 0,
     Read(u8) = 1,
     Write(u8) = 2,
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bma150 {
     registers: [u8; COUNT],
     nonvolatile: [u8; 0x13],
@@ -739,66 +738,7 @@ impl Bma150 {
     }
 }
 
-impl Bma150 {
-    pub(crate) fn validate(&mut self, now: Time) -> Result<(), Error> {
-        use crate::state::{future, require};
-        self.filter.rebuild()?;
-        self.interrupts.validate()?;
-        self.i2c.validate(
-            !self.selected && self.unpowered_since.is_none() && self.serial_ready.is_none(),
-        )?;
-        for axis in &self.analog {
-            axis.validate(self.unpowered_since.unwrap_or(now))?;
-        }
-        require(
-            self.sample_clock.at <= now,
-            "sensor clock is ahead of saved time",
-        )?;
-        self.sample_clock.validate(
-            if self.unpowered_since.is_some() || self.asleep || self.wake_deadline.is_some() {
-                self.sample_clock.at
-            } else {
-                now
-            },
-        )?;
-        require(
-            self.rx_bits < 8
-                && self.tx_bit <= 8
-                && [self.input.x, self.input.y, self.input.z]
-                    .iter()
-                    .all(|v| v.unsigned_abs() <= 1_000_000_000)
-                && match self.serial {
-                    Serial::Address => true,
-                    Serial::Read(a) | Serial::Write(a) => a < 128,
-                }
-                && self.filtered.iter().all(|v| (-512..=511).contains(v))
-                && self
-                    .unpowered_since
-                    .is_none_or(|t| self.sample_clock.at <= t && t <= now),
-            "invalid sensor state",
-        )?;
-        if let Some((cycle, address, _)) = self.nv_operation {
-            cycle.validate(now)?;
-            require(
-                (0x2b..=0x3d).contains(&address),
-                "invalid sensor nonvolatile address",
-            )?;
-        }
-        if self.unpowered_since.is_none() {
-            for at in [
-                self.wake_deadline,
-                self.pause_deadline,
-                self.quiet_deadline,
-                self.irq_hold,
-                self.image_deadline,
-                self.serial_ready,
-            ] {
-                future(at, now)?;
-            }
-        }
-        future(self.deadline(), now)
-    }
-}
+impl Bma150 {}
 
 impl Bma150 {
     pub(crate) const SAVE_STATE_SIZE: usize = 92

@@ -21,9 +21,8 @@ use execution::{Bus, Exit, IntervalBus, Projection, Stop};
 use memo::{DecodeMemo, Prelude};
 use repetition::Repetition;
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 pub enum Width {
     Byte = 0,
     Word = 1,
@@ -36,9 +35,8 @@ impl Width {
         }
     }
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 pub enum Action {
     Read {
         address: u16,
@@ -63,9 +61,8 @@ pub(crate) struct Request {
 }
 /// Only the instruction provenance used by register hardware. Word-store
 /// lanes and bit-operation writebacks are not MOV.B accesses.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-#[borsh(use_discriminant = true)]
 pub enum WriteOrigin {
     Other = 0,
     MovByte = 1,
@@ -76,7 +73,7 @@ impl WriteOrigin {
         self != Self::Other
     }
 }
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Registers {
     pub er: [u32; 8],
     pub pc: u16,
@@ -638,17 +635,6 @@ impl Cpu {
                 Err(Stop::Core(error)) => return Err(error),
                 Err(_) => return Err(Error::Internal("CPU projection without an action")),
             }
-        }
-    }
-    /// The next physical operation of unfinished work, without changing state.
-    pub(crate) fn issued_action(&self) -> Option<Action> {
-        let mut probe = self.clone();
-        match probe.execute(&mut Projection {
-            interrupt: None,
-            admit: false,
-        }) {
-            Err(Stop::Request(action)) => Some(action),
-            _ => None,
         }
     }
 

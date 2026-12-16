@@ -9,7 +9,7 @@ use crate::{cpu::WriteOrigin, error::Error, time::Time};
 /// `rosc_phase` is zero; while it does not, `rosc_phase` retains the cycles
 /// counted into that period and `rosc_last` is where counting stopped.
 /// Synchronizing within a period therefore changes nothing.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Watchdog {
     mode: u8,
     control1: u8,
@@ -23,7 +23,6 @@ pub struct Watchdog {
     gate: bool,
     source_available: bool,
     reset_held: bool,
-    #[borsh(skip)]
     period_end: PeriodEnd,
 }
 /// When the divider's current period ends, under one clock revision; not
@@ -321,27 +320,7 @@ impl Watchdog {
     }
 }
 
-impl Watchdog {
-    pub(crate) fn validate(&self, now: Time, clocks: &Clocks) -> Result<(), Error> {
-        let raw = clocks.ticks(now, Tap::on_chip(1));
-        crate::state::require(
-            self.rosc_phase < 2048
-                && (!self.rosc_required() || self.rosc_phase == 0)
-                && self.control1 & 0xaa == 0xaa
-                && self.control2 & 0x57 == 0x57
-                && self.mode & 0xf0 == 0xf0
-                // The private divider can count only source edges that have
-                // actually occurred, including across stopped clock intervals.
-                // A loaded divider may have begun its period before time zero.
-                && raw.wrapping_sub(self.rosc_last) < 1 << 62
-                && self.rosc_ticks <= raw / 2048 + 1
-                && self.rosc_ticks.checked_add(1 << 62).is_some()
-                && self.last.checked_add(256).is_some()
-                && self.rosc_ticks.checked_add(65536).is_some(),
-            "invalid watchdog divider",
-        )
-    }
-}
+impl Watchdog {}
 
 impl Watchdog {
     pub(crate) fn save_state(

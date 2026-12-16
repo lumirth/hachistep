@@ -1,13 +1,12 @@
-use crate::{motion::Motion, optical::Link, storage, Id, Worker};
+use crate::{motion::Motion, optical::Link, Id, Worker};
 use anyhow::{ensure, Context, Result};
-use borsh::{BorshDeserialize, BorshSerialize};
-use hs_core::{Checkpoint, Machine};
+use hs_core::Machine;
 use std::path::{Path, PathBuf};
 
 pub fn slot_path(eeprom: &Path, slot: u8) -> PathBuf {
     let mut directory = eeprom.as_os_str().to_owned();
     directory.push(".states");
-    PathBuf::from(directory).join(format!("slot-{slot}.hstepstate"))
+    PathBuf::from(directory).join(format!("slot-{slot}.pwstate"))
 }
 
 pub(crate) fn slots(eeprom: &Path) -> [Option<u64>; 10] {
@@ -26,76 +25,12 @@ pub(crate) fn slots(eeprom: &Path) -> [Option<u64>; 10] {
     })
 }
 
-#[derive(BorshSerialize, BorshDeserialize)]
-pub(crate) struct Capture {
-    pub revision: String,
-    pub sessions: Vec<SavedSession>,
-    pub link: Option<crate::optical::Link>,
-}
-
-#[derive(BorshSerialize, BorshDeserialize)]
-pub(crate) struct SavedSession {
-    pub firmware: [u8; 32],
-    pub machine: Vec<u8>,
-    pub motion: Motion,
-    pub next_motion: hs_core::Time,
-    pub reset_release: Option<hs_core::Time>,
-}
-
+/// A walker as it was, for undoing a load. It stays in memory.
 pub(crate) struct PendingSession {
-    pub checkpoint: Checkpoint,
+    pub machine: Machine,
     pub motion: Motion,
     pub next_motion: hs_core::Time,
     pub reset_release: Option<hs_core::Time>,
-}
-
-impl PendingSession {
-    pub(crate) fn encode(self) -> Result<SavedSession> {
-        Ok(SavedSession {
-            firmware: self.checkpoint.firmware_origin(),
-            machine: self.checkpoint.encode()?,
-            motion: self.motion,
-            next_motion: self.next_motion,
-            reset_release: self.reset_release,
-        })
-    }
-}
-
-impl Capture {
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let capture: Self = storage::unpack(b"HSTEPst2", bytes)?;
-        ensure!(
-            capture.revision == crate::CORE_REVISION,
-            "Save state uses a different core revision"
-        );
-        ensure!(
-            (1..=2).contains(&capture.sessions.len()),
-            "Invalid player count"
-        );
-        ensure!(
-            capture.link.is_some() == (capture.sessions.len() == 2),
-            "Invalid linked state"
-        );
-        if let Some(link) = &capture.link {
-            ensure!(link.sender < 2, "Invalid optical sender");
-        }
-        for session in &capture.sessions {
-            Checkpoint::decode(&session.machine)?;
-            ensure!(session.motion.valid(), "Invalid walking cadence");
-        }
-        Ok(capture)
-    }
-}
-
-impl SavedSession {
-    fn decode(self) -> Result<PendingSession> {
-        Ok(PendingSession {
-            checkpoint: Checkpoint::decode(&self.machine)?,
-            motion: self.motion,
-            next_motion: self.next_motion,
-            reset_release: self.reset_release,
-        })
-    }
 }
 
 pub(crate) struct RestorePoint {
@@ -140,53 +75,24 @@ impl Worker {
         })
     }
 
-    pub(crate) fn restore(&mut self, id: Id, mut capture: Capture) -> Result<()> {
-        let ids = if capture.sessions.len() == 2 {
-            self.links
-                .iter()
-                .find(|link| link.ids.contains(&id))
-                .context("Connect the two players before loading their linked state")?
-                .ids
-                .to_vec()
-        } else {
-            vec![id]
+    /// Load a save state into this walker. It runs from the state's own
+    /// flash when it has one; either way the state must name this walker's
+    /// firmware. The load can be undone.
+    pub(crate) fn restore(&mut self, id: Id, bytes: &[u8]) -> Result<()> {
+        let session = self.sessions.get(&id).context("Open firmware first")?;
+        let machine = Machine::from_save_state(bytes, Some(&session.firmware))?;
+        let loaded = PendingSession {
+            next_motion: machine.now(),
+            machine,
+            motion: session.motion.clone(),
+            reset_release: None,
         };
-        let sessions = ids
-            .iter()
-            .copied()
-            .zip(capture.sessions)
-            .map(|(id, saved)| Ok((id, saved.decode()?)))
-            .collect::<Result<Vec<_>>>()?;
-        for (side, (member, saved)) in sessions.iter().enumerate() {
-            let session = self.sessions.get(member).context("Player closed")?;
-            ensure!(
-                session.machine.firmware_origin() == saved.checkpoint.firmware_origin(),
-                "Save state belongs to different firmware"
-            );
-            if let Some(link) = &capture.link {
-                let machine = Machine::from_checkpoint(&saved.checkpoint);
-                ensure!(
-                    Some(machine.now().raw())
-                        == link.origins[side].raw().checked_add(link.elapsed.raw()),
-                    "Invalid linked clock"
-                );
-                ensure!(
-                    link.incoming[side]
-                        .iter()
-                        .all(|edge| edge.at >= link.elapsed),
-                    "Invalid pending optical input"
-                );
-            }
-        }
-        if let Some(link) = &mut capture.link {
-            link.ids = [ids[0], ids[1]];
-        }
         let undo = self.capture_point(id)?;
         self.apply_point(
             id,
             RestorePoint {
-                sessions,
-                link: capture.link,
+                sessions: vec![(id, loaded)],
+                link: None,
                 paused: true,
             },
         )?;

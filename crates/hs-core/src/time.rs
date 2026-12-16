@@ -3,30 +3,9 @@
 //! change its phase or cumulative frequency.
 use core::fmt;
 
-#[derive(
-    borsh::BorshSerialize,
-    borsh::BorshDeserialize,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Time(pub(crate) u128);
-#[derive(
-    borsh::BorshSerialize,
-    borsh::BorshDeserialize,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Duration(pub(crate) u128);
 
 impl Time {
@@ -99,7 +78,7 @@ fn widening_mul(a: u128, b: u64) -> Option<u128> {
 /// A running rational clock. `at` is the time of the last advanced edge, not
 /// the host's latest observation time. Gate owners decide whether to retain or
 /// reset phase; merely reading a clock never rephases it.
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clock {
     pub(crate) at: Time,
     pub(crate) whole: u128,

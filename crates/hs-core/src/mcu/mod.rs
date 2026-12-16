@@ -39,7 +39,7 @@ pub const FLASH_SIZE: usize = 49_152;
 pub const RAM_START: u16 = 0xf780;
 pub const RAM_SIZE: usize = 2048;
 
-#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mcu {
     pub(crate) flash: Flash,
     pub(crate) ram: [u8; RAM_SIZE],
@@ -427,26 +427,7 @@ impl Mcu {
     }
 }
 
-impl Mcu {
-    pub(crate) fn validate(&mut self, now: Time, faulted: bool) -> Result<(), Error> {
-        self.clocks.validate(now)?;
-        self.flash.validate(now)?;
-        self.control.validate()?;
-        self.gpio.validate()?;
-        self.rtc.validate()?;
-        self.ssu.validate(faulted)?;
-        self.sci.validate(now)?;
-        self.iic.validate(now)?;
-        self.timer_b1.validate()?;
-        self.timer_w.validate(now)?;
-        self.watchdog.validate(now, &self.clocks)?;
-        self.adc.validate()?;
-        self.aec.validate(now)?;
-        self.comparators.validate(now)?;
-        self.startup.validate(now)?;
-        crate::state::future(self.deadline()?, now)
-    }
-}
+impl Mcu {}
 
 impl Mcu {
     /// Register cells and hidden state, refusing while work is in flight.
@@ -457,9 +438,6 @@ impl Mcu {
         hidden: &mut crate::save_state::Hidden,
     ) -> Result<(), Error> {
         use crate::save_state::busy;
-        if self.startup.deadline().is_some() {
-            return Err(busy("oscillator start-up"));
-        }
         if self.reset_held {
             return Err(busy("a reset"));
         }
@@ -480,6 +458,7 @@ impl Mcu {
         self.comparators.save_state(hidden);
         self.gpio.save_state(hidden);
         self.clocks.save_state(now, hidden);
+        (hidden.starting, hidden.cold_main) = self.startup.save_state(now);
         for (i, cell) in io.0.iter_mut().enumerate() {
             *cell = self.peek8(crate::save_state::Io::address(i))?;
         }
@@ -512,10 +491,11 @@ impl Mcu {
         self.iic.load_state(io, hidden);
         self.control.synchronize_clock(now, &mut self.clocks)?;
         // Gating the loaded configuration starts its oscillators as if just
-        // enabled. They were running at capture, so they are ready at once,
-        // and the gates are applied again with them ready.
+        // enabled. They were running or starting at capture, so they take up
+        // where they were, and the gates are applied again with them so.
         self.apply_gates(now, &mut ())?;
-        self.startup.settle();
+        self.startup
+            .load_state(hidden.starting, hidden.cold_main, now)?;
         self.apply_gates(now, &mut ())?;
         self.adc.settle();
         Ok(())

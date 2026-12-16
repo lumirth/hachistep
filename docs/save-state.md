@@ -6,13 +6,12 @@ EEPROM, the sensor, the display, and the levels on its inputs. It holds nothing
 about how an emulator models them, so any emulator, hachistep version or
 hardware recreation can read and write it, whatever firmware runs.
 
-hachistep keeps a walker three ways:
+hachistep keeps a walker two ways:
 
-| Form | Holds | Lasts |
-| --- | --- | --- |
-| `Images` | Flash, EEPROM, EEPROM status, sensor calibration: what survives removing the battery | Forever |
-| Save state (this document) | Everything the hardware defines, captured with nothing in flight | Across versions, devices and emulators |
-| `Checkpoint` | hachistep's whole internal state, work in progress included | One hachistep revision |
+| Form | Holds |
+| --- | --- |
+| `Images` | Flash, EEPROM, EEPROM status, sensor calibration: what survives removing the battery |
+| Save state (this document) | Everything the hardware defines, captured with nothing in flight |
 
 ## Container
 
@@ -25,8 +24,10 @@ Integers are little-endian unless a field says otherwise. The file starts with a
 | 8–9 | Format version, 1 |
 | 10–11 | Flags, 0; a reader refuses any other value |
 
-Chunks follow until the end of the file. Each is a four-byte ASCII tag, a `u32`
-payload length, and the payload. A tag that starts with an uppercase letter is
+Chunks follow. Each is a four-byte ASCII tag, a `u32` payload length, and the
+payload. The last chunk is `SUM `: a 32-byte SHA-256 of every byte before its
+tag. A reader refuses a file whose sum is missing or differs, or that continues
+past it. A tag that starts with an uppercase letter is
 critical: a reader that doesn't know it refuses the file. A tag that starts with
 a lowercase letter is ancillary: a reader that doesn't know it skips it. A chunk
 appears at most once. A chunk may grow at its end in a later version; readers
@@ -45,7 +46,8 @@ A save state is captured with nothing in flight:
   program or erase.
 - No A/D conversion is under way.
 - No clock or power mode change is still settling, and no input is still passing
-  through a sampling stage.
+  through a sampling stage. A crystal still starting after power returns doesn't
+  count: `HIDN` records its start-up.
 
 An instruction the CPU has begun without making an access counts as between
 instructions; it is captured as it began. The sensor must not be in its
@@ -98,7 +100,7 @@ replaying them as writes. Each bit means what the H8/38606F hardware manual
 says it means. What a read cannot show, such as output latches behind port data
 registers and flags waiting for their clearing write, is in `HIDN`.
 
-### `HIDN`, 80 bytes
+### `HIDN`, 129 bytes
 
 State the hardware manual describes that no register shows.
 
@@ -121,11 +123,15 @@ State the hardware manual describes that no register shows.
 | 24–29 | Flags read as set and awaiting a clearing write: SSSR, SSR, ICSR, TSRW, ECCSR, TCSRWD2 | |
 | 30 | Comparators: bits 0–1 armed, 2–3 last result, 4–5 flags read as set | 0–63 |
 | 31 | Watch clock cycles since its last φw/4 edge | 0–3 |
-| 32–79 | Oscillators main, watch, on-chip: each `u64` time to its next edge in 2⁻⁶⁴ s, then `u64` the remainder of that time in 1/frequency parts of 2⁻⁶⁴ s. 0 while stopped | |
+| 32–79 | Oscillators main, watch, on-chip: each `u64` time to its next edge in 2⁻⁶⁴ s, then `u64` the remainder of that time in 1/frequency parts of 2⁻⁶⁴ s. 0 while stopped or starting | |
+| 80–127 | Oscillators main, watch, on-chip: each `u128` time until a starting one oscillates, in 2⁻⁶⁴ s; 0 unless starting | 0–4 s |
+| 128 | 1 if the main crystal's next start is from cold, after the supply fell | 0–1 |
 
 The oscillator phases keep the two crystals and the on-chip oscillator in step
 as they were. They are asynchronous on real hardware; keeping their phase is
-what makes a loaded walker repeat the original exactly. The remainder is finer
+what makes a loaded walker repeat the original exactly. A crystal takes up to a
+few seconds to start after power returns; a state captured meanwhile records
+how long it has left. The remainder is finer
 than any hardware measures: a writer without one writes 0, and a reader may
 ignore it.
 
@@ -168,7 +174,7 @@ any-motion detection:
 | 121 | Bit 0 motion active, 1 motion output, 2 motion latched, 3 alert mode |
 | 122–123 | Low-g and high-g durations in effect |
 
-### `LCD `, 4,389 bytes
+### `LCD `, 4,451 bytes
 
 | Bytes | Field |
 | --- | --- |
@@ -203,7 +209,20 @@ any-motion detection:
 | 4386 | 1 in read-modify-write mode |
 | 4387–4388 | Column saved by read-modify-write |
 
-Flags are 0 or 1. The display scan restarts at its first line on load.
+The scan follows, as it stands at capture:
+
+| Bytes | Field |
+| --- | --- |
+| 4389 | 1 while the scan runs |
+| 4390–4405 | Its oscillator's phase: `u64` time to its next quantum in 2⁻⁶⁴ s, then `u64` remainder as in `HIDN`; 0 while stopped |
+| 4406–4421 | The quantum rate in effect, `u64` numerator then denominator, in hertz; a rate change waits for the running quantum to end |
+| 4422–4427 | Frame settings latched at the frame's start: duty, icons enabled, initial COM, common reverse, start line, FRC frame count |
+| 4428 | PWM quanta per row in effect |
+| 4429–4431 | Row within the frame, quantum within the row, FRC frame |
+| 4432–4434 | Inversion lines in effect, lines counted toward them, 1 while inverted |
+| 4435–4450 | The segment output latch, two `u64` |
+
+Flags are 0 or 1.
 
 ### `PINS`, 20 bytes
 
@@ -226,18 +245,20 @@ capture doesn't stay held.
 | --- | --- |
 | `wall` | When the state was captured: `i64` Unix milliseconds, then `i16` minutes east of UTC, so a loader can tell how much real time has passed |
 | `cond` | The board as built, when it differs from a Pokéwalker's: crystal frequencies in hertz, `u64` each for main, watch and on-chip oscillator, then the battery-sensing drop in millivolts, `u16` |
+| `time` | The writer's emulated time at capture, `u128` in 2⁻⁶⁴ s since its walker was powered, so a reader can keep one timeline across a save and load |
 
 ## Loading
 
 A reader sets each chip to the chunks' values and continues from there. Its own
-clock starts wherever it likes. hachistep starts a loaded machine at one second
-so that each oscillator's last edge before capture still has a time. The supply
+clock starts wherever it likes. hachistep continues from `time`, or starts at one
+second without it, so that each oscillator's last edge before capture still has
+a time. The supply
 rail, the analog comparators and the A/D converter start settled; serial lines
 start at their captured levels without an edge.
 
 Given the same inputs, a loaded state behaves as the walker it came from did:
-the same RAM, EEPROM, display and events at the same times after capture. The
-exception is the display's scan phase.
+the same RAM, EEPROM, display, display drive and events at the same times after
+capture.
 
 A firmware image given with a state must match `INFO`'s hash, even when `FLSH`
 makes it unnecessary.

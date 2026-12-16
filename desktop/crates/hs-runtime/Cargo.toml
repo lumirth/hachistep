@@ -11,6 +11,7 @@ hs-ir = { path = "../../../crates/hs-ir" }
 borsh.workspace = true
 sha2.workspace = true
 anyhow = "1"
+chrono = "0.4"
 tempfile = "3"
 cpal = "0.17"
 gilrs = "0.11"
