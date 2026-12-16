@@ -75,6 +75,17 @@ cargo run --release -p hs-core --example save_state_check -- firmware.bin save.b
 ```
 
 The second form does the same through a retail session with menus and a walk.
+`--strip hosc,hbma,hlcd` first removes those [model refinements](save-state.md#model-refinements),
+as a reader without them sees the state, and reports how continuations diverge
+instead of failing. `refinement_check` measures the same on retail firmware
+through a walk of a given length, comparing steps, watts, RAM, EEPROM and display
+memory at the end:
+
+```sh
+cargo run --release -p hs-retail --example refinement_check -- firmware.bin save.bin \
+  ../hachiware/sessions/retail/walking.csv 65
+```
+
 Guests that hold a test fixture, or keep a peripheral busy to their end, are
 counted as refused rather than checked.
 

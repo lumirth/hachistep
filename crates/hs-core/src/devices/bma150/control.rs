@@ -105,7 +105,6 @@ impl Bma150 {
         self.registers[1] = 0x10;
         self.interrupts = interrupts::Interrupts::default();
         self.copy_image();
-        self.filtered = [0; 3];
         self.last_msb = [0; 3];
         self.data_ready = false;
         self.irq_hold = None;

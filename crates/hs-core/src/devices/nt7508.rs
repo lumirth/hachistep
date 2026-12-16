@@ -433,8 +433,11 @@ impl Nt7508 {
 }
 
 impl Nt7508 {
-    pub(crate) const SAVE_STATE_SIZE: usize = 4389 + scan::Scan::SAVE_STATE_SIZE;
-    pub(crate) fn save_state(&self, now: Time) -> Result<Vec<u8>, Error> {
+    pub(crate) const SAVE_STATE_SIZE: usize = 4389;
+    pub(crate) const SCAN_SIZE: usize = scan::Scan::SAVE_STATE_SIZE;
+    /// The controller's memory and settings, then the `hlcd` refinement: the
+    /// scan as hachistep models it.
+    pub(crate) fn save_state(&self, now: Time) -> Result<(Vec<u8>, Vec<u8>), Error> {
         if self.bits != 0 || self.pending.is_some() {
             return Err(crate::save_state::busy("an LCD command"));
         }
@@ -480,13 +483,19 @@ impl Nt7508 {
             u8::from(self.saved_column.is_some()),
         ]);
         b.extend_from_slice(&self.saved_column.unwrap_or(0).to_le_bytes());
-        self.save_scan(now, &mut b)?;
         debug_assert_eq!(b.len(), Self::SAVE_STATE_SIZE);
-        Ok(b)
+        let mut scan = Vec::with_capacity(Self::SCAN_SIZE);
+        self.save_scan(now, &mut scan)?;
+        Ok((b, scan))
     }
-    /// Settings take effect as at the end of their commands; the scan
-    /// continues where it was.
-    pub(crate) fn load_state(&mut self, b: &[u8], now: Time) -> Result<(), Error> {
+    /// Settings take effect as at the end of their commands. The scan
+    /// continues where it was, or without its refinement starts a frame.
+    pub(crate) fn load_state(
+        &mut self,
+        b: &[u8],
+        scan: Option<&[u8]>,
+        now: Time,
+    ) -> Result<(), Error> {
         let flag = |i: usize| match b[i] {
             0 => Ok(false),
             1 => Ok(true),
@@ -523,14 +532,22 @@ impl Nt7508 {
         self.saved_column = flag(4386)?.then(|| u16::from_le_bytes([b[4387], b[4388]]));
         self.cold = false;
         self.ready = None;
-        self.scan = scan::Scan::load_state(&b[4389..], now)?;
-        crate::state::require(
-            self.scan.running()
-                == (self.oscillator_enabled
-                    && !self.power_save
-                    && self.oscillator_control & 1 == 0),
-            "save-state LCD scan runs while its oscillator is stopped",
-        )?;
+        match scan {
+            Some(scan) => {
+                self.scan = scan::Scan::load_state(scan, now)?;
+                crate::state::require(
+                    self.scan.running()
+                        == (self.oscillator_enabled
+                            && !self.power_save
+                            && self.oscillator_control & 1 == 0),
+                    "save-state LCD scan runs while its oscillator is stopped",
+                )?;
+            }
+            None => {
+                self.scan = scan::Scan::default();
+                self.update_clock(now, false)?;
+            }
+        }
         self.validate(now)
     }
 }

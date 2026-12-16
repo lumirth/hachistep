@@ -5,7 +5,7 @@ use crate::{
     cpu::Cpu,
     devices::{bma150::Bma150, nt7508::Nt7508},
     mcu::RAM_SIZE,
-    save_state::{busy, Hidden, Io, IO_SIZE},
+    save_state::{busy, Hidden, Io, Phase, IO_SIZE},
     signals::{Acceleration, Buttons},
     time::Duration,
 };
@@ -59,10 +59,40 @@ pub struct SaveStateInfo {
     pub clocks: Frequencies,
     /// The board's battery-sensing drop, as [`Conditions`] names it.
     pub battery_sense_drop_millivolts: u16,
+    /// Which of hachistep's model refinements this version can apply. A load
+    /// continues exactly only with all three; without one, that part starts
+    /// as docs/save-state.md describes.
+    pub refinements: Refinements,
 }
+/// hachistep's model refinements a save state carries in a form this version
+/// reads: oscillator phases (`hosc`), the sensor's conversion timing, analog
+/// response and filter history (`hbma`), and the display scan (`hlcd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refinements {
+    pub oscillators: bool,
+    pub sensor: bool,
+    pub display: bool,
+}
+impl Refinements {
+    pub fn all(&self) -> bool {
+        self.oscillators && self.sensor && self.display
+    }
+}
+/// The revision of each refinement's layout this version reads and writes.
+/// A refinement changes revision only when its contents change meaning.
+const REFINEMENTS: [(&[u8; 4], u16, usize); 3] = [
+    (b"hosc", 1, Phase::OSCILLATORS),
+    (b"hbma", 1, Bma150::MODEL_SIZE),
+    (b"hlcd", 1, Nt7508::SCAN_SIZE),
+];
+const HOSC: usize = 0;
+const HBMA: usize = 1;
+const HLCD: usize = 2;
 
 struct Chunks<'a> {
     critical: [Option<&'a [u8]>; 10],
+    /// Refinements in a revision this version reads, without their revision.
+    refinements: [Option<&'a [u8]>; 3],
     wall: Option<&'a [u8]>,
     cond: Option<&'a [u8]>,
     time: Option<&'a [u8]>,
@@ -106,6 +136,7 @@ impl<'a> Chunks<'a> {
         )?;
         let mut chunks = Self {
             critical: [None; 10],
+            refinements: [None; 3],
             wall: None,
             cond: None,
             time: None,
@@ -135,6 +166,16 @@ impl<'a> Chunks<'a> {
             let slot = if let Some(i) = TAGS.iter().position(|(t, _)| **t == tag) {
                 require(payload.len() >= TAGS[i].1, "short save-state chunk")?;
                 &mut chunks.critical[i]
+            } else if let Some(i) = REFINEMENTS.iter().position(|(t, _, _)| **t == tag) {
+                let (_, revision, size) = REFINEMENTS[i];
+                require(chunks.refinements[i].is_none(), "repeated save-state chunk")?;
+                // Another revision is another model's state: skip it.
+                if payload.len() >= 2 + size
+                    && u16::from_le_bytes([payload[0], payload[1]]) == revision
+                {
+                    chunks.refinements[i] = Some(&payload[2..]);
+                }
+                continue;
             } else if &tag == b"wall" {
                 require(payload.len() >= 10, "short save-state chunk")?;
                 &mut chunks.wall
@@ -199,6 +240,11 @@ impl<'a> Chunks<'a> {
                 .map(|t| Time::from_raw(u128::from_le_bytes(t[..16].try_into().expect("sized")))),
             clocks,
             battery_sense_drop_millivolts,
+            refinements: Refinements {
+                oscillators: self.refinements[HOSC].is_some(),
+                sensor: self.refinements[HBMA].is_some(),
+                display: self.refinements[HLCD].is_some(),
+            },
         })
     }
 }
@@ -260,8 +306,8 @@ impl Machine {
             .save_state(mode_byte(view.board.mcu.control.mode))?;
         let b = &view.board;
         let (eeprom, status, wel) = b.eeprom.save_state()?;
-        let sensor = b.sensor.save_state(now)?;
-        let lcd = b.lcd.save_state(now)?;
+        let (sensor, sensor_model) = b.sensor.save_state(now)?;
+        let (lcd, scan) = b.lcd.save_state(now)?;
         let flash = b.mcu.firmware(now);
         if !options.flash && Sha256::digest(&flash[..])[..] != b.firmware_origin[..] {
             return Err(Error::BadInput(
@@ -273,7 +319,11 @@ impl Machine {
         let flash_chunk = 8 + crate::mcu::FLASH_SIZE;
         let mut out = Vec::with_capacity(
             12 + chunks - usize::from(!options.flash) * flash_chunk
-                + 8 * 4
+                + 8 * 7
+                + 6
+                + Phase::OSCILLATORS
+                + Bma150::MODEL_SIZE
+                + Nt7508::SCAN_SIZE
                 + 10
                 + 26
                 + 16
@@ -329,6 +379,15 @@ impl Machine {
             }
             c.extend_from_slice(&conditions.battery_sense_drop_millivolts.to_le_bytes());
             chunk(&mut out, b"cond", &c);
+        }
+        for (i, model) in [Phase::encode_all(&hidden.phases), sensor_model, scan]
+            .iter()
+            .enumerate()
+        {
+            let (tag, revision, _) = REFINEMENTS[i];
+            let mut payload = revision.to_le_bytes().to_vec();
+            payload.extend_from_slice(model);
+            chunk(&mut out, tag, &payload);
         }
         chunk(&mut out, b"time", &now.raw().to_le_bytes());
         let sum = Sha256::digest(&out);
@@ -492,7 +551,10 @@ impl Machine {
         // The oscillators' last edges before capture need room before it.
         let mut m = Self::starting(&images, conditions, info.time.unwrap_or(LOADED_START))?;
         let io = Io(chunks.get(IO)[..IO_SIZE].try_into().expect("sized"));
-        let hidden = Hidden::decode(chunks.get(HIDN))?;
+        let mut hidden = Hidden::decode(chunks.get(HIDN))?;
+        if let Some(phases) = chunks.refinements[HOSC] {
+            hidden.phases = Phase::decode_all(phases);
+        }
         let cpu = chunks.get(CPU);
         let mode = mode_from(cpu[35])?;
         let b = &mut m.board;
@@ -511,9 +573,15 @@ impl Machine {
             1 => true,
             _ => return Err(Error::State("save-state flag is neither 0 nor 1")),
         });
-        b.sensor =
-            Bma150::load_state(sens, acceleration, conditions.temperature_millicelsius, now)?;
-        b.lcd.load_state(chunks.get(LCD), now)?;
+        b.sensor = Bma150::load_state(
+            sens,
+            chunks.refinements[HBMA],
+            acceleration,
+            conditions.temperature_millicelsius,
+            now,
+        )?;
+        b.lcd
+            .load_state(chunks.get(LCD), chunks.refinements[HLCD], now)?;
         m.cpu = Cpu::load_state(
             cpu,
             matches!(

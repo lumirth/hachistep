@@ -45,7 +45,6 @@ pub struct Bma150 {
     analog: [analog::Axis; 3],
     temperature_millicelsius: i32,
     filter: filter::Filter,
-    filtered: [i16; 3],
     sample_clock: Clock,
     wake_deadline: Option<Time>,
     pause_deadline: Option<Time>,
@@ -91,7 +90,6 @@ impl Bma150 {
             analog: [analog::Axis::new(now, 0); 3],
             temperature_millicelsius: 20_000,
             filter: filter::Filter::new(6),
-            filtered: [0; 3],
             sample_clock: Clock::new(now, 12000, 1).expect("constant sensor frequency"),
             wake_deadline: now.checked_add(control::acquisition_delay(Duration::from_millis(3))),
             pause_deadline: None,
@@ -128,6 +126,14 @@ impl Bma150 {
 
     pub fn input(&self) -> Acceleration {
         self.input
+    }
+    /// The latest filtered code of each axis, as its data registers hold it.
+    fn filtered(&self) -> [i16; 3] {
+        core::array::from_fn(|axis| {
+            let raw = u16::from(self.registers[3 + axis * 2]) << 2
+                | u16::from(self.registers[2 + axis * 2] >> 6);
+            ((raw << 6) as i16) >> 6
+        })
     }
     /// Replace stored nonvolatile cells. The working registers load them at
     /// the sensor's next image copy, as after reset.
@@ -468,12 +474,11 @@ impl Bma150 {
         } else {
             ((acceleration * 512) / (range * 1_000_000)).clamp(-512, 511) as i16
         };
-        self.filtered[axis] = self.filter.push(axis, code);
-        let raw = self.filtered[axis] as u16 & 0x3ff;
+        let filtered = self.filter.push(axis, code);
+        let raw = filtered as u16 & 0x3ff;
         self.registers[2 + axis * 2] = ((raw & 3) as u8) << 6 | 1;
         self.registers[3 + axis * 2] = (raw >> 2) as u8;
-        self.interrupts
-            .axis(axis, self.filtered[axis], &self.registers);
+        self.interrupts.axis(axis, filtered, &self.registers);
         if axis != 2 {
             return Ok(());
         }
@@ -491,7 +496,7 @@ impl Bma150 {
                 self.window()
             };
             self.interrupts
-                .cycle(self.filtered, interval, &self.registers);
+                .cycle(self.filtered(), interval, &self.registers);
         }
         Ok(())
     }
@@ -739,13 +744,12 @@ impl Bma150 {
 }
 
 impl Bma150 {
-    pub(crate) const SAVE_STATE_SIZE: usize = 92
-        + interrupts::Interrupts::SAVE_STATE_SIZE
-        + 17
-        + 3 * 24
-        + 6
-        + filter::Filter::SAVE_STATE_SIZE;
-    pub(crate) fn save_state(&self, now: Time) -> Result<Vec<u8>, Error> {
+    pub(crate) const SAVE_STATE_SIZE: usize = 92 + interrupts::Interrupts::SAVE_STATE_SIZE;
+    pub(crate) const MODEL_SIZE: usize = 17 + 3 * 24 + filter::Filter::SAVE_STATE_SIZE;
+    /// The registers, calibration and interface state, then the `hbma`
+    /// refinement: conversion timing, analog response and filter history as
+    /// hachistep models them.
+    pub(crate) fn save_state(&self, now: Time) -> Result<(Vec<u8>, Vec<u8>), Error> {
         if self.nv_operation.is_some() || self.image_deadline.is_some() {
             return Err(crate::save_state::busy("a sensor calibration write"));
         }
@@ -784,6 +788,8 @@ impl Bma150 {
             }
         }
         self.interrupts.save_state(&mut b);
+        debug_assert_eq!(b.len(), Self::SAVE_STATE_SIZE);
+        let mut model = Vec::with_capacity(Self::MODEL_SIZE);
         // The conversion cycle: time to its next step, and which of the
         // twelve steps in each millisecond that is.
         match self
@@ -791,28 +797,26 @@ impl Bma150 {
             .map(|_| self.sample_clock.next_after(now))
         {
             Some(Ok((next, fraction))) => {
-                b.extend_from_slice(&((next.raw() - now.raw()) as u64).to_le_bytes());
-                b.extend_from_slice(&fraction.to_le_bytes());
-                b.push((self.sample_clock.ordinal() % 12) as u8);
+                model.extend_from_slice(&((next.raw() - now.raw()) as u64).to_le_bytes());
+                model.extend_from_slice(&fraction.to_le_bytes());
+                model.push((self.sample_clock.ordinal() % 12) as u8);
             }
-            _ => b.extend_from_slice(&[0; 17]),
+            _ => model.extend_from_slice(&[0; 17]),
         }
-        // The analog front end, the latest filtered codes and the digital
-        // filter's sample history.
+        // The analog front end and the digital filter's sample history.
         for axis in &self.analog {
-            axis.save_state(now, &mut b);
+            axis.save_state(now, &mut model);
         }
-        for code in self.filtered {
-            b.extend_from_slice(&code.to_le_bytes());
-        }
-        self.filter.save_state(&mut b);
-        debug_assert_eq!(b.len(), Self::SAVE_STATE_SIZE);
-        Ok(b)
+        self.filter.save_state(&mut model);
+        debug_assert_eq!(model.len(), Self::MODEL_SIZE);
+        Ok((b, model))
     }
-    /// The filter and analog response start settled at `input`, and a
-    /// waking sensor's conversion cycle starts at its temperature phase.
+    /// Without the `hbma` refinement, the analog response starts settled at
+    /// `input`, the filter as if every recent sample had been the latest
+    /// filtered code, and the conversion cycle at its first step.
     pub(crate) fn load_state(
         b: &[u8],
+        model: Option<&[u8]>,
         input: Acceleration,
         temperature_millicelsius: i32,
         now: Time,
@@ -837,8 +841,16 @@ impl Bma150 {
         s.interrupts = interrupts::Interrupts::load_state(&b[92..])?;
         s.wake_deadline = None;
         s.sample_clock = Clock::new(now, 12000, 1)?;
-        let mut at = 92 + interrupts::Interrupts::SAVE_STATE_SIZE;
-        let cycle = &b[at..at + 17];
+        let Some(m) = model else {
+            let input = [input.x, input.y, input.z];
+            let filtered = s.filtered();
+            for axis in 0..3 {
+                s.analog[axis] = analog::Axis::new(now, input[axis]);
+                s.filter.prime(axis, filtered[axis]);
+            }
+            return Ok(s);
+        };
+        let cycle = &m[..17];
         let ahead = u64::from_le_bytes(cycle[..8].try_into().expect("sized"));
         if ahead != 0 {
             let fraction = u64::from_le_bytes(cycle[8..16].try_into().expect("sized"));
@@ -849,20 +861,13 @@ impl Bma150 {
             s.sample_clock = s.sample_clock.ending_before(next, fraction)?;
             s.sample_clock.ordinal = u64::from(cycle[16]);
         }
-        at += 17;
+        let mut at = 17;
         for axis in 0..3 {
-            s.analog[axis] = analog::Axis::load_state(&b[at..at + 24], now)?;
+            s.analog[axis] = analog::Axis::load_state(&m[at..at + 24], now)?;
             at += 24;
         }
-        for axis in 0..3 {
-            s.filtered[axis] = i16::from_le_bytes([b[at], b[at + 1]]);
-            at += 2;
-        }
         s.filter
-            .load_state(&b[at..at + filter::Filter::SAVE_STATE_SIZE])?;
-        if !s.filtered.iter().all(|v| (-512..=511).contains(v)) {
-            return Err(Error::State("save-state sensor code out of range"));
-        }
+            .load_state(&m[at..at + filter::Filter::SAVE_STATE_SIZE])?;
         Ok(s)
     }
 }

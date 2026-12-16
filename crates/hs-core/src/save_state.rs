@@ -56,7 +56,8 @@ pub(crate) struct Hidden {
     /// Comparators: bits 0–1 armed, 2–3 baseline, 4–5 read as set.
     pub comparators: u8,
     /// Main, watch and on-chip oscillators: the time to each one's next
-    /// edge, or zero while it is stopped.
+    /// edge, or zero while it is stopped or its phase is unknown. Recorded
+    /// in the `hosc` refinement, not in `HIDN`.
     pub phases: [Phase; 3],
     /// Main, watch and on-chip oscillators: the time until each starting one
     /// oscillates, or zero.
@@ -71,8 +72,27 @@ pub(crate) struct Phase {
     pub ahead: u64,
     pub fraction: u64,
 }
+impl Phase {
+    /// The `hosc` refinement: each oscillator's phase.
+    pub const OSCILLATORS: usize = 48;
+    pub fn encode_all(phases: &[Phase; 3]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(Self::OSCILLATORS);
+        for phase in phases {
+            b.extend_from_slice(&phase.ahead.to_le_bytes());
+            b.extend_from_slice(&phase.fraction.to_le_bytes());
+        }
+        b
+    }
+    pub fn decode_all(b: &[u8]) -> [Phase; 3] {
+        let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("sized"));
+        core::array::from_fn(|i| Phase {
+            ahead: u64_at(i * 16),
+            fraction: u64_at(i * 16 + 8),
+        })
+    }
+}
 impl Hidden {
-    pub const SIZE: usize = 129;
+    pub const SIZE: usize = 81;
     pub fn encode(&self) -> [u8; Self::SIZE] {
         let mut b = [0; Self::SIZE];
         b[0..2].copy_from_slice(&self.prescaler_s.to_le_bytes());
@@ -92,15 +112,10 @@ impl Hidden {
         b[24..30].copy_from_slice(&self.seen);
         b[30] = self.comparators;
         b[31] = self.watch_phase;
-        for (i, phase) in self.phases.iter().enumerate() {
-            let at = 32 + i * 16;
-            b[at..at + 8].copy_from_slice(&phase.ahead.to_le_bytes());
-            b[at + 8..at + 16].copy_from_slice(&phase.fraction.to_le_bytes());
-        }
         for (i, left) in self.starting.iter().enumerate() {
-            b[80 + i * 16..96 + i * 16].copy_from_slice(&left.to_le_bytes());
+            b[32 + i * 16..48 + i * 16].copy_from_slice(&left.to_le_bytes());
         }
-        b[128] = u8::from(self.cold_main);
+        b[80] = u8::from(self.cold_main);
         b
     }
     pub fn decode(b: &[u8]) -> Result<Self, Error> {
@@ -128,18 +143,11 @@ impl Hidden {
             seen: b[24..30].try_into().expect("sized"),
             comparators: b[30],
             watch_phase: b[31],
-            phases: core::array::from_fn(|i| {
-                let u64_at =
-                    |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("sized"));
-                Phase {
-                    ahead: u64_at(32 + i * 16),
-                    fraction: u64_at(40 + i * 16),
-                }
-            }),
+            phases: [Phase::default(); 3],
             starting: core::array::from_fn(|i| {
-                u128::from_le_bytes(b[80 + i * 16..96 + i * 16].try_into().expect("sized"))
+                u128::from_le_bytes(b[32 + i * 16..48 + i * 16].try_into().expect("sized"))
             }),
-            cold_main: flag(128)?,
+            cold_main: flag(80)?,
         };
         crate::state::require(
             hidden.prescaler_s < 8192

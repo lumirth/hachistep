@@ -54,6 +54,13 @@ impl Filter {
 }
 
 impl Filter {
+    /// Fill an axis's history as if every recent sample had been `code`.
+    pub(super) fn prime(&mut self, axis: usize, code: i16) {
+        self.history[axis] = [code; 64];
+        self.next[axis] = 0;
+        self.count[axis] = 64;
+        self.sum[axis] = i32::from(code) << self.shift;
+    }
     pub(super) fn rebuild(&mut self) -> Result<(), crate::Error> {
         crate::state::require(
             self.shift <= 6

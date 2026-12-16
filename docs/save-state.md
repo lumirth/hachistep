@@ -100,7 +100,7 @@ replaying them as writes. Each bit means what the H8/38606F hardware manual
 says it means. What a read cannot show, such as output latches behind port data
 registers and flags waiting for their clearing write, is in `HIDN`.
 
-### `HIDN`, 129 bytes
+### `HIDN`, 81 bytes
 
 State the hardware manual describes that no register shows.
 
@@ -123,17 +123,11 @@ State the hardware manual describes that no register shows.
 | 24–29 | Flags read as set and awaiting a clearing write: SSSR, SSR, ICSR, TSRW, ECCSR, TCSRWD2 | |
 | 30 | Comparators: bits 0–1 armed, 2–3 last result, 4–5 flags read as set | 0–63 |
 | 31 | Watch clock cycles since its last φw/4 edge | 0–3 |
-| 32–79 | Oscillators main, watch, on-chip: each `u64` time to its next edge in 2⁻⁶⁴ s, then `u64` the remainder of that time in 1/frequency parts of 2⁻⁶⁴ s. 0 while stopped or starting | |
-| 80–127 | Oscillators main, watch, on-chip: each `u128` time until a starting one oscillates, in 2⁻⁶⁴ s; 0 unless starting | 0–4 s |
-| 128 | 1 if the main crystal's next start is from cold, after the supply fell | 0–1 |
+| 32–79 | Oscillators main, watch, on-chip: each `u128` time until a starting one oscillates, in 2⁻⁶⁴ s; 0 unless starting | 0–4 s |
+| 80 | 1 if the main crystal's next start is from cold, after the supply fell | 0–1 |
 
-The oscillator phases keep the two crystals and the on-chip oscillator in step
-as they were. They are asynchronous on real hardware; keeping their phase is
-what makes a loaded walker repeat the original exactly. A crystal takes up to a
-few seconds to start after power returns; a state captured meanwhile records
-how long it has left. The remainder is finer
-than any hardware measures: a writer without one writes 0, and a reader may
-ignore it.
+A crystal takes up to a few seconds to start after power returns; a state
+captured meanwhile records how long it has left.
 
 ### `EEPR`, 65,538 bytes
 
@@ -143,7 +137,7 @@ ignore it.
 | 65536 | Status register's nonvolatile bits: SRWD, BP1, BP0 |
 | 65537 | Write enable latch, 0 or 1 |
 
-### `SENS`, 609 bytes
+### `SENS`, 124 bytes
 
 | Bytes | Field |
 | --- | --- |
@@ -153,10 +147,6 @@ ignore it.
 | 82 | 1 while new data awaits reading |
 | 83–91 | Shadowed acceleration for x, y, z: three bytes each, 1 if an LSB read has locked the MSB, then LSB and MSB |
 | 92–123 | Interrupt criteria, below |
-| 124–140 | Conversion cycle: `u64` time to its next step in 2⁻⁶⁴ s, `u64` remainder as in `HIDN`, then the last step taken, counted within each millisecond's 12, 0–11. 0 while the sensor sleeps or starts up |
-| 141–212 | Analog front end for x, y, z: `u64` age in 2⁻⁶⁴ s (at most 16 ms; it has settled by 8 ms), then `i64` output and `i64` rate of change, in 2⁻²⁴ µg |
-| 213–218 | Latest filtered codes for x, y, z, `i16` |
-| 219–608 | Bandwidth filter for x, y, z: next history slot, samples held (up to 64), then the last 64 ADC codes, `i16` each |
 
 The interrupt criteria follow Bosch's description of low-g, high-g and
 any-motion detection:
@@ -174,7 +164,7 @@ any-motion detection:
 | 121 | Bit 0 motion active, 1 motion output, 2 motion latched, 3 alert mode |
 | 122–123 | Low-g and high-g durations in effect |
 
-### `LCD `, 4,451 bytes
+### `LCD `, 4,389 bytes
 
 | Bytes | Field |
 | --- | --- |
@@ -209,19 +199,6 @@ any-motion detection:
 | 4386 | 1 in read-modify-write mode |
 | 4387–4388 | Column saved by read-modify-write |
 
-The scan follows, as it stands at capture:
-
-| Bytes | Field |
-| --- | --- |
-| 4389 | 1 while the scan runs |
-| 4390–4405 | Its oscillator's phase: `u64` time to its next quantum in 2⁻⁶⁴ s, then `u64` remainder as in `HIDN`; 0 while stopped |
-| 4406–4421 | The quantum rate in effect, `u64` numerator then denominator, in hertz; a rate change waits for the running quantum to end |
-| 4422–4427 | Frame settings latched at the frame's start: duty, icons enabled, initial COM, common reverse, start line, FRC frame count |
-| 4428 | PWM quanta per row in effect |
-| 4429–4431 | Row within the frame, quantum within the row, FRC frame |
-| 4432–4434 | Inversion lines in effect, lines counted toward them, 1 while inverted |
-| 4435–4450 | The segment output latch, two `u64` |
-
 Flags are 0 or 1.
 
 ### `PINS`, 20 bytes
@@ -238,6 +215,28 @@ The outside world as the board saw it at capture:
 
 A frontend usually applies its own live inputs as it resumes, so a button held at
 capture doesn't stay held.
+
+## Model refinements
+
+Three ancillary chunks hold state that hachistep's models keep where the
+datasheets leave the mechanism open. Each starts with a `u16` revision, which
+changes only when the chunk's contents change meaning. A reader that lacks a
+refinement, or doesn't know its revision, starts that part as the table says;
+the walker continues correctly but may differ from the original in timing.
+[`SaveStateInfo`](api.md) reports which refinements a load will apply.
+
+| Tag | Revision 1 contents | Without it |
+| --- | --- | --- |
+| `hosc` | Oscillators main, watch, on-chip: each `u64` time to its next edge in 2⁻⁶⁴ s, then `u64` the remainder of that time in 1/frequency parts of 2⁻⁶⁴ s; 0 while stopped | Each running oscillator's next edge is a whole period after loading |
+| `hbma` | Sensor conversion cycle: `u64` time to its next step, `u64` remainder, then the step within each millisecond's 12 (0 while asleep). Analog front end for x, y, z: `u64` age (at most 16 ms), `i64` output and `i64` rate of change in 2⁻²⁴ µg. Bandwidth filter for x, y, z: next history slot, samples held (up to 64), then the last 64 ADC codes, `i16` each | The front end settles at `PINS`' acceleration, every recent sample equals the latest filtered code in the data registers, and the cycle starts at its first step |
+| `hlcd` | Display scan: 1 while running; `u64` time to its next PWM step and `u64` remainder (0 while stopped); the step rate as `u64` numerator and denominator in hertz; duty, icons enabled, initial COM, common reverse, start line and FRC frame count latched at the frame's start; PWM steps per row; row, step and FRC frame; inversion lines in effect, lines counted, 1 while inverted; the segment output latch, two `u64` | The scan starts a frame with the current settings |
+
+The remainders are finer than any hardware measures: a writer without one
+writes 0. Measured on hachiware's guests, a reader without `hosc` diverges only
+on diagnostics that time one clock against another; without `hbma`, on one
+sensor-timing diagnostic; without `hlcd`, only in the display's drive waveform.
+On retail firmware walking for eight minutes, continuations without any
+refinement ended with the same steps, watts, RAM, EEPROM and display memory.
 
 ## Ancillary chunks
 

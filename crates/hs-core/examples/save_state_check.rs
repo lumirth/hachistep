@@ -9,6 +9,10 @@
 //! display RAM, registers and every event (relative to capture) must match,
 //! and capturing the loaded machine must give the same bytes. States are
 //! refused while a test fixture is held. Exits nonzero on any mismatch.
+//!
+//! `--strip hosc,hbma,hlcd` removes those model refinements before loading,
+//! as a reader without them would see the state, and reports how each
+//! continuation diverges instead of failing.
 use hs_core::*;
 use std::{collections::BTreeMap, path::Path, process::ExitCode};
 
@@ -67,8 +71,33 @@ fn eeprom(m: &Machine) -> Vec<u8> {
     b
 }
 
+/// Remove the chunks tagged `strip` and re-sum the container.
+fn without(state: &[u8], strip: &[[u8; 4]]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut out = state[..12].to_vec();
+    let mut rest = &state[12..];
+    while rest.len() >= 8 {
+        let tag: [u8; 4] = rest[..4].try_into().unwrap();
+        let size = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+        if &tag != b"SUM " && !strip.contains(&tag) {
+            out.extend_from_slice(&rest[..8 + size]);
+        }
+        rest = &rest[8 + size..];
+    }
+    let sum = Sha256::digest(&out);
+    out.extend_from_slice(b"SUM ");
+    out.extend_from_slice(&32u32.to_le_bytes());
+    out.extend_from_slice(&sum);
+    out
+}
+
 #[derive(Default)]
 struct Tally {
+    strip: Vec<[u8; 4]>,
+    /// For stripped loads: what differed, and the first divergent event's
+    /// delay after capture.
+    diverged: BTreeMap<String, u32>,
+    first: Vec<Time>,
     attempts: u32,
     matched: u32,
     refused: BTreeMap<String, u32>,
@@ -94,8 +123,18 @@ impl Tally {
             }
         };
         let t0 = original.now();
+        let stripped = !self.strip.is_empty();
+        let state = if stripped {
+            without(&state, &self.strip)
+        } else {
+            state
+        };
         let mut loaded = Machine::from_save_state(&state, None).expect("load");
-        let again = loaded.save_state(&options).map(|b| b == state);
+        let again = if stripped {
+            Ok(true)
+        } else {
+            loaded.save_state(&options).map(|b| b == state)
+        };
         let l0 = loaded.now();
         let moved: Vec<TimedInput> = inputs
             .iter()
@@ -127,6 +166,24 @@ impl Tally {
         ];
         if checks.iter().all(|c| c.1) {
             self.matched += 1;
+            return;
+        }
+        if stripped {
+            let wrong: Vec<&str> = checks.iter().filter(|c| !c.1).map(|c| c.0).collect();
+            *self.diverged.entry(wrong.join("+")).or_default() += 1;
+            if let Some(i) = first {
+                let at = |e: Option<&(Time, String)>, base| e.map(|e| since(e.0, base));
+                self.first.push(
+                    [at(a.0.get(i), t0), at(b.0.get(i), l0)]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .unwrap_or(Time::ZERO),
+                );
+            }
+            if std::env::var_os("VERBOSE").is_some() {
+                println!("{name} at {t0:?}: {wrong:?} differ");
+            }
             return;
         }
         self.failed += 1;
@@ -241,8 +298,19 @@ fn retail(firmware: &Path, save: &Path, tally: &mut Tally) {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mut tally = Tally::default();
+    if args.first().map(String::as_str) == Some("--strip") && args.len() > 1 {
+        tally.strip = args[1]
+            .split(',')
+            .map(|t| {
+                let mut tag = [b' '; 4];
+                tag[..t.len().min(4)].copy_from_slice(&t.as_bytes()[..t.len().min(4)]);
+                tag
+            })
+            .collect();
+        args.drain(..2);
+    }
     match &args[..] {
         [dir] => guests(Path::new(dir), &mut tally),
         [firmware, save] => retail(Path::new(firmware), Path::new(save), &mut tally),
@@ -257,6 +325,19 @@ fn main() -> ExitCode {
     );
     for (why, n) in &tally.refused {
         println!("  {n} refused: {why}");
+    }
+    for (what, n) in &tally.diverged {
+        println!("  {n} diverged: {what}");
+    }
+    if !tally.first.is_empty() {
+        tally.first.sort();
+        let pick = |q: usize| tally.first[(tally.first.len() - 1) * q / 100];
+        println!(
+            "  first divergent event after capture: min {:?}, median {:?}, max {:?}",
+            pick(0),
+            pick(50),
+            pick(100)
+        );
     }
     if tally.failed == 0 {
         ExitCode::SUCCESS
