@@ -56,7 +56,7 @@ impl Cpu {
                 u16::from_le_bytes([b[38], b[39]]),
                 u16::from_le_bytes([b[40], b[41]]),
             )),
-            _ => return Err(Error::State("save-state flag is neither 0 nor 1")),
+            _ => return Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
         };
         let interrupt_delay = b[36];
         require(

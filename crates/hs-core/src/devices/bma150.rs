@@ -926,7 +926,7 @@ impl Bma150 {
         let flag = |i: usize| match b[i] {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(Error::State("save-state flag is neither 0 nor 1")),
+            _ => Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
         };
         let mut s = Self::from_nonvolatile(now, &b[COUNT..COUNT + 0x13])?;
         s.registers.copy_from_slice(&b[..COUNT]);
@@ -960,7 +960,7 @@ impl Bma150 {
         if ahead != 0 {
             let fraction = u64::from_le_bytes(cycle[8..16].try_into().expect("sized"));
             if u128::from(ahead) > s.sample_clock.whole + 1 || cycle[16] >= 12 {
-                return Err(Error::State("save-state sensor cycle out of range"));
+                return Err(Error::Corrupt("save-state sensor cycle out of range"));
             }
             let next = Time::from_raw(now.raw() + u128::from(ahead));
             s.sample_clock = s.sample_clock.ending_before(next, fraction)?;

@@ -143,14 +143,16 @@ impl<'a> Chunks<'a> {
             bytes.len() >= 12 && &bytes[..8] == MAGIC,
             "not a Pokéwalker save state",
         )?;
-        require(
-            u16::from_le_bytes([bytes[8], bytes[9]]) == VERSION,
-            "save state from an unknown format version",
-        )?;
-        require(
-            bytes[10] == 0 && bytes[11] == 0,
-            "save state uses header flags this version does not know",
-        )?;
+        if u16::from_le_bytes([bytes[8], bytes[9]]) != VERSION {
+            return Err(Error::UnsupportedState(
+                "save state from an unknown format version",
+            ));
+        }
+        if bytes[10] != 0 || bytes[11] != 0 {
+            return Err(Error::UnsupportedState(
+                "save state uses header flags this version does not know",
+            ));
+        }
         let mut chunks = Self {
             critical: [None; TAGS.len()],
             activities: [None; ACTIVITIES.len()],
@@ -161,6 +163,7 @@ impl<'a> Chunks<'a> {
         };
         let mut rest = &bytes[12..];
         let mut summed = false;
+        let mut unknown = false;
         while !rest.is_empty() {
             require(rest.len() >= 8, "truncated save-state chunk")?;
             let tag: [u8; 4] = rest[..4].try_into().expect("sized");
@@ -207,9 +210,9 @@ impl<'a> Chunks<'a> {
                 require(payload.len() >= 16, "short save-state chunk")?;
                 &mut chunks.time
             } else if tag[0].is_ascii_uppercase() {
-                return Err(Error::State(
-                    "save state needs a chunk this version does not know",
-                ));
+                // The sum is checked first: damage is corruption.
+                unknown = true;
+                continue;
             } else {
                 continue;
             };
@@ -217,14 +220,18 @@ impl<'a> Chunks<'a> {
             *slot = Some(payload);
         }
         require(summed, "save state lacks its checksum")?;
+        if unknown {
+            return Err(Error::UnsupportedState(
+                "save state needs a chunk this version does not know",
+            ));
+        }
         require(
             chunks.critical[..FLSH].iter().all(Option::is_some),
             "save state lacks a required chunk",
         )?;
-        require(
-            chunks.critical[INFO].expect("required")[32] == POKEWALKER,
-            "save state is from other hardware",
-        )?;
+        if chunks.critical[INFO].expect("required")[32] != POKEWALKER {
+            return Err(Error::UnsupportedState("save state is from other hardware"));
+        }
         Ok(chunks)
     }
     fn get(&self, i: usize) -> &'a [u8] {
@@ -290,12 +297,86 @@ fn mode_from(byte: u8) -> Result<crate::mcu::control::Mode, Error> {
         3 => Mode::Subsleep,
         4 => Mode::Watch,
         5 => Mode::Standby,
-        _ => return Err(Error::State("save-state CPU mode out of range")),
+        _ => return Err(Error::Corrupt("save-state CPU mode out of range")),
     })
 }
 
+impl Images {
+    /// Recovery: the persistent images of an intact save state, read even
+    /// when this version cannot load it. A walker started from them powers
+    /// on afresh, losing RAM, the clock and steps since the firmware's last
+    /// save, so a frontend offers this only as the user's choice. Without
+    /// `FLSH`, `firmware` supplies the flash and must match the state's hash.
+    pub fn recover(bytes: &[u8], firmware: Option<&[u8]>) -> Result<Self, Error> {
+        require(
+            bytes.len() >= 12 && &bytes[..8] == MAGIC,
+            "not a Pokéwalker save state",
+        )?;
+        let (mut info, mut eepr, mut sens, mut flsh) = (None, None, None, None);
+        let mut rest = &bytes[12..];
+        loop {
+            require(rest.len() >= 8, "save state lacks its checksum")?;
+            let tag: [u8; 4] = rest[..4].try_into().expect("sized");
+            let size = u32::from_le_bytes(rest[4..8].try_into().expect("sized")) as usize;
+            require(rest.len() - 8 >= size, "truncated save-state chunk")?;
+            let payload = &rest[8..8 + size];
+            if &tag == b"SUM " {
+                let before = bytes.len() - rest.len();
+                require(
+                    Sha256::digest(&bytes[..before])[..] == payload[..],
+                    "save state is corrupt: its checksum does not match",
+                )?;
+                break;
+            }
+            match &tag {
+                b"INFO" => info = Some(payload),
+                b"EEPR" => eepr = Some(payload),
+                b"SENS" => sens = Some(payload),
+                b"FLSH" => flsh = Some(payload),
+                _ => {}
+            }
+            rest = &rest[8 + size..];
+        }
+        let info = info.filter(|i| i.len() >= 33);
+        let eepr = eepr.filter(|e| e.len() >= 0x10001);
+        let sens = sens.filter(|s| s.len() >= 0x3e + 0x13);
+        let (Some(info), Some(eepr), Some(sens)) = (info, eepr, sens) else {
+            return Err(Error::Corrupt("save state lacks its persistent images"));
+        };
+        if let Some(firmware) = firmware {
+            require(
+                Sha256::digest(firmware)[..] == info[..32],
+                "the firmware is not the one this save state started from",
+            )?;
+        }
+        let flash = match (flsh, firmware) {
+            (Some(f), _) if f.len() >= crate::mcu::FLASH_SIZE => &f[..crate::mcu::FLASH_SIZE],
+            (_, Some(firmware)) => firmware,
+            _ => {
+                return Err(Error::BadInput(
+                    "this save state needs the firmware it started from",
+                ))
+            }
+        };
+        let mut images = Images::new(flash, &eepr[..0x10000])?;
+        images.eeprom_status = eepr[0x10000] & 0x8c;
+        images
+            .sensor_nonvolatile
+            .copy_from_slice(&sens[0x3e..0x3e + 0x13]);
+        Ok(images)
+    }
+}
+
 impl SaveStateInfo {
-    /// Read a save state's identity without loading it.
+    /// Whether loading continues exactly: this version reads every
+    /// refinement the state carries. Otherwise it continues compatibly
+    /// (docs/save-state.md#compatibility).
+    pub fn exact(&self) -> bool {
+        self.refinements.all()
+    }
+    /// Read a save state's identity without loading it. Fails with
+    /// [`Error::Corrupt`] for a damaged file and [`Error::UnsupportedState`]
+    /// for one this version cannot load.
     pub fn inspect(bytes: &[u8]) -> Result<Self, Error> {
         Chunks::parse(bytes)?.info()
     }
@@ -596,7 +677,7 @@ impl Machine {
         let wel = match eepr[0x10001] {
             0 => false,
             1 => true,
-            _ => return Err(Error::State("save-state flag is neither 0 nor 1")),
+            _ => return Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
         };
         b.eeprom.load_state(wel, chunks.activity(b"EEPA"), now)?;
         b.sensor = Bma150::load_state(

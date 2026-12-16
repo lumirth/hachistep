@@ -518,7 +518,7 @@ impl Nt7508 {
         let flag = |i: usize| match b[i] {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(Error::State("save-state flag is neither 0 nor 1")),
+            _ => Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
         };
         self.ram.copy_from_slice(&b[..4096]);
         self.icons.copy_from_slice(&b[4096..4352]);

@@ -96,7 +96,7 @@ impl Axis {
         let at = now
             .raw()
             .checked_sub(u128::from(word(0)))
-            .ok_or(Error::State(
+            .ok_or(Error::Corrupt(
                 "save-state sensor response is older than the machine",
             ))?;
         let axis = Self {

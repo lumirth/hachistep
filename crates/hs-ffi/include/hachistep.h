@@ -19,6 +19,8 @@
  * isn't at rest. Run on and try again. */
 #define HS_BUSY (-2)
 #define HS_NOT_RETAIL (-3)
+#define HS_CORRUPT (-4)     /* a damaged save state */
+#define HS_UNSUPPORTED (-5) /* an intact save state this version cannot load */
 
 #define HS_BUTTON_LEFT 1
 #define HS_BUTTON_CENTER 2
@@ -109,6 +111,8 @@ typedef struct {
   bool has_wall;
   int64_t unix_millis;
   int16_t utc_offset_minutes;
+  /* Loading continues exactly; otherwise compatibly (docs/save-state.md). */
+  bool exact;
 } HsSaveStateInfo;
 
 typedef struct {

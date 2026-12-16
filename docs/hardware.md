@@ -64,7 +64,8 @@ interruption a repeatable result. Those particular bytes are a nominal predictio
 successful programming still follows the documented completion and verification
 procedures.
 
-A [save state](save-state.md) waits for programming to finish. Persistent image
+A [save state](save-state.md) holds EEPROM and sensor programming under way, as its
+start and end; flash programming still has to finish first. Persistent image
 exports preserve the bytes reached at the observation time.
 
 ## Sensor

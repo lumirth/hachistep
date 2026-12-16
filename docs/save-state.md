@@ -1,17 +1,39 @@
 # Pokéwalker save states
 
-A save state holds one running Pokéwalker as its chips define it: CPU registers,
-RAM, peripheral registers, the counters the datasheets describe, the flash, the
-EEPROM, the sensor, the display, and the levels on its inputs. It holds nothing
-about how an emulator models them, so any emulator, hachistep version or
-hardware recreation can read and write it, whatever firmware runs.
+A save state holds one running Pokéwalker: CPU registers, RAM, peripheral
+registers, the counters the datasheets describe, the flash, the EEPROM, the
+sensor, the display, the levels on its inputs, and any transfer or write under
+way. Any emulator, hachistep version or hardware recreation can read and write
+it, whatever firmware runs. This document is the format's specification;
+hachistep's reader and writer follow it, and `tools/pwstate.py` is a second
+implementation written from it.
 
-hachistep keeps a walker two ways:
+Format version 1 is a draft until a hachistep release writes it. Files written
+before then may not load.
 
-| Form | Holds |
+## Compatibility
+
+A reader judges a file in this order, and reports which outcome it reached:
+
+| Outcome | Meaning |
 | --- | --- |
-| `Images` | Flash, EEPROM, EEPROM status, sensor calibration: what survives removing the battery |
-| Save state (this document) | Everything the hardware defines, captured with nothing in flight |
+| Corrupt | The header, a chunk boundary or the checksum is wrong, a required chunk is missing, or a field is out of range. The reader refuses the file. |
+| Unsupported | The file is intact, but its version, header flags or a critical chunk are unknown to the reader, or it describes other hardware. The reader refuses to load it, but can still offer recovery. |
+| Exact continuation | The reader knows every chunk and refinement. Given the same inputs, the loaded walker behaves as the original: the same RAM, EEPROM, display, display drive and events at the same times after capture. |
+| Compatible continuation | A refinement is missing or in a revision the reader doesn't know. That part starts as [Model refinements](#model-refinements) describes. The firmware sees a walker that the hardware could have been, and continues correctly, but timing can differ from the original. |
+| Recovery | An explicit user choice, never automatic: the reader takes `EEPR` (and `FLSH` or the firmware) from an intact file it can't load and starts the walker from power-on. Steps counted since the last hourly save, today's steps, RAM and the clock are lost. |
+
+A frontend that loads a file without exact continuation tells the user.
+hachistep reports these through `SaveStateInfo` and its errors (see
+[API](api.md#save-states)).
+
+Measured with hachiware's guests and retail firmware, compatible continuation
+rarely changes what firmware does. Without `hosc`, only diagnostics that time
+one clock against another diverge; without `hbma`, one sensor-timing
+diagnostic; without `hlcd`, only the display's drive waveform. Retail firmware
+walking for 65 minutes, through an hourly save, ended with the same steps,
+watts, RAM, EEPROM and display memory from every capture without any
+refinement.
 
 ## Container
 
@@ -25,39 +47,45 @@ Integers are little-endian unless a field says otherwise. The file starts with a
 | 10–11 | Flags, 0; a reader refuses any other value |
 
 Chunks follow. Each is a four-byte ASCII tag, a `u32` payload length, and the
-payload. The last chunk is `SUM `: a 32-byte SHA-256 of every byte before its
-tag. A reader refuses a file whose sum is missing or differs, or that continues
-past it. A tag that starts with an uppercase letter is
-critical: a reader that doesn't know it refuses the file. A tag that starts with
-a lowercase letter is ancillary: a reader that doesn't know it skips it. A chunk
-appears at most once. A chunk may grow at its end in a later version; readers
-ignore bytes past the fields they know and refuse a chunk shorter than this
-document's length.
+payload. A chunk appears at most once, in any order, and may grow at its end in a
+later version: a reader ignores bytes past the fields it knows and refuses a
+chunk shorter than this document's length. The last chunk is `SUM `: a 32-byte
+SHA-256 of every byte before its tag. A reader refuses a file whose sum is
+missing or differs, or that continues past it.
+
+A tag's case says what a reader that doesn't know it does:
+
+| Kind | Tags | Reader without it |
+| --- | --- | --- |
+| Required | `INFO`, `CPU `, `RAM `, `IO  `, `HIDN`, `EEPR`, `SENS`, `LCD `, `PINS` | Refuses the file as corrupt when absent |
+| Conditional | `FLSH`, and an [activity chunk](#activity-chunks) for each operation under way | Refuses the file as unsupported when it doesn't know the tag; absent means not needed or not under way |
+| Refinement | `hosc`, `hbma`, `hlcd` | Continues compatibly |
+| Ancillary | `wall`, `cond`, `time` | Skips it |
+
+Uppercase tags are critical and lowercase tags ancillary; a reader treats any
+tag it doesn't know by that rule.
+
+The whole-file checksum guards against storage and transfer damage. Chunks have
+no checksums of their own: a damaged file is refused whole, and recovery reads
+only `EEPR` and `FLSH` from a file whose sum holds. A writer replaces a file
+atomically, so a crash leaves the previous file whole.
 
 ## Capture
 
-A save state is captured with nothing in flight:
+A save state is captured between CPU instructions, or while the CPU is in a
+sleep, subsleep, watch or standby mode. An instruction the CPU has begun without
+making an access counts as between instructions; it is captured as it began.
+Pending interrupts are captured as their flag bits. A frontend captures with a
+short run to the end of the instruction under way (`Machine::capture` in
+hachistep). On the main clock that takes at most microseconds; on the subclock,
+up to a few hundred.
 
-- The CPU is between instructions, or in a sleep, subsleep, watch or standby mode.
-- No serial transfer is part-way through a byte (SSU, SCI3, IIC2), and no serial
-  device is part-way through a command (EEPROM, sensor, LCD). A chip select may
-  stay asserted while its device waits for its next command.
-- No nonvolatile write is under way: neither EEPROM programming nor flash
-  program or erase.
-- No A/D conversion is under way.
-- No clock or power mode change is still settling, and no input is still passing
-  through a sampling stage. A crystal still starting after power returns doesn't
-  count: `HIDN` records its start-up.
-
-An instruction the CPU has begun without making an access counts as between
-instructions; it is captured as it began. The sensor must not be in its
-automatic wake-up mode or holding an interrupt output for its minimum time.
-
-A writer refuses to capture otherwise and says what is in flight. A running CPU
-is usually part-way through a bus access when a frame ends, so a frontend
-captures with a short run to the next instruction boundary
-(`Machine::run_to_save_state` in hachistep), which reaches one within
-microseconds. Pending interrupts are captured as their flag bits.
+Work under way at capture is held in activity chunks: a serial transfer part-way
+through a byte, a serial device part-way through a command, an EEPROM write
+cycle, sensor start-up or interrupt timing. hachistep version 1 doesn't yet hold
+a supply or reset transition, flash programming or an IIC2 transfer, and fails
+with `Busy` if one lasts 50 ms past the request. Retail firmware never programs
+its flash, and the board has no IIC2 device.
 
 ## Critical chunks
 
@@ -216,14 +244,139 @@ The outside world as the board saw it at capture:
 A frontend usually applies its own live inputs as it resumes, so a button held at
 capture doesn't stay held.
 
+## Activity chunks
+
+An activity chunk is present only while its operation is under way. Absent, the
+part is idle: deselected, nothing shifted, no cycle running. Times use three
+encodings:
+
+| Encoding | Bytes | Meaning |
+| --- | --- | --- |
+| Later instant | 17 | 1 then a `u128` time after capture in 2⁻⁶⁴ s; 0 then 0 when there is none |
+| Earlier instant | 16 | A `u128` time before capture in 2⁻⁶⁴ s |
+| Clock wait | 22 | The clock: 0 φ (system clock), 1 the CPU clock, 2 φw, 3 the on-chip oscillator, 4 the main oscillator, 5 φsub; a `u32` divider; then 0 waiting for edges, 1 gated off with edges left, or 2 due at a time; then a `u128`: the edges left, or the time after capture in 2⁻⁶⁴ s |
+
+A clock wait counts the edges of its divided clock still to come, so it follows a
+clock switch or gate as the hardware does. Flags are 0 or 1.
+
+### `EEPA`, 195 bytes: M95512 command or write cycle
+
+| Bytes | Field |
+| --- | --- |
+| 0 | Bit 0 S (chip select) asserted; bit 1 S has not gone high since power-up |
+| 1 | Command: 0 awaiting an instruction, 1 WREN, 2 WRDI, 3 RDSR, 4 WRSR, 5 READ or WRITE address, 6 READ data, 7 WRITE data, 8 ignoring the rest |
+| 2–3 | Address phase: bit 0 WRITE, bit 1 high byte received, bits 8–15 that byte |
+| 4 | Bits of the incoming byte so far, MSB first |
+| 5 | Their count, 0–7 |
+| 6 | Byte shifting out on Q |
+| 7 | Its bits already out; 8 when none is shifting |
+| 8 | Q: 0 high impedance, 1 low, 2 high |
+| 9–10 | Address |
+| 11–12 | Data bytes received by this WRITE |
+| 13 | 1 if WRSR has received its byte |
+| 14 | That byte |
+| 15 | Write cycle: 0 none, 1 page, 2 status register |
+| 16–17 | The page's first address, or the status value |
+| 18–33 | Cycle start, earlier instant |
+| 34–50 | Cycle end, later instant |
+| 51–178 | Page latch, by address within the page |
+| 179–194 | Bytes of the page written: bit *i* of two `u64`s is byte *i* |
+
+A reader may model cells part-way through a cycle as it likes; hachistep's are
+described in `crates/hs-core/src/devices/nv.rs`.
+
+### `SSUA`, 30 bytes: SSU frame
+
+| Bytes | Field |
+| --- | --- |
+| 0–1 | Bit 0 reception started, 1 frame active, 2 transmitting, 3 master asserting SCS, 4 SSCK high, 5 MSB first, 6 shifting (0: loading SSTDR into the shift register) |
+| 2 | Byte shifting out |
+| 3 | Bits received so far |
+| 4 | Clock edges of this frame, 0–16 |
+| 5 | Bits shifted out, 0–8 |
+| 6 | Bits sampled, 0–8 |
+| 7 | 1 if a load or edge is due |
+| 8–29 | When, as a clock wait |
+
+### `SCIA`, 133 bytes: SCI3 character or infrared pulse
+
+Steps count basic-clock halves, the BRC's output at twice the 16 (or 32) per
+bit, from the present half; offsets wrap as `u64`. A character is 9 bytes: 1 if
+present, its format (synchronous, data bits 5, 7 or 8, parity, odd, stop bits 1
+or 2, basic clocks per bit 16 or 32), then its frame as `u16`, start bit first
+in bit 0.
+
+| Bytes | Field |
+| --- | --- |
+| 0 | Transmitter: 0 idle, 1 waiting for its clock, 2 marking, 3 start bit, 4 data, 5 stop bits with the next character possibly loaded |
+| 1–9 | Its character |
+| 10 | Bit cell |
+| 11–19 | 1 and the offset of its next step, or 0 and 0 |
+| 20 | 1 while receiving |
+| 21–29 | The received character's format, as a character |
+| 30 | Data received so far, LSB first |
+| 31 | Position in the frame, `i8`: −2 confirming the start bit, −1 in it, then the data or parity bit |
+| 32 | Parity so far |
+| 33 | SSR error bits the character will set: PER 0x08, FER 0x10 |
+| 34–42 | Next receive sample, as bytes 11–19 |
+| 43–44 | 1 and a byte held for transmission |
+| 45–49 | TXD level before encoding, infrared pulse lit, RXD level, SCK input level, SCK output level |
+| 50–57 | Offset of the current bit's start |
+| 58–66 | Next infrared pulse's start, as bytes 11–19 |
+| 67 | Pulse end: 0 none, 1 at a basic-clock half, 2 after φ edges |
+| 68–75 | Its offset when 1 |
+| 76–97 | Its wait when 2, as a clock wait |
+| 98–106 | End of a received pulse, as bytes 11–19 |
+| 107–115 | Next synchronous clock step, as bytes 11–19 |
+| 116–132 | End of the pin multiplexer's switching glitch, later instant |
+
+### `SENA`, 182 bytes: BMA150 command, start-up or interrupt timing
+
+| Bytes | Field |
+| --- | --- |
+| 0 | CSB asserted |
+| 1 | SPI phase: 0 awaiting the address byte, 1 reading, 2 writing |
+| 2 | Register address |
+| 3–4 | Bits of the incoming byte so far, and their count |
+| 5 | 1 in the three-wire read turnaround |
+| 6–8 | 1 and a byte shifting out on SDO, then its bits already out |
+| 9 | SDO: 0 high impedance, 1 low, 2 high |
+| 10 | 1 while a burst read sends an acceleration pair |
+| 11 | 1 if that pair comes from the shadow registers |
+| 12–13 | The pair, LSB then MSB |
+| 14 | 0 |
+| 15–21 | I²C: phase (0 idle, 1 receiving, 2 acknowledging, 3 reading, 4 awaiting the master's acknowledge); detail (receiving: 0 address, 1 control, 2 data; acknowledging: what follows, 0 control, 1 data, 2 read, 3 idle; reading: bits sent; master's acknowledge: 0 not acknowledged, 1 acknowledged, 2 not yet seen); edge while acknowledging (0 eighth rise passed, 1 acknowledge driven, 2 ninth rise passed); register pointer; bits; shift; SDA held low |
+| 22–123 | Later instants: wake-up complete, serial interface ready, wake-up pause end, quiet time after soft reset end, interrupt output's minimum hold end, calibration image copy end |
+| 124–139 | When the supply fell below the sensor's minimum, earlier instant |
+| 140 | 1 while the supply is below it |
+| 141 | 1 if it fell to zero, so the next start is cold |
+| 142–143 | 1 and the self-test phases left |
+| 144 | 0 |
+| 145–146 | Conversions since automatic wake-up began |
+| 147–162 | Calibration write start, earlier instant |
+| 163–179 | Its end, later instant |
+| 180–181 | Its cell address and value |
+
+### `LCDA`, 21 bytes: NT7508 byte or command
+
+| Bytes | Field |
+| --- | --- |
+| 0 | Bits of the incoming byte so far, MSB first |
+| 1 | Their count, 0–7 |
+| 2 | 1 if a two-byte command awaits its second byte |
+| 3 | Its first byte |
+| 4–20 | Start-up after power returns ends, later instant |
+
 ## Model refinements
 
-Three ancillary chunks hold state that hachistep's models keep where the
-datasheets leave the mechanism open. Each starts with a `u16` revision, which
-changes only when the chunk's contents change meaning. A reader that lacks a
-refinement, or doesn't know its revision, starts that part as the table says;
-the walker continues correctly but may differ from the original in timing.
-[`SaveStateInfo`](api.md) reports which refinements a load will apply.
+Three lowercase chunks hold state that hachistep's models keep where the
+datasheets leave the mechanism open. They are independent: each covers its own
+clock domain (the MCU's oscillators, the sensor's 12 kHz oscillator and the
+LCD controller's oscillator). Each starts with a `u16` revision, which changes
+only when the chunk's contents change meaning; a writer whose model changes
+writes a new revision rather than translating. A reader that lacks a
+refinement, or doesn't know its revision, starts that part as the table says
+and continues compatibly.
 
 | Tag | Revision 1 contents | Without it |
 | --- | --- | --- |
@@ -232,11 +385,7 @@ the walker continues correctly but may differ from the original in timing.
 | `hlcd` | Display scan: 1 while running; `u64` time to its next PWM step and `u64` remainder (0 while stopped); the step rate as `u64` numerator and denominator in hertz; duty, icons enabled, initial COM, common reverse, start line and FRC frame count latched at the frame's start; PWM steps per row; row, step and FRC frame; inversion lines in effect, lines counted, 1 while inverted; the segment output latch, two `u64` | The scan starts a frame with the current settings |
 
 The remainders are finer than any hardware measures: a writer without one
-writes 0. Measured on hachiware's guests, a reader without `hosc` diverges only
-on diagnostics that time one clock against another; without `hbma`, on one
-sensor-timing diagnostic; without `hlcd`, only in the display's drive waveform.
-On retail firmware walking for eight minutes, continuations without any
-refinement ended with the same steps, watts, RAM, EEPROM and display memory.
+writes 0.
 
 ## Ancillary chunks
 
@@ -251,13 +400,17 @@ refinement ended with the same steps, watts, RAM, EEPROM and display memory.
 A reader sets each chip to the chunks' values and continues from there. Its own
 clock starts wherever it likes. hachistep continues from `time`, or starts at one
 second without it, so that each oscillator's last edge before capture still has
-a time. The supply
-rail, the analog comparators and the A/D converter start settled; serial lines
-start at their captured levels without an edge.
-
-Given the same inputs, a loaded state behaves as the walker it came from did:
-the same RAM, EEPROM, display, display drive and events at the same times after
-capture.
+a time. The supply rail, the analog comparators and the A/D converter start
+settled; serial lines start at their captured levels without an edge.
 
 A firmware image given with a state must match `INFO`'s hash, even when `FLSH`
 makes it unnecessary.
+
+## Changing the format
+
+A change that only adds fields at a chunk's end, or adds an ancillary chunk,
+keeps the version. A new kind of activity is a new critical chunk, which older
+readers refuse as unsupported rather than misread. A change to a refinement
+takes a new revision. Anything else takes a new format version. A reader that
+knows an older version or revision migrates it when the meaning maps exactly;
+otherwise it uses the documented defaults; failing both, it offers recovery.

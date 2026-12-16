@@ -251,7 +251,7 @@ impl State {
     }
     pub(super) fn load_state(r: &mut crate::save_state::Reader) -> Result<Self, Error> {
         let (phase, detail, edge) = (r.u8()?, r.u8()?, r.u8()?);
-        let invalid = Error::State("invalid sensor I2C state");
+        let invalid = Error::Corrupt("invalid sensor I2C state");
         let phase = match (phase, detail) {
             (0, _) => Phase::Idle,
             (1, 0) => Phase::Receive(Receive::Address),

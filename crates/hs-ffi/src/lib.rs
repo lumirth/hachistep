@@ -20,6 +20,8 @@ const OK: i32 = 0;
 const ERROR: i32 = -1;
 const BUSY: i32 = -2;
 const NOT_RETAIL: i32 = -3;
+const CORRUPT: i32 = -4;
+const UNSUPPORTED: i32 = -5;
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
@@ -32,10 +34,11 @@ impl<E: std::fmt::Display> From<E> for Failure {
     }
 }
 fn core(error: Error) -> Failure {
-    let code = if matches!(error, Error::Busy(_)) {
-        BUSY
-    } else {
-        ERROR
+    let code = match error {
+        Error::Busy(_) => BUSY,
+        Error::Corrupt(_) => CORRUPT,
+        Error::UnsupportedState(_) => UNSUPPORTED,
+        _ => ERROR,
     };
     Failure(code, error.to_string())
 }
@@ -180,7 +183,10 @@ pub unsafe extern "C" fn hs_machine_load(
             true => None,
             false => Some(unsafe { bytes(firmware, firmware_len)? }),
         };
-        new_handle(HsMachine(Machine::from_save_state(state, firmware)?), out)
+        new_handle(
+            HsMachine(Machine::from_save_state(state, firmware).map_err(core)?),
+            out,
+        )
     })
 }
 
@@ -516,6 +522,7 @@ pub struct HsSaveStateInfo {
     pub has_wall: bool,
     pub unix_millis: i64,
     pub utc_offset_minutes: i16,
+    pub exact: bool,
 }
 
 #[no_mangle]
@@ -525,13 +532,14 @@ pub unsafe extern "C" fn hs_save_state_inspect(
     out: *mut HsSaveStateInfo,
 ) -> i32 {
     guard(|| {
-        let info = SaveStateInfo::inspect(unsafe { bytes(state, len)? })?;
+        let info = SaveStateInfo::inspect(unsafe { bytes(state, len)? }).map_err(core)?;
         let info = HsSaveStateInfo {
             firmware_sha256: info.firmware_sha256,
             flash: info.flash,
             has_wall: info.wall.is_some(),
             unix_millis: info.wall.map_or(0, |w| w.unix_millis),
             utc_offset_minutes: info.wall.map_or(0, |w| w.utc_offset_minutes),
+            exact: info.exact(),
         };
         unsafe { store(out, info) }
     })

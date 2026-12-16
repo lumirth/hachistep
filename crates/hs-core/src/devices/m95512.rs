@@ -558,7 +558,7 @@ impl M95512 {
             6 => Command::Read,
             7 => Command::Write,
             8 => Command::Ignore,
-            _ => return Err(Error::State("invalid EEPROM command")),
+            _ => return Err(Error::Corrupt("invalid EEPROM command")),
         };
         (self.rx, self.rx_bits, self.tx, self.tx_bit) = (rx, rx_bits, tx, tx_bit);
         self.driven = [Drive::Floating, Drive::Low, Drive::High][usize::from(drive)];
@@ -576,7 +576,7 @@ impl M95512 {
                     value: target as u8,
                 }
             }
-            _ => return Err(Error::State("invalid EEPROM write cycle")),
+            _ => return Err(Error::Corrupt("invalid EEPROM write cycle")),
         };
         Ok(())
     }

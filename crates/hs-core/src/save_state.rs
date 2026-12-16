@@ -123,7 +123,7 @@ impl Hidden {
         let flag = |i: usize| match b[i] {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(Error::State("save-state flag is neither 0 nor 1")),
+            _ => Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
         };
         let hidden = Self {
             prescaler_s: u16_at(0),
@@ -224,7 +224,7 @@ impl<'a> Reader<'a> {
         let b = self
             .b
             .get(self.at..self.at + n)
-            .ok_or(Error::State("short save-state chunk"))?;
+            .ok_or(Error::Corrupt("short save-state chunk"))?;
         self.at += n;
         Ok(b)
     }
@@ -235,7 +235,7 @@ impl<'a> Reader<'a> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(Error::State("save-state flag is neither 0 nor 1")),
+            _ => Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
         }
     }
     pub fn u16(&mut self) -> Result<u16, Error> {
@@ -261,13 +261,15 @@ impl<'a> Reader<'a> {
         now.raw()
             .checked_add(ahead)
             .map(|t| Some(Time::from_raw(t)))
-            .ok_or(Error::State("save-state appointment out of range"))
+            .ok_or(Error::Corrupt("save-state appointment out of range"))
     }
     pub fn before(&mut self, now: Time) -> Result<Time, Error> {
         let ago = self.u128()?;
         now.raw()
             .checked_sub(ago)
             .map(Time::from_raw)
-            .ok_or(Error::State("save-state instant is older than the machine"))
+            .ok_or(Error::Corrupt(
+                "save-state instant is older than the machine",
+            ))
     }
 }

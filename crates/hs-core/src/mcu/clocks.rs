@@ -827,12 +827,12 @@ impl ClockWait {
             3 => Source::OnChip,
             4 => Source::Oscillator,
             5 => Source::Subclock,
-            _ => return Err(Error::State("invalid clock source")),
+            _ => return Err(Error::Corrupt("invalid clock source")),
         };
         let divide = u32::from_le_bytes(r.bytes(4)?.try_into().expect("sized"));
         let tap = Tap { source, divide };
         let (kind, value) = (r.u8()?, r.u128()?);
-        let edges = u64::try_from(value).map_err(|_| Error::State("clock wait out of range"))?;
+        let edges = u64::try_from(value).map_err(|_| Error::Corrupt("clock wait out of range"))?;
         match kind {
             // Running, even when its edge falls at `now` (`after` would
             // make that Ready).
@@ -871,7 +871,7 @@ impl ClockWait {
                         .ok_or(TimeError::Overflow)?,
                 ),
             }),
-            _ => Err(Error::State("invalid clock wait")),
+            _ => Err(Error::Corrupt("invalid clock wait")),
         }
     }
     pub fn resume(&mut self, now: Time, clocks: &Clocks) -> Result<(), Error> {

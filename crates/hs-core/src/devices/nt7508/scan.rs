@@ -429,7 +429,7 @@ impl Scan {
         let flag = |v: u8| match v {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(Error::State("save-state flag is neither 0 nor 1")),
+            _ => Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
         };
         let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("sized"));
         let rate = (u64_at(17), u64_at(25));

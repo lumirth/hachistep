@@ -1503,7 +1503,7 @@ impl Sci {
         let ch = character(&mut r)?;
         let cell = r.u8()?;
         let next = offset(&mut r)?;
-        let invalid = Error::State("invalid SCI3 activity");
+        let invalid = Error::Corrupt("invalid SCI3 activity");
         self.tx = match (kind, ch, next) {
             (0, _, _) => None,
             (1, Some(character), _) => Some(Tx::Blocked { character }),
@@ -1519,7 +1519,7 @@ impl Sci {
         };
         let receiving = r.flag()?;
         let format = character(&mut r)?
-            .ok_or(Error::State("invalid SCI3 activity"))?
+            .ok_or(Error::Corrupt("invalid SCI3 activity"))?
             .format;
         let (value, position, parity, error) = (r.u8()?, r.u8()? as i8, r.flag()?, r.u8()?);
         let next = offset(&mut r)?;
@@ -1543,7 +1543,7 @@ impl Sci {
             0 => None,
             1 => Some(PulseEnd::Basic(half.wrapping_add(basic))),
             2 => Some(PulseEnd::Phi(wait?)),
-            _ => return Err(Error::State("invalid SCI3 activity")),
+            _ => return Err(Error::Corrupt("invalid SCI3 activity")),
         };
         self.receive_pulse = offset(&mut r)?;
         self.sync_next = offset(&mut r)?;

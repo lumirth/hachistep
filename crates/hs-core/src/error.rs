@@ -32,7 +32,11 @@ pub enum Error {
     },
     BadInput(&'static str),
     Internal(&'static str),
-    State(&'static str),
+    /// A save state is damaged or holds a value out of range.
+    Corrupt(&'static str),
+    /// A save state is intact, but in a version, or with a critical chunk,
+    /// this hachistep doesn't know; `Images::recover` can still read it.
+    UnsupportedState(&'static str),
     /// A save state cannot be captured while this is in flight; run on and
     /// capture again.
     Busy(&'static str),
@@ -81,7 +85,10 @@ impl fmt::Display for Error {
             Self::PastInput { now, requested } => {
                 write!(f, "past input/horizon {requested:?}; machine is at {now:?}")
             }
-            Self::BadInput(v) | Self::Internal(v) | Self::State(v) => f.write_str(v),
+            Self::BadInput(v)
+            | Self::Internal(v)
+            | Self::Corrupt(v)
+            | Self::UnsupportedState(v) => f.write_str(v),
             Self::Busy(v) => write!(f, "cannot capture a save state during {v}"),
         }
     }

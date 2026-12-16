@@ -72,35 +72,46 @@ in effect until changed. The endpoint is exclusive, so input at exactly eleven
 seconds belongs to the next call. Advance your input cursor by `inputs_consumed`
 before passing the remaining inputs again.
 
-## Save and resume
+## Save states
 
-A save state keeps a walker as its chips define it, in the format
-[save-state.md](save-state.md) specifies, so any hachistep version or another
-emulator can load it:
+A save state keeps a walker in the format [save-state.md](save-state.md)
+specifies, transfers and writes under way included, so any hachistep version or
+another emulator can load it:
 
 ```rust
 use hs_core::SaveOptions;
 
-let (result, state) = machine.run_to_save_state(deadline, &inputs, &mut out, &SaveOptions::default())?;
-if let Some(state) = state {
-    fs::write("walker.pwstate", state)?;
-}
+let (result, state) = machine.capture(&inputs, &mut out, &SaveOptions::default())?;
+fs::write("walker.pwstate", state)?;
 let machine = Machine::from_save_state(&fs::read("walker.pwstate")?, None)?;
 ```
 
-A save state holds nothing in progress, so `machine.save_state(&options)` refuses
-with `Error::Busy` while a bus access, transfer, conversion or nonvolatile write is
-under way. `run_to_save_state` runs on to the next instant capture succeeds,
-usually within a millisecond of walker time, and is the same run `run_until`
-would make. Its
-result says how many inputs it consumed. The flash is included by default;
-`SaveOptions { flash: false, .. }` leaves it out, for sharing a state without the
-firmware, when the firmware hasn't reprogrammed it. Loading such a state needs
-the firmware: `from_save_state(bytes, Some(firmware))`. Firmware given with any
-state must match the one it names. `SaveStateInfo::inspect`
-reads a state's firmware hash, whether it holds the flash, and its capture time
-without loading it. A loaded machine continues from the time the state was captured, so schedule inputs from
-`machine.now()`, and apply the frontend's live inputs as it resumes.
+A run usually ends part-way through an instruction, so `capture` finishes it
+first, as `run_until` would, and says how many inputs it consumed: on the main
+clock it runs microseconds, on the subclock up to a few hundred.
+`machine.save_state(&options)` captures without running and fails with
+`Error::Busy` part-way through an instruction. Version 1 cannot yet hold a
+supply or reset transition, flash programming or an IIC2 transfer; `capture`
+waits up to 50 ms for one to end and then fails with `Busy`.
+
+The flash is included by default; `SaveOptions { flash: false, .. }` leaves it
+out, for sharing a state without the firmware, when the firmware hasn't
+reprogrammed it. Loading such a state needs the firmware:
+`from_save_state(bytes, Some(firmware))`. Firmware given with any state must
+match the one it names. A loaded machine continues from the time the state was
+captured, so schedule inputs from `machine.now()`, and apply the frontend's live
+inputs as it resumes.
+
+`SaveStateInfo::inspect` reads a state's firmware hash, whether it holds the
+flash, and its capture time without loading it. Its `exact()` says whether
+loading continues exactly; otherwise hachistep lacks one of the state's [model
+refinements](save-state.md#model-refinements) and continues compatibly, which a
+frontend tells the user. Inspecting or loading fails with `Error::Corrupt` for a
+damaged file and `Error::UnsupportedState` for an intact one this version cannot
+load. For either intact case, `Images::recover(bytes, firmware)` returns the
+state's flash, EEPROM and sensor calibration, from which `Machine::new` powers on
+a walker afresh. That loses RAM, the clock and the steps since the firmware's
+last save, so offer it only as the user's choice.
 
 For undo or lookahead within one run, clone the machine: a clone keeps the whole
 board, work in progress included, and resumes at the same instant. Keep your
