@@ -92,6 +92,17 @@ cargo run --release -p hs-retail --example refinement_check -- firmware.bin save
 Guests that hold a test fixture, or keep a peripheral busy to their end, are
 counted as refused rather than checked.
 
+`tools/pwstate.py`, written from [save-state.md](save-state.md) alone, checks that
+the specification describes the format: after changing the format, regenerate
+`tools/pwstate-fixtures` with the `pwstate_fixtures` example, then judge and
+rewrite each fixture. Every fixture must come out exact and identical:
+
+```sh
+for f in tools/pwstate-fixtures/*.pwstate; do
+  python3 tools/pwstate.py check "$f" && python3 tools/pwstate.py rewrite "$f" /tmp/out.pwstate
+done
+```
+
 ## Check retail catch-up, infrared bytes and the C interface
 
 These run the retail firmware from your own images:

@@ -6,22 +6,32 @@ sensor, the display, the levels on its inputs, and any transfer or write under
 way. Any emulator, hachistep version or hardware recreation can read and write
 it, whatever firmware runs. This document is the format's specification;
 hachistep's reader and writer follow it, and `tools/pwstate.py` is a second
-implementation written from it.
+implementation written from this document alone: it judges, shows, rewrites,
+strips and recovers save states, and reproduces every fixture in
+`tools/pwstate-fixtures` byte for byte.
 
 Format version 1 is a draft until a hachistep release writes it. Files written
 before then may not load.
 
 ## Compatibility
 
-A reader judges a file in this order, and reports which outcome it reached:
+A reader judges a file in three steps and reports the outcome it reached:
+
+1. The container: the header's magic, the chunks' framing and the checksum,
+   which are the same in every format version. A failure is corrupt.
+2. Support: the format version, the header flags, the tag of every critical
+   chunk, and `INFO`'s hardware. One the reader doesn't know is unsupported.
+3. The contents: every required chunk present, at least as long as this
+   document says, with every field in range. A failure is corrupt. Otherwise
+   the walker continues exactly, or compatibly.
 
 | Outcome | Meaning |
 | --- | --- |
-| Corrupt | The header, a chunk boundary or the checksum is wrong, a required chunk is missing, or a field is out of range. The reader refuses the file. |
-| Unsupported | The file is intact, but its version, header flags or a critical chunk are unknown to the reader, or it describes other hardware. The reader refuses to load it, but can still offer recovery. |
+| Corrupt | The reader refuses the file. |
+| Unsupported | The file is intact but beyond this reader. It refuses to load it, but can still offer recovery. |
 | Exact continuation | The reader knows every chunk and refinement. Given the same inputs, the loaded walker behaves as the original: the same RAM, EEPROM, display, display drive and events at the same times after capture. |
 | Compatible continuation | A refinement is missing or in a revision the reader doesn't know. That part starts as [Model refinements](#model-refinements) describes. The firmware sees a walker that the hardware could have been, and continues correctly, but timing can differ from the original. |
-| Recovery | An explicit user choice, never automatic: the reader takes `EEPR` (and `FLSH` or the firmware) from an intact file it can't load and starts the walker from power-on. Steps counted since the last hourly save, today's steps, RAM and the clock are lost. |
+| Recovery | An explicit user choice, never automatic: from a file that passes step 1 with a whole `EEPR` and `SENS`, the reader takes the EEPROM, its status bits, the sensor calibration, and `FLSH` or the firmware, and starts the walker from power-on. Steps counted since the last hourly save, today's steps, RAM and the clock are lost. |
 
 A frontend that loads a file without exact continuation tells the user.
 hachistep reports these through `SaveStateInfo` and its errors (see
@@ -44,16 +54,22 @@ Integers are little-endian unless a field says otherwise. The file starts with a
 | --- | --- |
 | 0–7 | `PWSTATE\0` |
 | 8–9 | Format version, 1 |
-| 10–11 | Flags, 0; a reader refuses any other value |
+| 10–11 | Flags, 0; any other value is unsupported |
 
-Chunks follow. Each is a four-byte ASCII tag, a `u32` payload length, and the
-payload. A chunk appears at most once, in any order, and may grow at its end in a
-later version: a reader ignores bytes past the fields it knows and refuses a
-chunk shorter than this document's length. The last chunk is `SUM `: a 32-byte
-SHA-256 of every byte before its tag. A reader refuses a file whose sum is
-missing or differs, or that continues past it.
+Chunks follow. Each is a four-byte tag of printable ASCII, a `u32` payload
+length, and the payload. A chunk appears at most once, in any order, and may grow
+at its end in a later version: a reader ignores bytes past the fields it knows. A
+critical chunk, or a refinement in a revision the reader knows, shorter than
+this document's length is corrupt; a reader skips a shorter ancillary chunk. The
+last chunk is `SUM `, 32 bytes: the SHA-256 of every byte before its tag. A file
+whose sum is missing or differs, or that continues past it, is corrupt.
 
-A tag's case says what a reader that doesn't know it does:
+A field with no stated width is one byte. Flags, and fields described as "1 if"
+or "1 while", are 0 or 1. Bits a field doesn't name are written as 0 and ignored
+on reading, and a field given as 0 is reserved and must be 0. Times without a
+unit are in 2⁻⁶⁴ s.
+
+The case of a tag's first byte says what a reader that doesn't know it does:
 
 | Kind | Tags | Reader without it |
 | --- | --- | --- |
@@ -62,8 +78,10 @@ A tag's case says what a reader that doesn't know it does:
 | Refinement | `hosc`, `hbma`, `hlcd` | Continues compatibly |
 | Ancillary | `wall`, `cond`, `time` | Skips it |
 
-Uppercase tags are critical and lowercase tags ancillary; a reader treats any
-tag it doesn't know by that rule.
+An uppercase first byte marks a critical chunk and any other an ancillary one; a
+reader treats any tag it doesn't know by that rule. Other writers may add
+ancillary chunks of their own: hachistep's desktop keeps its window options in
+`desk`.
 
 The whole-file checksum guards against storage and transfer damage. Chunks have
 no checksums of their own: a damaged file is refused whole, and recovery reads
@@ -93,7 +111,7 @@ its flash, and the board has no IIC2 device.
 
 | Bytes | Field |
 | --- | --- |
-| 0–31 | SHA-256 of the flash as the walker first loaded it: its firmware |
+| 0–31 | SHA-256 of the flash as the walker first loaded it: its firmware. The flash can differ later, once the firmware reprograms it |
 | 32 | Hardware: 0 is the Pokéwalker (H8/38606F, M95512, BMA150, NT7508) |
 
 ### `FLSH`, 49,152 bytes
@@ -162,7 +180,7 @@ captured meanwhile records how long it has left.
 | Bytes | Field |
 | --- | --- |
 | 0–65535 | M95512 memory array |
-| 65536 | Status register's nonvolatile bits: SRWD, BP1, BP0 |
+| 65536 | Status register's nonvolatile bits, in its positions: SRWD 0x80, BP1 0x08, BP0 0x04 |
 | 65537 | Write enable latch, 0 or 1 |
 
 ### `SENS`, 124 bytes
@@ -183,14 +201,14 @@ any-motion detection:
 | --- | --- |
 | 92, 95 | Low-g, then high-g: bits 0–2 axes past their threshold, bit 3 output, bit 4 latched |
 | 93–94, 96–97 | Their debounce counts, `u16` |
-| 98–115 | Any-motion history: three samples of x, y, z filtered codes, `i16` each |
+| 98–115 | Any-motion history: three samples, each the x, y and z filtered codes, `i16` each |
 | 116 | Next history slot, 0–2 |
 | 117 | Samples observed since acquisition restarted, up to 4 |
 | 118 | Filter periods into the current history interval |
 | 119 | Any-motion set count |
 | 120 | Any-motion clear count |
 | 121 | Bit 0 motion active, 1 motion output, 2 motion latched, 3 alert mode |
-| 122–123 | Low-g and high-g durations in effect |
+| 122, 123 | Low-g, then high-g duration in effect |
 
 ### `LCD `, 4,389 bytes
 
@@ -198,9 +216,9 @@ any-motion detection:
 | --- | --- |
 | 0–4095 | NT7508 display RAM |
 | 4096–4351 | Icon RAM |
-| 4352 | Page |
-| 4353–4354 | Column |
-| 4355 | Start line |
+| 4352 | Page, 0–16 |
+| 4353–4354 | Column, `u16`, 0–255 |
+| 4355 | Start line, 0–127 |
 | 4356 | Icons enabled |
 | 4357 | Display on |
 | 4358 | Entire display on |
@@ -209,25 +227,25 @@ any-motion detection:
 | 4361 | Common reverse |
 | 4362 | Power save |
 | 4363 | Contrast, 0–63 |
-| 4364 | Initial COM |
-| 4365 | Duty |
-| 4366 | Inversion lines |
-| 4367 | Regulator |
-| 4368 | Power control |
-| 4369 | Booster |
-| 4370 | Bias |
-| 4371 | Gray mode |
+| 4364 | Initial COM, 0–127 |
+| 4365 | Duty, 16–128 |
+| 4366 | Inversion lines, 0 or 3–33 |
+| 4367 | Regulator, 0–7 |
+| 4368 | Power control, 0–7 |
+| 4369 | Booster: bits 0, 1 and 3 |
+| 4370 | Bias, 0–7 |
+| 4371 | Gray mode, 0–7 |
 | 4372–4379 | Palette |
-| 4380 | Temperature slope |
-| 4381 | Oscillator control |
-| 4382 | Oscillator frequency |
-| 4383 | Contrast trim |
-| 4384 | OTP control |
+| 4380 | Temperature slope, 0–1 |
+| 4381 | Oscillator control, 0–3 |
+| 4382 | Oscillator frequency, 0–31 |
+| 4383 | Contrast trim, 0–15 |
+| 4384 | OTP control, 0–3 |
 | 4385 | Internal oscillator on |
 | 4386 | 1 in read-modify-write mode |
-| 4387–4388 | Column saved by read-modify-write |
+| 4387–4388 | Column saved by read-modify-write, `u16`, 0–255 |
 
-Flags are 0 or 1.
+Bytes 4356–4362 and 4385 are flags.
 
 ### `PINS`, 20 bytes
 
@@ -257,7 +275,7 @@ encodings:
 | Clock wait | 22 | The clock: 0 φ (system clock), 1 the CPU clock, 2 φw, 3 the on-chip oscillator, 4 the main oscillator, 5 φsub; a `u32` divider; then 0 waiting for edges, 1 gated off with edges left, or 2 due at a time; then a `u128`: the edges left, or the time after capture in 2⁻⁶⁴ s |
 
 A clock wait counts the edges of its divided clock still to come, so it follows a
-clock switch or gate as the hardware does. Flags are 0 or 1.
+clock switch or gate as the hardware does.
 
 ### `EEPA`, 195 bytes: M95512 command or write cycle
 
@@ -300,11 +318,12 @@ described in `crates/hs-core/src/devices/nv.rs`.
 
 ### `SCIA`, 133 bytes: SCI3 character or infrared pulse
 
-Steps count basic-clock halves, the BRC's output at twice the 16 (or 32) per
-bit, from the present half; offsets wrap as `u64`. A character is 9 bytes: 1 if
-present, its format (synchronous, data bits 5, 7 or 8, parity, odd, stop bits 1
-or 2, basic clocks per bit 16 or 32), then its frame as `u16`, start bit first
-in bit 0.
+Steps count basic-clock halves, the BRC's output edges, from the present half;
+offsets wrap as `u64`. A character is 9 bytes: 1 if present; its format as six
+bytes: 1 if synchronous, data bits (5, 7 or 8), 1 if parity, 1 if odd, stop bits
+(1 or 2), and a bit's length in steps (32, or 16 with SEMR's ABCS); then its frame
+as `u16`, start bit first in bit 0. An absent character still holds a valid
+format.
 
 | Bytes | Field |
 | --- | --- |
@@ -313,7 +332,7 @@ in bit 0.
 | 10 | Bit cell |
 | 11–19 | 1 and the offset of its next step, or 0 and 0 |
 | 20 | 1 while receiving |
-| 21–29 | The received character's format, as a character |
+| 21–29 | The received character's format, as a present character with frame 0 |
 | 30 | Data received so far, LSB first |
 | 31 | Position in the frame, `i8`: −2 confirming the start bit, −1 in it, then the data or parity bit |
 | 32 | Parity so far |
@@ -344,14 +363,14 @@ in bit 0.
 | 10 | 1 while a burst read sends an acceleration pair |
 | 11 | 1 if that pair comes from the shadow registers |
 | 12–13 | The pair, LSB then MSB |
-| 14 | 0 |
+| 14 | 0, reserved |
 | 15–21 | I²C: phase (0 idle, 1 receiving, 2 acknowledging, 3 reading, 4 awaiting the master's acknowledge); detail (receiving: 0 address, 1 control, 2 data; acknowledging: what follows, 0 control, 1 data, 2 read, 3 idle; reading: bits sent; master's acknowledge: 0 not acknowledged, 1 acknowledged, 2 not yet seen); edge while acknowledging (0 eighth rise passed, 1 acknowledge driven, 2 ninth rise passed); register pointer; bits; shift; SDA held low |
 | 22–123 | Later instants: wake-up complete, serial interface ready, wake-up pause end, quiet time after soft reset end, interrupt output's minimum hold end, calibration image copy end |
 | 124–139 | When the supply fell below the sensor's minimum, earlier instant |
 | 140 | 1 while the supply is below it |
 | 141 | 1 if it fell to zero, so the next start is cold |
 | 142–143 | 1 and the self-test phases left |
-| 144 | 0 |
+| 144 | 0, reserved |
 | 145–146 | Conversions since automatic wake-up began |
 | 147–162 | Calibration write start, earlier instant |
 | 163–179 | Its end, later instant |
@@ -381,7 +400,7 @@ and continues compatibly.
 | Tag | Revision 1 contents | Without it |
 | --- | --- | --- |
 | `hosc` | Oscillators main, watch, on-chip: each `u64` time to its next edge in 2⁻⁶⁴ s, then `u64` the remainder of that time in 1/frequency parts of 2⁻⁶⁴ s; 0 while stopped | Each running oscillator's next edge is a whole period after loading |
-| `hbma` | Sensor conversion cycle: `u64` time to its next step, `u64` remainder, then the step within each millisecond's 12 (0 while asleep). Analog front end for x, y, z: `u64` age (at most 16 ms), `i64` output and `i64` rate of change in 2⁻²⁴ µg. Bandwidth filter for x, y, z: next history slot, samples held (up to 64), then the last 64 ADC codes, `i16` each | The front end settles at `PINS`' acceleration, every recent sample equals the latest filtered code in the data registers, and the cycle starts at its first step |
+| `hbma` | Sensor conversion cycle: `u64` time to its next step, `u64` remainder, then the step within each millisecond's 12 (0 while asleep). Analog front end, for x, y and z in turn: `u64` age (at most 16 ms), `i64` output and `i64` rate of change in 2⁻²⁴ µg. Bandwidth filter, for x, y and z in turn: next history slot, samples held (up to 64), then the last 64 ADC codes, `i16` each | The front end settles at `PINS`' acceleration, every recent sample equals the latest filtered code in the data registers, and the cycle starts at its first step |
 | `hlcd` | Display scan: 1 while running; `u64` time to its next PWM step and `u64` remainder (0 while stopped); the step rate as `u64` numerator and denominator in hertz; duty, icons enabled, initial COM, common reverse, start line and FRC frame count latched at the frame's start; PWM steps per row; row, step and FRC frame; inversion lines in effect, lines counted, 1 while inverted; the segment output latch, two `u64` | The scan starts a frame with the current settings |
 
 The remainders are finer than any hardware measures: a writer without one
@@ -403,8 +422,8 @@ second without it, so that each oscillator's last edge before capture still has
 a time. The supply rail, the analog comparators and the A/D converter start
 settled; serial lines start at their captured levels without an edge.
 
-A firmware image given with a state must match `INFO`'s hash, even when `FLSH`
-makes it unnecessary.
+A reader refuses a firmware image given with a state unless it matches `INFO`'s
+hash, even when `FLSH` makes it unnecessary; the file itself stays valid.
 
 ## Changing the format
 

@@ -139,10 +139,7 @@ impl<'a> Chunks<'a> {
         self.activities[i]
     }
     fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        require(
-            bytes.len() >= 12 && &bytes[..8] == MAGIC,
-            "not a Pokéwalker save state",
-        )?;
+        let framed = frame(bytes)?;
         if u16::from_le_bytes([bytes[8], bytes[9]]) != VERSION {
             return Err(Error::UnsupportedState(
                 "save state from an unknown format version",
@@ -153,6 +150,20 @@ impl<'a> Chunks<'a> {
                 "save state uses header flags this version does not know",
             ));
         }
+        if framed.iter().any(|(tag, _)| {
+            tag[0].is_ascii_uppercase()
+                && !TAGS.iter().any(|(t, _)| *t == tag)
+                && !ACTIVITIES.iter().any(|(t, _)| *t == tag)
+        }) {
+            return Err(Error::UnsupportedState(
+                "save state needs a chunk this version does not know",
+            ));
+        }
+        if let Some((_, info)) = framed.iter().find(|(tag, _)| tag == b"INFO") {
+            if info.get(32).is_some_and(|&hardware| hardware != POKEWALKER) {
+                return Err(Error::UnsupportedState("save state is from other hardware"));
+            }
+        }
         let mut chunks = Self {
             critical: [None; TAGS.len()],
             activities: [None; ACTIVITIES.len()],
@@ -161,77 +172,41 @@ impl<'a> Chunks<'a> {
             cond: None,
             time: None,
         };
-        let mut rest = &bytes[12..];
-        let mut summed = false;
-        let mut unknown = false;
-        while !rest.is_empty() {
-            require(rest.len() >= 8, "truncated save-state chunk")?;
-            let tag: [u8; 4] = rest[..4].try_into().expect("sized");
-            let size = u32::from_le_bytes(rest[4..8].try_into().expect("sized")) as usize;
-            require(rest.len() - 8 >= size, "truncated save-state chunk")?;
-            let payload = &rest[8..8 + size];
-            if &tag == b"SUM " {
-                let before = bytes.len() - rest.len();
-                require(
-                    size == SUM_SIZE && rest.len() == 8 + SUM_SIZE,
-                    "save state continues past its checksum",
-                )?;
-                require(
-                    Sha256::digest(&bytes[..before])[..] == payload[..],
-                    "save state is corrupt: its checksum does not match",
-                )?;
-                summed = true;
-                break;
-            }
-            rest = &rest[8 + size..];
-            let slot = if let Some(i) = TAGS.iter().position(|(t, _)| **t == tag) {
-                require(payload.len() >= TAGS[i].1, "short save-state chunk")?;
-                &mut chunks.critical[i]
+        let mut seen = std::collections::BTreeSet::new();
+        for (tag, payload) in framed {
+            require(seen.insert(tag), "repeated save-state chunk")?;
+            let (slot, size) = if let Some(i) = TAGS.iter().position(|(t, _)| **t == tag) {
+                (&mut chunks.critical[i], TAGS[i].1)
             } else if let Some(i) = ACTIVITIES.iter().position(|(t, _)| **t == tag) {
-                require(payload.len() >= ACTIVITIES[i].1, "short save-state chunk")?;
-                &mut chunks.activities[i]
+                (&mut chunks.activities[i], ACTIVITIES[i].1)
             } else if let Some(i) = REFINEMENTS.iter().position(|(t, _, _)| **t == tag) {
-                let (_, revision, size) = REFINEMENTS[i];
-                require(chunks.refinements[i].is_none(), "repeated save-state chunk")?;
                 // Another revision is another model's state: skip it.
-                if payload.len() >= 2 + size
-                    && u16::from_le_bytes([payload[0], payload[1]]) == revision
-                {
+                let (_, revision, size) = REFINEMENTS[i];
+                if payload.len() >= 2 && u16::from_le_bytes([payload[0], payload[1]]) == revision {
+                    require(payload.len() >= 2 + size, "short save-state chunk")?;
                     chunks.refinements[i] = Some(&payload[2..]);
                 }
                 continue;
-            } else if &tag == b"wall" {
-                require(payload.len() >= 10, "short save-state chunk")?;
-                &mut chunks.wall
-            } else if &tag == b"cond" {
-                require(payload.len() >= 26, "short save-state chunk")?;
-                &mut chunks.cond
-            } else if &tag == b"time" {
-                require(payload.len() >= 16, "short save-state chunk")?;
-                &mut chunks.time
-            } else if tag[0].is_ascii_uppercase() {
-                // The sum is checked first: damage is corruption.
-                unknown = true;
-                continue;
             } else {
+                // A shorter ancillary chunk than this version knows is skipped.
+                let (slot, size) = match &tag {
+                    b"wall" => (&mut chunks.wall, 10),
+                    b"cond" => (&mut chunks.cond, 26),
+                    b"time" => (&mut chunks.time, 16),
+                    _ => continue,
+                };
+                if payload.len() >= size {
+                    *slot = Some(payload);
+                }
                 continue;
             };
-            require(slot.is_none(), "repeated save-state chunk")?;
+            require(payload.len() >= size, "short save-state chunk")?;
             *slot = Some(payload);
-        }
-        require(summed, "save state lacks its checksum")?;
-        if unknown {
-            return Err(Error::UnsupportedState(
-                "save state needs a chunk this version does not know",
-            ));
         }
         require(
             chunks.critical[..FLSH].iter().all(Option::is_some),
             "save state lacks a required chunk",
         )?;
-        if chunks.critical[INFO].expect("required")[32] != POKEWALKER {
-            return Err(Error::UnsupportedState("save state is from other hardware"));
-        }
         Ok(chunks)
     }
     fn get(&self, i: usize) -> &'a [u8] {
@@ -301,6 +276,45 @@ fn mode_from(byte: u8) -> Result<crate::mcu::control::Mode, Error> {
     })
 }
 
+/// A chunk's tag and payload.
+type Chunk<'a> = ([u8; 4], &'a [u8]);
+
+/// A save state's chunks, after checking what every format version shares:
+/// the header's magic, the chunks' framing and the checksum.
+fn frame(bytes: &[u8]) -> Result<Vec<Chunk<'_>>, Error> {
+    require(
+        bytes.len() >= 12 && &bytes[..8] == MAGIC,
+        "not a Pokéwalker save state",
+    )?;
+    let mut chunks = Vec::new();
+    let mut rest = &bytes[12..];
+    loop {
+        require(rest.len() >= 8, "save state lacks its checksum")?;
+        let tag: [u8; 4] = rest[..4].try_into().expect("sized");
+        let size = u32::from_le_bytes(rest[4..8].try_into().expect("sized")) as usize;
+        require(
+            tag.iter().all(|b| b.is_ascii_graphic() || *b == b' '),
+            "save-state chunk tag is not ASCII",
+        )?;
+        require(rest.len() - 8 >= size, "truncated save-state chunk")?;
+        let payload = &rest[8..8 + size];
+        if &tag == b"SUM " {
+            let before = bytes.len() - rest.len();
+            require(
+                size == SUM_SIZE && rest.len() == 8 + SUM_SIZE,
+                "save state continues past its checksum",
+            )?;
+            require(
+                Sha256::digest(&bytes[..before])[..] == payload[..],
+                "save state is corrupt: its checksum does not match",
+            )?;
+            return Ok(chunks);
+        }
+        chunks.push((tag, payload));
+        rest = &rest[8 + size..];
+    }
+}
+
 impl Images {
     /// Recovery: the persistent images of an intact save state, read even
     /// when this version cannot load it. A walker started from them powers
@@ -308,26 +322,8 @@ impl Images {
     /// save, so a frontend offers this only as the user's choice. Without
     /// `FLSH`, `firmware` supplies the flash and must match the state's hash.
     pub fn recover(bytes: &[u8], firmware: Option<&[u8]>) -> Result<Self, Error> {
-        require(
-            bytes.len() >= 12 && &bytes[..8] == MAGIC,
-            "not a Pokéwalker save state",
-        )?;
         let (mut info, mut eepr, mut sens, mut flsh) = (None, None, None, None);
-        let mut rest = &bytes[12..];
-        loop {
-            require(rest.len() >= 8, "save state lacks its checksum")?;
-            let tag: [u8; 4] = rest[..4].try_into().expect("sized");
-            let size = u32::from_le_bytes(rest[4..8].try_into().expect("sized")) as usize;
-            require(rest.len() - 8 >= size, "truncated save-state chunk")?;
-            let payload = &rest[8..8 + size];
-            if &tag == b"SUM " {
-                let before = bytes.len() - rest.len();
-                require(
-                    Sha256::digest(&bytes[..before])[..] == payload[..],
-                    "save state is corrupt: its checksum does not match",
-                )?;
-                break;
-            }
+        for (tag, payload) in frame(bytes)? {
             match &tag {
                 b"INFO" => info = Some(payload),
                 b"EEPR" => eepr = Some(payload),
@@ -335,7 +331,6 @@ impl Images {
                 b"FLSH" => flsh = Some(payload),
                 _ => {}
             }
-            rest = &rest[8 + size..];
         }
         let info = info.filter(|i| i.len() >= 33);
         let eepr = eepr.filter(|e| e.len() >= 0x10001);
