@@ -175,5 +175,3 @@ fn decay(elapsed: u128) -> u64 {
     }
     value as u64
 }
-
-impl Power {}

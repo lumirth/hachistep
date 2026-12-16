@@ -107,8 +107,6 @@ impl TimerB1 {
     }
 }
 
-impl TimerB1 {}
-
 impl TimerB1 {
     pub(crate) fn save_state(&self, hidden: &mut Hidden) {
         hidden.timer_b1_reload = self.load;

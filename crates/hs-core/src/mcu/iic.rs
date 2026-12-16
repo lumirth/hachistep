@@ -887,8 +887,6 @@ impl Iic {
     }
 }
 
-impl Iic {}
-
 impl Iic {
     pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) -> Result<(), Error> {
         if self.busy

@@ -427,8 +427,6 @@ impl Mcu {
     }
 }
 
-impl Mcu {}
-
 impl Mcu {
     /// Register cells and hidden state, refusing while work is in flight.
     pub(crate) fn save_state(

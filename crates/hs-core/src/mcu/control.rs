@@ -245,8 +245,6 @@ impl Control {
     }
 }
 
-impl Control {}
-
 impl Control {
     pub(crate) fn save_state(&self) -> Result<(), Error> {
         if self.stabilizing_from.is_some() {

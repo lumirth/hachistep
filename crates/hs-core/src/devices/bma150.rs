@@ -738,8 +738,6 @@ impl Bma150 {
     }
 }
 
-impl Bma150 {}
-
 impl Bma150 {
     pub(crate) const SAVE_STATE_SIZE: usize = 92
         + interrupts::Interrupts::SAVE_STATE_SIZE

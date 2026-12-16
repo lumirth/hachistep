@@ -48,5 +48,3 @@ fn crossed(cell: u32, elapsed: u128, duration: u128) -> u8 {
     }
     mask
 }
-
-impl WriteCycle {}

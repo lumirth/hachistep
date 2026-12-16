@@ -607,8 +607,6 @@ impl Gpio {
     }
 }
 
-impl Gpio {}
-
 impl Gpio {
     pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) {
         hidden.port_latches.copy_from_slice(&self.latch[..4]);

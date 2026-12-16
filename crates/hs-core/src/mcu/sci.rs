@@ -1364,8 +1364,6 @@ impl Sci {
     }
 }
 
-impl Sci {}
-
 impl Sci {
     pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) -> Result<(), Error> {
         if self.holding.is_some()

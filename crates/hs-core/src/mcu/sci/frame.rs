@@ -48,5 +48,3 @@ impl Format {
         word | (((1 << self.stops) - 1) << self.stop())
     }
 }
-
-impl Format {}

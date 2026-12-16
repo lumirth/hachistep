@@ -63,5 +63,3 @@ impl Domain {
         Ok(true)
     }
 }
-
-impl Domain {}

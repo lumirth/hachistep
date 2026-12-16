@@ -297,8 +297,6 @@ impl Rtc {
     }
 }
 
-impl Rtc {}
-
 impl Rtc {
     pub(crate) fn save_state(&self, hidden: &mut Hidden) {
         hidden.rtc_phase = self.phase;

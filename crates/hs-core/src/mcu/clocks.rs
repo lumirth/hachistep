@@ -811,9 +811,6 @@ impl ClockWait {
     }
 }
 
-impl Tap {}
-impl Clocks {}
-
 impl Clocks {
     /// Prescaler S and W counts, and the watch clock's cycles since its last
     /// φw/4 edge.

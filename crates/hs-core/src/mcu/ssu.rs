@@ -815,8 +815,6 @@ impl Ssu {
     }
 }
 
-impl Ssu {}
-
 /// An event time, with the CPU clock ordinal of the edge it falls on when
 /// known, which places clock waits without converting the time back.
 #[derive(Clone, Copy, Debug)]

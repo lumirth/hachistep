@@ -202,8 +202,6 @@ impl Interrupts {
     }
 }
 
-impl Interrupts {}
-
 impl Interrupts {
     pub(super) const SAVE_STATE_SIZE: usize = 32;
     /// Each criterion's axes, debounce count, output and latch; the

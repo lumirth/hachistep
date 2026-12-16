@@ -98,8 +98,6 @@ impl Startup {
     }
 }
 
-impl Startup {}
-
 impl Startup {
     /// The time until each starting source oscillates, in save-state order:
     /// main crystal, watch crystal, on-chip oscillator; and whether the main
@@ -141,7 +139,7 @@ impl Startup {
         Ok(())
     }
     /// Sources a loaded machine needs start already running.
-    pub(crate) fn settle(&mut self) {
+    fn settle(&mut self) {
         for source in &mut self.sources {
             if matches!(source, State::Starting(_)) {
                 *source = State::Ready;

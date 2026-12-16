@@ -476,8 +476,6 @@ impl TimerW {
     }
 }
 
-impl TimerW {}
-
 impl TimerW {
     pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) -> Result<(), Error> {
         if self.capture_visible.iter().any(Option::is_some)

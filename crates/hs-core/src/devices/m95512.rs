@@ -481,8 +481,6 @@ impl M95512 {
     }
 }
 
-impl M95512 {}
-
 impl M95512 {
     /// The array, nonvolatile status bits and write-enable latch, with no
     /// command or write under way.

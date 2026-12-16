@@ -237,8 +237,6 @@ impl Adc {
     }
 }
 
-impl Adc {}
-
 impl Adc {
     pub(crate) fn save_state(&self) -> Result<(), Error> {
         if self.next.is_some() || self.control & 0x80 != 0 {

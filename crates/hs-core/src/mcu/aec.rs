@@ -451,8 +451,6 @@ impl Aec {
     }
 }
 
-impl Aec {}
-
 impl Aec {
     pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) {
         hidden.aec_position = self.pwm_phase;

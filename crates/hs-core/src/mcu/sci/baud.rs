@@ -198,8 +198,6 @@ impl Baud {
     }
 }
 
-impl Baud {}
-
 impl Baud {
     /// Counts left to the basic clock's next half, its level, and the halves
     /// counted, after synchronization.

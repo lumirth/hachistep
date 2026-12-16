@@ -270,8 +270,6 @@ impl Comparators {
     }
 }
 
-impl Comparators {}
-
 impl Comparators {
     pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) {
         hidden.comparators = self.channels.iter().enumerate().fold(0, |v, (i, c)| {

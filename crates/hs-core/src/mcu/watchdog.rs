@@ -320,8 +320,6 @@ impl Watchdog {
     }
 }
 
-impl Watchdog {}
-
 impl Watchdog {
     pub(crate) fn save_state(
         &self,

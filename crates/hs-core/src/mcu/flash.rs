@@ -593,8 +593,6 @@ impl Flash {
     }
 }
 
-impl Flash {}
-
 impl Flash {
     pub(crate) fn save_state(&self) -> Result<(), Error> {
         if self.control != 0
