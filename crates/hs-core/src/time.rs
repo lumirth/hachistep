@@ -44,8 +44,8 @@ impl Duration {
     pub fn from_micros(us: u64) -> Self {
         Self(micros_raw(us))
     }
-    pub fn from_millis(ms: u64) -> Self {
-        Self((u128::from(ms) << 64) / 1000)
+    pub const fn from_millis(ms: u64) -> Self {
+        Self(((ms as u128) << 64) / 1000)
     }
 }
 impl fmt::Debug for Time {

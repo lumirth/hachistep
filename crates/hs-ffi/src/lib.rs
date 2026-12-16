@@ -475,9 +475,8 @@ pub unsafe extern "C" fn hs_save_state(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hs_run_to_save_state(
+pub unsafe extern "C" fn hs_capture(
     machine: *mut HsMachine,
-    end_ns: u64,
     input: *const HsInput,
     count: usize,
     on_event: HsEventFn,
@@ -492,20 +491,20 @@ pub unsafe extern "C" fn hs_run_to_save_state(
         let inputs = unsafe { inputs(input, count)? };
         let mut callback = Callback::new(on_event, context, flags);
         let save = unsafe { options(save) };
-        let (run, state) = machine
-            .0
-            .run_to_save_state(time(end_ns), &inputs, &mut callback, &save)
-            .map_err(core)?;
+        let captured = machine.0.capture(&inputs, &mut callback, &save);
         if !result.is_null() {
+            let now = machine.0.now();
+            let run = match &captured {
+                Ok((run, _)) => *run,
+                Err(_) => RunResult {
+                    now,
+                    inputs_consumed: inputs.partition_point(|i| i.at < now),
+                    reason: StopReason::Horizon,
+                },
+            };
             unsafe { result.write(run_result(run)) };
         }
-        let Some(state) = state else {
-            unsafe { store(out, HsBytes::EMPTY)? };
-            return Err(Failure(
-                BUSY,
-                "no instant to capture a save state came before the end or a stop".into(),
-            ));
-        };
+        let (_, state) = captured.map_err(core)?;
         unsafe { store(out, HsBytes::from(state)) }
     })
 }

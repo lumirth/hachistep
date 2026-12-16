@@ -838,12 +838,74 @@ impl Instant {
 }
 
 impl Ssu {
-    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) -> Result<(), Error> {
-        if self.next.is_some() || self.active || self.receive_started || self.select_active {
-            return Err(crate::save_state::busy("an SSU transfer"));
-        }
+    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) {
         hidden.ssu_sol_protected = self.sol_protected;
         hidden.seen[0] = self.seen;
+    }
+    pub(crate) const ACTIVITY_SIZE: usize = 2 + 5 + 1 + ClockWait::SAVE_STATE_SIZE;
+    /// The `SSUA` chunk while a frame is loading, shifting or selected.
+    pub(crate) fn save_activity(
+        &self,
+        now: Time,
+        clocks: &Clocks,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if self.next.is_none() && !self.active && !self.receive_started && !self.select_active {
+            return Ok(None);
+        }
+        let mut w = crate::save_state::Writer::default();
+        w.u16(
+            u16::from(self.receive_started)
+                | u16::from(self.active) << 1
+                | u16::from(self.transmitting) << 2
+                | u16::from(self.select_active) << 3
+                | u16::from(self.clock_high) << 4
+                | u16::from(self.msb_first) << 5
+                | u16::from(self.phase == Phase::Edge) << 6,
+        );
+        w.u8(self.tx)
+            .u8(self.rx)
+            .u8(self.edges)
+            .u8(self.shifted)
+            .u8(self.sampled);
+        w.flag(self.next.is_some());
+        match &self.next {
+            Some(wait) => wait.save_state(&mut w, now, clocks)?,
+            None => {
+                w.bytes(&[0; ClockWait::SAVE_STATE_SIZE]);
+            }
+        }
+        debug_assert_eq!(w.0.len(), Self::ACTIVITY_SIZE);
+        Ok(Some(w.0))
+    }
+    pub(crate) fn load_activity(
+        &mut self,
+        b: &[u8],
+        now: Time,
+        clocks: &Clocks,
+    ) -> Result<(), Error> {
+        let mut r = crate::save_state::Reader::new(b);
+        let flags = r.u16()?;
+        let (tx, rx, edges, shifted, sampled) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?);
+        crate::state::require(
+            flags < 0x80 && edges <= 16 && shifted <= 8 && sampled <= 8,
+            "invalid SSU activity",
+        )?;
+        let has_next = r.flag()?;
+        let next = ClockWait::load_state(&mut r, now, clocks);
+        self.next = if has_next { Some(next?) } else { None };
+        self.receive_started = flags & 1 != 0;
+        self.active = flags & 2 != 0;
+        self.transmitting = flags & 4 != 0;
+        self.select_active = flags & 8 != 0;
+        self.clock_high = flags & 16 != 0;
+        self.msb_first = flags & 32 != 0;
+        self.phase = if flags & 64 != 0 {
+            Phase::Edge
+        } else {
+            Phase::Load
+        };
+        (self.tx, self.rx, self.edges, self.shifted, self.sampled) =
+            (tx, rx, edges, shifted, sampled);
         Ok(())
     }
     pub(crate) fn load_state(

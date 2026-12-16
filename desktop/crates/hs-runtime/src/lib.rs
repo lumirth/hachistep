@@ -472,13 +472,13 @@ impl Session {
             error: None,
             stop_on_ir,
         };
+        self.machine.run_until(end, &inputs, &mut sink)?;
         if capture && self.state_request.is_some() && self.captured.is_none() {
-            let (_, state) =
-                self.machine
-                    .run_to_save_state(end, &inputs, &mut sink, &state_options())?;
-            self.captured = state;
-        } else {
-            self.machine.run_until(end, &inputs, &mut sink)?;
+            let next = inputs.partition_point(|input| input.at < self.machine.now());
+            let (_, state) = self
+                .machine
+                .capture(&inputs[next..], &mut sink, &state_options())?;
+            self.captured = Some(state);
         }
         if let Some(error) = sink.error {
             return Err(error);
@@ -523,13 +523,13 @@ impl Session {
         self.enqueue_audio(samples);
         Ok(edges)
     }
-    /// Run a paused walker on to the first instant a save state can be
-    /// captured. Sound from the interval is dropped.
+    /// Finish a paused walker's instruction and capture a save state. Sound
+    /// from the interval is dropped.
     fn seek_state(&mut self) -> Result<()> {
         let end = self
             .machine
             .now()
-            .checked_add(hs_core::Duration::from_millis(1000))
+            .checked_add(hs_core::Duration::from_millis(50))
             .context("Walker time overflow")?;
         let inputs = self.planned_inputs(end, Vec::new());
         let mut sink = Sink {
@@ -540,13 +540,11 @@ impl Session {
             error: None,
             stop_on_ir: false,
         };
-        let (_, state) =
-            self.machine
-                .run_to_save_state(end, &inputs, &mut sink, &state_options())?;
+        let (_, state) = self.machine.capture(&inputs, &mut sink, &state_options())?;
         if let Some(error) = sink.error {
             return Err(error);
         }
-        self.captured = state;
+        self.captured = Some(state);
         self.dirty |= sink.dirty;
         let now = self.machine.now();
         let count = self.inputs.partition_point(|input| input.at < now);

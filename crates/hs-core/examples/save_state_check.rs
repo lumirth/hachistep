@@ -4,7 +4,7 @@
 //! directory that hachiware's `build.py` wrote. `save_state_check FIRMWARE EEPROM`
 //! runs a 70-second retail session: menus, a walk, menus again.
 //!
-//! Each case captures at several points with `run_to_save_state`, loads the
+//! Each case captures at several points with `capture`, loads the
 //! state, and runs both machines on with the same inputs. RAM, EEPROM,
 //! display RAM, registers and every event (relative to capture) must match,
 //! and capturing the loaded machine must give the same bytes. States are
@@ -72,6 +72,21 @@ fn eeprom(m: &Machine) -> Vec<u8> {
 }
 
 /// Remove the chunks tagged `strip` and re-sum the container.
+/// Each chunk's tag and payload.
+fn chunks(state: &[u8]) -> Vec<(String, &[u8])> {
+    let mut out = Vec::new();
+    let mut rest = &state[12..];
+    while rest.len() >= 8 {
+        let size = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+        out.push((
+            String::from_utf8_lossy(&rest[..4]).into(),
+            &rest[8..8 + size],
+        ));
+        rest = &rest[8 + size..];
+    }
+    out
+}
+
 fn without(state: &[u8], strip: &[[u8; 4]]) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let mut out = state[..12].to_vec();
@@ -111,12 +126,8 @@ impl Tally {
         run(&mut original, point, inputs, &mut ());
         let next = inputs.partition_point(|i| i.at < original.now());
         let options = SaveOptions::default();
-        let state = match original.run_to_save_state(end, &inputs[next..], &mut (), &options) {
-            Ok((_, Some(state))) => state,
-            Ok((_, None)) => {
-                *self.refused.entry("busy until the end".into()).or_default() += 1;
-                return;
-            }
+        let state = match original.capture(&inputs[next..], &mut (), &options) {
+            Ok((_, state)) => state,
             Err(e) => {
                 *self.refused.entry(e.to_string()).or_default() += 1;
                 return;
@@ -133,7 +144,13 @@ impl Tally {
         let again = if stripped {
             Ok(true)
         } else {
-            loaded.save_state(&options).map(|b| b == state)
+            loaded.save_state(&options).map(|b| {
+                let (x, y) = (chunks(&state), chunks(&b));
+                if let Some(c) = x.iter().find(|c| !y.contains(c) && c.0 != "SUM ") {
+                    println!("  {name}: recaptured {} differs", c.0);
+                }
+                b == state
+            })
         };
         let l0 = loaded.now();
         let moved: Vec<TimedInput> = inputs

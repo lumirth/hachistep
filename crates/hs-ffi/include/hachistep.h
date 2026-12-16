@@ -176,18 +176,16 @@ int32_t hs_run_until(HsMachine *machine, uint64_t end_ns, const HsInput *inputs,
                      size_t count, HsEventFn on_event, void *context, uint32_t flags,
                      HsRunResult *out);
 
-/* Capture a save state (docs/save-state.md). HS_BUSY while work is in flight;
- * options may be NULL for the defaults. */
+/* Capture a save state (docs/save-state.md). HS_BUSY partway through an
+ * instruction; options may be NULL for the defaults. */
 int32_t hs_save_state(const HsMachine *machine, const HsSaveOptions *options,
                       HsBytes *out);
-/* Run on to the first instant a save state can be captured, at most to end_ns,
- * and capture it there. If end_ns or a stop came first, returns HS_BUSY with out
- * empty; result still says how far the machine ran. */
-int32_t hs_run_to_save_state(HsMachine *machine, uint64_t end_ns,
-                             const HsInput *inputs, size_t count,
-                             HsEventFn on_event, void *context, uint32_t flags,
-                             const HsSaveOptions *options, HsRunResult *result,
-                             HsBytes *out);
+/* Finish the instruction under way, applying inputs due meanwhile, and capture
+ * a save state at its end. result says how far the machine ran, also on
+ * failure. */
+int32_t hs_capture(HsMachine *machine, const HsInput *inputs, size_t count,
+                   HsEventFn on_event, void *context, uint32_t flags,
+                   const HsSaveOptions *options, HsRunResult *result, HsBytes *out);
 int32_t hs_save_state_inspect(const uint8_t *state, size_t len, HsSaveStateInfo *out);
 
 int32_t hs_read(const HsMachine *machine, uint32_t domain, size_t offset,

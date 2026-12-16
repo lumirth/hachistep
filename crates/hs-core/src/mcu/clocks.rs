@@ -786,6 +786,74 @@ impl ClockWait {
         self.state = WaitState::Paused { remaining };
         Ok(())
     }
+    /// Its tap, then whether it waits for edges (0), is gated off with edges
+    /// left (1) or is due at a time (2), and how many edges or how long.
+    pub(crate) const SAVE_STATE_SIZE: usize = 1 + 4 + 1 + 16;
+    pub(crate) fn save_state(
+        &self,
+        w: &mut crate::save_state::Writer,
+        now: Time,
+        clocks: &Clocks,
+    ) -> Result<(), Error> {
+        let (kind, value) = match self.state {
+            WaitState::Running { target, .. } => (
+                0,
+                u128::from(
+                    target
+                        .checked_sub(clocks.ticks(now, self.tap))
+                        .ok_or(TimeError::Reversed)?,
+                ),
+            ),
+            WaitState::Paused { remaining } => (1, u128::from(remaining)),
+            WaitState::Ready(at) => (
+                2,
+                at.raw().checked_sub(now.raw()).ok_or(TimeError::Reversed)?,
+            ),
+        };
+        w.u8(self.tap.source as u8)
+            .bytes(&self.tap.divide.to_le_bytes());
+        w.u8(kind).u128(value);
+        Ok(())
+    }
+    pub(crate) fn load_state(
+        r: &mut crate::save_state::Reader,
+        now: Time,
+        clocks: &Clocks,
+    ) -> Result<Self, Error> {
+        let source = match r.u8()? {
+            0 => Source::System,
+            1 => Source::Cpu,
+            2 => Source::Watch,
+            3 => Source::OnChip,
+            4 => Source::Oscillator,
+            5 => Source::Subclock,
+            _ => return Err(Error::State("invalid clock source")),
+        };
+        let divide = u32::from_le_bytes(r.bytes(4)?.try_into().expect("sized"));
+        let tap = Tap { source, divide };
+        let (kind, value) = (r.u8()?, r.u128()?);
+        let edges = u64::try_from(value).map_err(|_| Error::State("clock wait out of range"))?;
+        match kind {
+            0 => Self::after(now, edges, tap, clocks),
+            1 => {
+                crate::state::require(divide != 0, "zero clock divider")?;
+                Ok(Self {
+                    tap,
+                    state: WaitState::Paused { remaining: edges },
+                })
+            }
+            2 => Ok(Self {
+                tap,
+                state: WaitState::Ready(
+                    now.raw()
+                        .checked_add(value)
+                        .map(Time::from_raw)
+                        .ok_or(TimeError::Overflow)?,
+                ),
+            }),
+            _ => Err(Error::State("invalid clock wait")),
+        }
+    }
     pub fn resume(&mut self, now: Time, clocks: &Clocks) -> Result<(), Error> {
         if let WaitState::Paused { remaining } = self.state {
             *self = Self::after(now, remaining, self.tap, clocks)?;

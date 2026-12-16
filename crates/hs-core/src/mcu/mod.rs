@@ -444,7 +444,7 @@ impl Mcu {
         }
         self.control.save_state()?;
         self.flash.save_state()?;
-        self.ssu.save_state(hidden)?;
+        self.ssu.save_state(hidden);
         self.sci.save_state(hidden)?;
         self.iic.save_state(hidden)?;
         self.timer_w.save_state(hidden)?;
@@ -459,6 +459,25 @@ impl Mcu {
         (hidden.starting, hidden.cold_main) = self.startup.save_state(now);
         for (i, cell) in io.0.iter_mut().enumerate() {
             *cell = self.peek8(crate::save_state::Io::address(i))?;
+        }
+        Ok(())
+    }
+    /// The activity chunks of peripherals with work under way.
+    pub(crate) fn save_activity(&self, now: Time) -> Result<crate::save_state::Activities, Error> {
+        let mut out = Vec::new();
+        if let Some(a) = self.ssu.save_activity(now, &self.clocks)? {
+            out.push((*b"SSUA", a));
+        }
+        Ok(out)
+    }
+    /// Resume the work in a loaded state's activity chunks, after `load_state`.
+    pub(crate) fn load_activity<'a>(
+        &mut self,
+        get: impl Fn(&[u8; 4]) -> Option<&'a [u8]>,
+        now: Time,
+    ) -> Result<(), Error> {
+        if let Some(b) = get(b"SSUA") {
+            self.ssu.load_activity(b, now, &self.clocks)?;
         }
         Ok(())
     }

@@ -3,12 +3,16 @@
 use super::nv::WriteCycle;
 use crate::{
     error::Error,
+    save_state::{Reader, Writer},
     signals::{Domain, Drive, Event, Output},
+    state::require,
     time::{Duration, Time},
 };
 pub const EEPROM_SIZE: usize = 65536;
 pub const PAGE_SIZE: usize = 128;
 const PERSISTENT_MASK: u8 = 0x8c;
+/// tW, the self-timed write cycle (M95512 datasheet, AC characteristics).
+const WRITE_TIME: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -49,8 +53,6 @@ pub struct M95512 {
     data_count: u16,
     pending_status: Option<u8>,
     programming: Programming,
-    write_time: Duration,
-    write_protect_low: bool,
 }
 impl M95512 {
     pub fn new(bytes: &[u8], status: u8) -> Result<Self, Error> {
@@ -87,8 +89,6 @@ impl M95512 {
             data_count: 0,
             pending_status: None,
             programming: Programming::None,
-            write_time: Duration::from_millis(5),
-            write_protect_low: false,
         })
     }
     /// Project persistent cells without advancing protocol state or committing
@@ -166,19 +166,6 @@ impl M95512 {
             }
         }
     }
-    pub fn set_write_duration(&mut self, duration: Duration) -> Result<(), Error> {
-        if self.busy() || duration == Duration::ZERO {
-            return Err(Error::BadInput(
-                "cannot alter EEPROM timing while busy or select zero duration",
-            ));
-        }
-        self.write_time = duration;
-        Ok(())
-    }
-    /// An advanced fixture control. The normal Pokewalker board fixes WP high.
-    pub fn set_write_protect(&mut self, low: bool) {
-        self.write_protect_low = low;
-    }
     pub fn set_selected(&mut self, selected: bool, now: Time) -> Result<(), Error> {
         self.select_effect(selected, now).map(|_| ())
     }
@@ -210,19 +197,16 @@ impl M95512 {
                         };
                         if usize::from(base) < protected_start {
                             self.programming = Programming::Page {
-                                cycle: WriteCycle::start(now, self.write_time)?,
+                                cycle: WriteCycle::start(now, WRITE_TIME)?,
                                 base,
                             };
                         }
                     }
-                    Command::WriteStatus
-                        if self.wel
-                            && self.pending_status.is_some()
-                            && !(self.write_protect_low && self.status & 0x80 != 0) =>
-                    {
+                    // The board ties W high, so SRWD never locks the status.
+                    Command::WriteStatus if self.wel && self.pending_status.is_some() => {
                         let value = self.pending_status.unwrap_or(0) & PERSISTENT_MASK;
                         self.programming = Programming::Status {
-                            cycle: WriteCycle::start(now, self.write_time)?,
+                            cycle: WriteCycle::start(now, WRITE_TIME)?,
                             value,
                         };
                     }
@@ -482,19 +466,119 @@ impl M95512 {
 }
 
 impl M95512 {
-    /// The array, nonvolatile status bits and write-enable latch, with no
-    /// command or write under way.
-    pub(crate) fn save_state(&self) -> Result<(Box<[u8; EEPROM_SIZE]>, u8, bool), Error> {
-        if self.programming != Programming::None || self.pending_status.is_some() {
-            return Err(crate::save_state::busy("an EEPROM write"));
-        }
-        if self.selected || self.command != Command::Opcode || self.rx_bits != 0 {
-            return Err(crate::save_state::busy("an EEPROM command"));
-        }
-        Ok((self.array.clone(), self.status & PERSISTENT_MASK, self.wel))
+    /// The array, nonvolatile status bits and write-enable latch.
+    pub(crate) fn save_state(&self) -> (Box<[u8; EEPROM_SIZE]>, u8, bool) {
+        (self.array.clone(), self.status & PERSISTENT_MASK, self.wel)
     }
-    pub(crate) fn load_state(&mut self, wel: bool) {
+    /// The `EEPA` chunk while a command or write cycle is under way.
+    pub(crate) fn save_activity(&self, now: Time) -> Option<Vec<u8>> {
+        if !self.selected
+            && self.select_high_seen
+            && self.command == Command::Opcode
+            && self.rx_bits == 0
+            && self.programming == Programming::None
+        {
+            return None;
+        }
+        let mut w = Writer::default();
+        w.u8(u8::from(self.selected) | u8::from(!self.select_high_seen) << 1);
+        let (code, phase) = match self.command {
+            Command::Opcode => (0, 0),
+            Command::Enable => (1, 0),
+            Command::Disable => (2, 0),
+            Command::ReadStatus => (3, 0),
+            Command::WriteStatus => (4, 0),
+            Command::Address { write, high } => (
+                5,
+                u16::from(write) | high.map_or(0, |h| 2 | u16::from(h) << 8),
+            ),
+            Command::Read => (6, 0),
+            Command::Write => (7, 0),
+            Command::Ignore => (8, 0),
+        };
+        w.u8(code).u16(phase).u8(self.rx).u8(self.rx_bits);
+        w.u8(self.tx).u8(self.tx_bit).u8(self.driven as u8);
+        w.u16(self.address).u16(self.data_count);
+        w.flag(self.pending_status.is_some())
+            .u8(self.pending_status.unwrap_or(0));
+        let (kind, target, cycle) = match self.programming {
+            Programming::None => (0, 0, None),
+            Programming::Page { cycle, base } => (1, base, Some(cycle)),
+            Programming::Status { cycle, value } => (2, u16::from(value), Some(cycle)),
+        };
+        w.u8(kind).u16(target);
+        match cycle {
+            Some(c) => w.before(c.started, now).after(Some(c.deadline), now),
+            None => w.u128(0).after(None, now),
+        };
+        w.bytes(&self.page);
+        w.u64(self.written[0]).u64(self.written[1]);
+        debug_assert_eq!(w.0.len(), ACTIVITY_SIZE);
+        Some(w.0)
+    }
+    /// Without `EEPA`, the chip is deselected and idle, and has seen CS high.
+    pub(crate) fn load_state(
+        &mut self,
+        wel: bool,
+        activity: Option<&[u8]>,
+        now: Time,
+    ) -> Result<(), Error> {
         self.wel = wel;
         self.select_high_seen = true;
+        let Some(b) = activity else {
+            return Ok(());
+        };
+        let mut r = Reader::new(b);
+        let flags = r.u8()?;
+        let (code, phase) = (r.u8()?, r.u16()?);
+        let (rx, rx_bits, tx, tx_bit, drive) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?);
+        let (address, data_count) = (r.u16()?, r.u16()?);
+        let pending = (r.flag()?, r.u8()?);
+        let (kind, target) = (r.u8()?, r.u16()?);
+        let started = r.before(now)?;
+        let deadline = r.after(now)?;
+        self.page.copy_from_slice(r.bytes(PAGE_SIZE)?);
+        self.written = [r.u64()?, r.u64()?];
+        require(
+            flags < 4 && rx_bits < 8 && tx_bit <= 8 && drive <= 2 && phase & !0xff03 == 0,
+            "invalid EEPROM activity",
+        )?;
+        self.selected = flags & 1 != 0;
+        self.select_high_seen = flags & 2 == 0;
+        self.command = match code {
+            0 => Command::Opcode,
+            1 => Command::Enable,
+            2 => Command::Disable,
+            3 => Command::ReadStatus,
+            4 => Command::WriteStatus,
+            5 => Command::Address {
+                write: phase & 1 != 0,
+                high: (phase & 2 != 0).then_some((phase >> 8) as u8),
+            },
+            6 => Command::Read,
+            7 => Command::Write,
+            8 => Command::Ignore,
+            _ => return Err(Error::State("invalid EEPROM command")),
+        };
+        (self.rx, self.rx_bits, self.tx, self.tx_bit) = (rx, rx_bits, tx, tx_bit);
+        self.driven = [Drive::Floating, Drive::Low, Drive::High][usize::from(drive)];
+        (self.address, self.data_count) = (address, data_count);
+        self.pending_status = pending.0.then_some(pending.1);
+        self.programming = match (kind, deadline) {
+            (0, None) => Programming::None,
+            (1, Some(deadline)) if target % PAGE_SIZE as u16 == 0 => Programming::Page {
+                cycle: WriteCycle { started, deadline },
+                base: target,
+            },
+            (2, Some(deadline)) if target & !u16::from(PERSISTENT_MASK) == 0 => {
+                Programming::Status {
+                    cycle: WriteCycle { started, deadline },
+                    value: target as u8,
+                }
+            }
+            _ => return Err(Error::State("invalid EEPROM write cycle")),
+        };
+        Ok(())
     }
 }
+pub(crate) const ACTIVITY_SIZE: usize = 1 + 1 + 2 + 5 + 4 + 2 + 3 + 32 + 1 + PAGE_SIZE + 16;

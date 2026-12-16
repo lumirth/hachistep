@@ -1,7 +1,7 @@
 //! What each component contributes to a save state (docs/save-state.md):
 //! register cells, hidden counters and latches, and refusals while work is in
 //! flight. The chunk encoding lives with the machine.
-use crate::error::Error;
+use crate::{error::Error, time::Time};
 
 pub(crate) const IO_SIZE: usize = 384;
 
@@ -168,4 +168,106 @@ impl Hidden {
 /// Refuse a capture while `reason` is in flight.
 pub(crate) fn busy(reason: &'static str) -> Error {
     Error::Busy(reason)
+}
+
+/// Activity chunks with their tags.
+pub(crate) type Activities = Vec<([u8; 4], Vec<u8>)>;
+
+/// Builds an activity chunk: fields in order, times as how far they lie
+/// before or after capture.
+#[derive(Default)]
+pub(crate) struct Writer(pub Vec<u8>);
+impl Writer {
+    pub fn u8(&mut self, v: u8) -> &mut Self {
+        self.0.push(v);
+        self
+    }
+    pub fn flag(&mut self, v: bool) -> &mut Self {
+        self.u8(u8::from(v))
+    }
+    pub fn u16(&mut self, v: u16) -> &mut Self {
+        self.bytes(&v.to_le_bytes())
+    }
+    pub fn u64(&mut self, v: u64) -> &mut Self {
+        self.bytes(&v.to_le_bytes())
+    }
+    pub fn u128(&mut self, v: u128) -> &mut Self {
+        self.bytes(&v.to_le_bytes())
+    }
+    pub fn bytes(&mut self, v: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(v);
+        self
+    }
+    /// A later instant, if any: 1 then its distance from `now`, or 0 and 0.
+    pub fn after(&mut self, at: Option<Time>, now: Time) -> &mut Self {
+        match at {
+            Some(at) => self.flag(true).u128(at.raw().saturating_sub(now.raw())),
+            None => self.flag(false).u128(0),
+        }
+    }
+    /// An earlier instant, as its distance before `now`.
+    pub fn before(&mut self, at: Time, now: Time) -> &mut Self {
+        self.u128(now.raw().saturating_sub(at.raw()))
+    }
+}
+
+/// Reads an activity chunk written by [`Writer`].
+pub(crate) struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+impl<'a> Reader<'a> {
+    pub fn new(b: &'a [u8]) -> Self {
+        Self { b, at: 0 }
+    }
+    pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        let b = self
+            .b
+            .get(self.at..self.at + n)
+            .ok_or(Error::State("short save-state chunk"))?;
+        self.at += n;
+        Ok(b)
+    }
+    pub fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.bytes(1)?[0])
+    }
+    pub fn flag(&mut self) -> Result<bool, Error> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::State("save-state flag is neither 0 nor 1")),
+        }
+    }
+    pub fn u16(&mut self) -> Result<u16, Error> {
+        Ok(u16::from_le_bytes(
+            self.bytes(2)?.try_into().expect("sized"),
+        ))
+    }
+    pub fn u64(&mut self) -> Result<u64, Error> {
+        Ok(u64::from_le_bytes(
+            self.bytes(8)?.try_into().expect("sized"),
+        ))
+    }
+    pub fn u128(&mut self) -> Result<u128, Error> {
+        Ok(u128::from_le_bytes(
+            self.bytes(16)?.try_into().expect("sized"),
+        ))
+    }
+    pub fn after(&mut self, now: Time) -> Result<Option<Time>, Error> {
+        let (some, ahead) = (self.flag()?, self.u128()?);
+        if !some {
+            return Ok(None);
+        }
+        now.raw()
+            .checked_add(ahead)
+            .map(|t| Some(Time::from_raw(t)))
+            .ok_or(Error::State("save-state appointment out of range"))
+    }
+    pub fn before(&mut self, now: Time) -> Result<Time, Error> {
+        let ago = self.u128()?;
+        now.raw()
+            .checked_sub(ago)
+            .map(Time::from_raw)
+            .ok_or(Error::State("save-state instant is older than the machine"))
+    }
 }

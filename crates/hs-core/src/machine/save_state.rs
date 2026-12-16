@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     cpu::Cpu,
-    devices::{bma150::Bma150, nt7508::Nt7508},
+    devices::{bma150::Bma150, m95512, nt7508::Nt7508},
     mcu::RAM_SIZE,
     save_state::{busy, Hidden, Io, Phase, IO_SIZE},
     signals::{Acceleration, Buttons},
@@ -19,6 +19,8 @@ const EEPROM_CHUNK: usize = 0x10000 + 2;
 /// leaves room for each oscillator's last edge before capture.
 const LOADED_START: Time = Time::from_raw(1 << 64);
 const SUM_SIZE: usize = 32;
+/// How long [`Machine::capture`] waits for work a save state cannot hold.
+const CAPTURE_LIMIT: Duration = Duration::from_millis(50);
 
 /// What a save state includes besides the hardware.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,13 +92,15 @@ const HBMA: usize = 1;
 const HLCD: usize = 2;
 
 struct Chunks<'a> {
-    critical: [Option<&'a [u8]>; 10],
+    critical: [Option<&'a [u8]>; TAGS.len()],
+    activities: [Option<&'a [u8]>; ACTIVITIES.len()],
     /// Refinements in a revision this version reads, without their revision.
     refinements: [Option<&'a [u8]>; 3],
     wall: Option<&'a [u8]>,
     cond: Option<&'a [u8]>,
     time: Option<&'a [u8]>,
 }
+/// Critical chunks and their least sizes.
 const TAGS: [(&[u8; 4], usize); 10] = [
     (b"INFO", 33),
     (b"CPU ", Cpu::SAVE_STATE_SIZE),
@@ -108,6 +112,12 @@ const TAGS: [(&[u8; 4], usize); 10] = [
     (b"LCD ", Nt7508::SAVE_STATE_SIZE),
     (b"PINS", PINS_SIZE),
     (b"FLSH", crate::mcu::FLASH_SIZE),
+];
+/// Critical chunks present only while what they describe is under way, and
+/// their least sizes.
+const ACTIVITIES: [(&[u8; 4], usize); 2] = [
+    (b"EEPA", m95512::ACTIVITY_SIZE),
+    (b"SSUA", crate::mcu::ssu::Ssu::ACTIVITY_SIZE),
 ];
 const INFO: usize = 0;
 const CPU: usize = 1;
@@ -121,6 +131,10 @@ const PINS: usize = 8;
 const FLSH: usize = 9;
 
 impl<'a> Chunks<'a> {
+    fn activity(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
+        let i = ACTIVITIES.iter().position(|(t, _)| *t == tag)?;
+        self.activities[i]
+    }
     fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         require(
             bytes.len() >= 12 && &bytes[..8] == MAGIC,
@@ -135,7 +149,8 @@ impl<'a> Chunks<'a> {
             "save state uses header flags this version does not know",
         )?;
         let mut chunks = Self {
-            critical: [None; 10],
+            critical: [None; TAGS.len()],
+            activities: [None; ACTIVITIES.len()],
             refinements: [None; 3],
             wall: None,
             cond: None,
@@ -166,6 +181,9 @@ impl<'a> Chunks<'a> {
             let slot = if let Some(i) = TAGS.iter().position(|(t, _)| **t == tag) {
                 require(payload.len() >= TAGS[i].1, "short save-state chunk")?;
                 &mut chunks.critical[i]
+            } else if let Some(i) = ACTIVITIES.iter().position(|(t, _)| **t == tag) {
+                require(payload.len() >= ACTIVITIES[i].1, "short save-state chunk")?;
+                &mut chunks.activities[i]
             } else if let Some(i) = REFINEMENTS.iter().position(|(t, _, _)| **t == tag) {
                 let (_, revision, size) = REFINEMENTS[i];
                 require(chunks.refinements[i].is_none(), "repeated save-state chunk")?;
@@ -282,12 +300,10 @@ impl SaveStateInfo {
 
 impl Machine {
     /// Capture a save state: the walker as its chips define it, portable
-    /// across hachistep versions and other emulators. It holds what the
-    /// hardware defines rather than work in progress, so capture fails with
-    /// [`Error::Busy`] while a bus access, transfer, conversion or write is
-    /// under way: run on and try again, or use
-    /// [`Machine::run_to_save_state`]. This neither advances the machine nor
-    /// changes it.
+    /// across hachistep versions and other emulators, with any transfer or
+    /// write under way. Fails with [`Error::Busy`] partway through an
+    /// instruction, which [`Machine::capture`] finishes first. This neither
+    /// advances the machine nor changes it.
     pub fn save_state(&self, options: &SaveOptions) -> Result<Vec<u8>, Error> {
         self.board_capturable()?;
         let inputs = self.inputs();
@@ -301,11 +317,13 @@ impl Machine {
         let mut io = Io([0; IO_SIZE]);
         let mut hidden = Hidden::default();
         b.mcu.save_state(now, &mut io, &mut hidden)?;
+        let mut activities = b.mcu.save_activity(now)?;
         let cpu = view
             .cpu
             .save_state(mode_byte(view.board.mcu.control.mode))?;
         let b = &view.board;
-        let (eeprom, status, wel) = b.eeprom.save_state()?;
+        let (eeprom, status, wel) = b.eeprom.save_state();
+        activities.extend(b.eeprom.save_activity(now).map(|a| (*b"EEPA", a)));
         let (sensor, sensor_model) = b.sensor.save_state(now)?;
         let (lcd, scan) = b.lcd.save_state(now)?;
         let flash = b.mcu.firmware(now);
@@ -360,6 +378,9 @@ impl Machine {
         pins.extend_from_slice(&inputs.supply_millivolts.to_le_bytes());
         pins.extend_from_slice(&inputs.temperature_millicelsius.to_le_bytes());
         chunk(&mut out, b"PINS", &pins);
+        for (tag, payload) in &activities {
+            chunk(&mut out, tag, payload);
+        }
         if options.flash {
             chunk(&mut out, b"FLSH", &flash[..]);
         }
@@ -429,66 +450,64 @@ impl Machine {
         Ok(())
     }
 
-    /// Run on to the first instant a save state can be captured, no later
-    /// than `end`, and capture it there; `None` if `end` or a stop requested
-    /// by `out` came first. The run is [`Machine::run_until`] stopped early,
-    /// with the same effects, so a frontend can call this when the user
-    /// saves. A running CPU is usually partway through an access when a run
-    /// ends, so [`Machine::save_state`] alone often fails.
-    pub fn run_to_save_state(
+    /// Finish the instruction under way and capture a save state at its end.
+    /// The run is [`Machine::run_until`] for at most an instruction, with the
+    /// same effects and applying `inputs` due meanwhile; a sleeping CPU runs
+    /// in 10 µs steps until the work it waits on ends. A frontend calls this
+    /// when the user saves, since a run usually ends partway through an
+    /// access. Fails with [`Error::Busy`] if what is under way after
+    /// `CAPTURE_LIMIT` is something a save state cannot hold.
+    pub fn capture(
         &mut self,
-        end: Time,
         inputs: &[TimedInput],
         out: &mut dyn Output,
         options: &SaveOptions,
-    ) -> Result<(RunResult, Option<Vec<u8>>), Error> {
+    ) -> Result<(RunResult, Vec<u8>), Error> {
         let mut result = RunResult {
             now: self.board.now,
             inputs_consumed: 0,
             reason: StopReason::Horizon,
         };
-        // Work in the CPU or on the bus ends within an instruction, so the run
-        // advances one instruction at a time while it lasts. A busy device can
-        // take milliseconds, so the run skips ahead in growing steps instead
-        // of copying the machine to check after every instruction.
-        let mut skip = Duration::from_micros(10);
-        let mut every_instruction = Some(access::StopSet::every_instruction());
+        let limit = self
+            .board
+            .now
+            .checked_add(CAPTURE_LIMIT)
+            .ok_or(TimeError::Overflow)?;
         // As in run_until, a debugger's watch hit carried to its next run
         // does not survive a plain run.
         *self.board.stops = None;
+        let mut device = None;
         loop {
-            let step = match self.board_capturable() {
+            // The board check is cheap; a full capture copies the machine.
+            let why = match self.board_capturable() {
                 Ok(()) => match self.save_state(options) {
-                    Ok(state) => return Ok((result, Some(state))),
-                    Err(Error::Busy(_)) => {
-                        let at = self.board.now.checked_add(skip);
-                        skip = Duration::from_raw(
-                            (skip.raw() * 2).min(Duration::from_micros(100).raw()),
-                        );
-                        at.map_or(end, |t| t.min(end))
+                    Ok(state) => return Ok((result, state)),
+                    Err(Error::Busy(why)) => {
+                        device = Some(why);
+                        why
                     }
                     Err(e) => return Err(e),
                 },
-                Err(Error::Busy(_)) => {
-                    // A sleeping CPU begins no instruction, so a device can
-                    // finish within the step instead.
-                    let at = self.board.now.checked_add(Duration::from_micros(100));
-                    *self.board.stops = every_instruction.take();
-                    at.map_or(end, |t| t.min(end))
-                }
+                Err(Error::Busy(why)) => why,
                 Err(e) => return Err(e),
             };
-            if self.board.now >= end || result.reason == StopReason::Output {
-                return Ok((result, None));
+            if self.board.now >= limit {
+                return Err(Error::Busy(device.unwrap_or(why)));
             }
+            let step = self
+                .board
+                .now
+                .checked_add(Duration::from_micros(10))
+                .map_or(limit, |t| t.min(limit));
+            *self.board.stops = Some(access::StopSet::every_instruction());
             let run = self.run(step, &inputs[result.inputs_consumed..], out);
-            every_instruction = self.board.stops.take().or(every_instruction);
+            *self.board.stops = None;
             let run = run?;
             result = RunResult {
                 now: run.now,
                 inputs_consumed: result.inputs_consumed + run.inputs_consumed,
-                reason: match run.reason {
-                    StopReason::Output => StopReason::Output,
+                reason: match (result.reason, run.reason) {
+                    (StopReason::Output, _) | (_, StopReason::Output) => StopReason::Output,
                     _ => StopReason::Horizon,
                 },
             };
@@ -568,11 +587,13 @@ impl Machine {
         b.incident_light = pins[1] != 0;
         b.mcu
             .load_state(&io, &hidden, &chunks.get(RAM)[..RAM_SIZE], mode, now)?;
-        b.eeprom.load_state(match eepr[0x10001] {
+        b.mcu.load_activity(|tag| chunks.activity(tag), now)?;
+        let wel = match eepr[0x10001] {
             0 => false,
             1 => true,
             _ => return Err(Error::State("save-state flag is neither 0 nor 1")),
-        });
+        };
+        b.eeprom.load_state(wel, chunks.activity(b"EEPA"), now)?;
         b.sensor = Bma150::load_state(
             sens,
             chunks.refinements[HBMA],

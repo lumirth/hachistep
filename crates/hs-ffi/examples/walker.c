@@ -219,8 +219,8 @@ int main(int argc, char **argv) {
   HsBytes state;
   HsRunResult r;
   uint64_t now = hs_now_ns(a->machine);
-  check(hs_run_to_save_state(a->machine, now + 1000 * MS, a->inputs, a->count, on_event, a,
-                             0, NULL, &r, &state), "save");
+  check(hs_capture(a->machine, a->inputs, a->count, on_event, a, 0, NULL, &r, &state),
+        "save");
   consumed(a, r.inputs_consumed);
   HsSaveStateInfo info;
   check(hs_save_state_inspect(state.data, state.len, &info), "inspect");

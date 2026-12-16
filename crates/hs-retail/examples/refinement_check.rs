@@ -109,16 +109,8 @@ fn main() {
         run(&mut m, point, &inputs);
         let next = inputs.partition_point(|i| i.at < m.now());
         let (_, state) = m
-            .run_to_save_state(end, &inputs[next..], &mut (), &SaveOptions::default())
+            .capture(&inputs[next..], &mut (), &SaveOptions::default())
             .expect("capture");
-        let Some(state) = state else {
-            *tally
-                .entry("whole")
-                .or_default()
-                .entry("busy".into())
-                .or_default() += 1;
-            continue;
-        };
         let t0 = m.now();
         for (name, strip) in variants {
             let mut loaded = Machine::from_save_state(&without(&state, strip), None).expect("load");

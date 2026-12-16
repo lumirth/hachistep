@@ -263,8 +263,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 /// A save state where the run ended. After a stop, only that instant will
-/// do; after the horizon, run on to the first instant one can be captured,
-/// applying inputs scheduled meanwhile.
+/// do; after the horizon, finish the instruction under way.
 fn capture(
     m: &mut Machine,
     inputs: &[hs_core::TimedInput],
@@ -275,13 +274,9 @@ fn capture(
     if m.now() < end {
         return Ok(m.save_state(&options)?);
     }
-    let limit = m
-        .now()
-        .checked_add(Duration::from_millis(1000))
-        .ok_or("time overflow")?;
-    let (_, state) = m.run_to_save_state(limit, inputs, events, &options)?;
+    let (_, state) = m.capture(inputs, events, &options)?;
     events.check()?;
-    Ok(state.ok_or("the device stayed busy for a second past the horizon")?)
+    Ok(state)
 }
 fn main() -> ExitCode {
     let r = run();
