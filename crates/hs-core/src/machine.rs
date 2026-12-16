@@ -693,9 +693,11 @@ impl Board {
         } else {
             self.mcu.gpio.resolve_unpowered(self.serial_data());
         }
-        // Port 9 carries the serial network. Unless its drivers or their
-        // configuration changed, its levels and every device stay as settled.
-        let (sampled, mut feedback) = if ports & P9 != 0 || !self.power.mcu() {
+        // Port 9 carries the serial network and P10 and P12 its LCD and
+        // EEPROM selects. Unless their drivers or configuration changed, its
+        // levels and every device stay as settled.
+        let selects_moved = (previous[0] ^ self.mcu.gpio.levels[0]) & 5 != 0;
+        let (sampled, mut feedback) = if ports & P9 != 0 || selects_moved || !self.power.mcu() {
             let route = self.mcu.gpio.serial_route(pins);
             self.settle_serial_network(&route, pins, configuration_changed, out)?
         } else {
