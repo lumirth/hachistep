@@ -1,10 +1,11 @@
 /* hachistep for native frontends. Build crates/hs-ffi for libhachistep.
  *
- * A walker handle owns a machine and its queued inputs, infrared link and
- * audio stream. Time is in microseconds since the machine's power-on. Calls
- * returning int32_t give HS_OK or a negative status; hs_last_error describes
- * the latest failure on the calling thread. Retail functions need the retail
- * firmware (HS_NOT_RETAIL otherwise). Handles are not thread-safe. */
+ * Each function mirrors one in hs-core, hs-ir or hs-retail (see docs/api.md).
+ * A machine handle owns only the walker; the frontend keeps its inputs, its
+ * events, audio and links. Times are nanoseconds on the machine's clock: a new
+ * machine starts at 0, a loaded save state at one second. Calls returning
+ * int32_t give HS_OK or a negative status; hs_last_error describes the latest
+ * failure on the calling thread. Handles are not thread-safe. */
 #ifndef HACHISTEP_H
 #define HACHISTEP_H
 
@@ -14,8 +15,9 @@
 
 #define HS_OK 0
 #define HS_ERROR (-1)
-/* The walker is awake or busy; hs_settle brings it to rest. */
-#define HS_NOT_AT_REST (-2)
+/* Work is under way: a save state can't be captured yet, or a retail walker
+ * isn't at rest. Run on and try again. */
+#define HS_BUSY (-2)
 #define HS_NOT_RETAIL (-3)
 
 #define HS_BUTTON_LEFT 1
@@ -24,16 +26,107 @@
 #define HS_DISPLAY_WIDTH 96
 #define HS_DISPLAY_HEIGHT 64
 
-typedef struct HsWalker HsWalker;
-/* Steps the walker already holds for each recent hour of its clock. Keep its
- * encoding beside the save. */
-typedef struct HsLedger HsLedger;
+/* Memories, for hs_read, hs_edit and nonvolatile events. */
+enum {
+  HS_DOMAIN_FLASH,
+  HS_DOMAIN_RAM,
+  HS_DOMAIN_EEPROM,
+  HS_DOMAIN_EEPROM_STATUS,
+  HS_DOMAIN_SENSOR_NONVOLATILE,
+  HS_DOMAIN_LCD_RAM,
+  HS_DOMAIN_LCD_ICONS,
+};
+
+typedef struct HsMachine HsMachine;
+typedef struct HsAudio HsAudio;
+typedef struct HsIrDecoder HsIrDecoder;
+typedef struct HsIrEncoder HsIrEncoder;
 
 /* Bytes owned by hachistep; release with hs_bytes_free. */
 typedef struct {
   uint8_t *data;
   size_t len;
 } HsBytes;
+
+/* An input from at_ns; levels hold until changed. Inputs passed to one run
+ * are in time order, at or after the machine's time. */
+enum {
+  HS_INPUT_POWER,       /* value[0]: board supply connected */
+  HS_INPUT_BUTTONS,     /* value[0]: HS_BUTTON_* mask */
+  HS_INPUT_ACCELERATION, /* value: x, y, z in micro-g with gravity; 1000000 on z is level */
+  HS_INPUT_SUPPLY,      /* value[0]: millivolts */
+  HS_INPUT_TEMPERATURE, /* value[0]: millidegrees Celsius */
+  HS_INPUT_INFRARED,    /* value[0]: light on the receiver */
+  HS_INPUT_RESET,       /* value[0]: RES pin level */
+  HS_INPUT_NMI,         /* value[0]: NMI pin level */
+};
+typedef struct {
+  uint64_t at_ns;
+  uint32_t kind;
+  int32_t value[3];
+} HsInput;
+
+enum {
+  HS_EVENT_POWER,          /* value[0]: on */
+  HS_EVENT_LCD_WRITE,      /* page, column byte, value */
+  HS_EVENT_LCD_CONTROL,    /* command, parameter, whether it has one */
+  HS_EVENT_BUZZER,         /* drive: 0 negative, 1 neutral, 2 positive */
+  HS_EVENT_INFRARED,       /* value[0]: emitting */
+  HS_EVENT_NV_BYTE,        /* domain, offset, value */
+  HS_EVENT_NV_COMMIT,      /* domain, offset, length */
+  HS_EVENT_NV_INTERRUPTED, /* domain, offset, length */
+  HS_EVENT_RESET,          /* value[0]: by the watchdog */
+};
+typedef struct {
+  uint64_t at_ns;
+  uint32_t kind;
+  uint32_t value[3];
+} HsEvent;
+/* Receives every event in time order. With HS_RUN_STOPS, returning nonzero
+ * ends the run once the event's instant is complete. */
+typedef int32_t (*HsEventFn)(void *context, const HsEvent *event);
+#define HS_RUN_STOPS 1
+
+typedef struct {
+  uint64_t now_ns;
+  /* Inputs the run took; pass the rest to the next. */
+  size_t inputs_consumed;
+  /* The event callback ended the run before the horizon. */
+  bool stopped;
+} HsRunResult;
+
+typedef struct {
+  /* Include the flash (the default), so the state alone is a whole walker. */
+  bool flash;
+  bool has_wall;
+  int64_t unix_millis;
+  int16_t utc_offset_minutes;
+} HsSaveOptions;
+
+typedef struct {
+  uint8_t firmware_sha256[32];
+  bool flash;
+  bool has_wall;
+  int64_t unix_millis;
+  int16_t utc_offset_minutes;
+} HsSaveStateInfo;
+
+typedef struct {
+  bool power;
+  uint8_t buttons;
+  int32_t acceleration[3];
+  uint16_t supply_millivolts;
+  int32_t temperature_millicelsius;
+  bool infrared;
+} HsInputs;
+
+typedef struct {
+  uint8_t seconds, minutes, hours, day_of_week;
+  bool pm;
+  uint64_t since_second_ns;
+} HsCalendar;
+
+typedef void (*HsSamplesFn)(void *context, const int16_t *samples, size_t count);
 
 typedef struct {
   /* The walker's clock in seconds; its hour is clock / 3600. */
@@ -50,7 +143,7 @@ typedef struct {
   bool has_pokemon;
 } HsWalk;
 
-/* Steps counted during one hour of the walker's clock. */
+/* Steps the walker hasn't seen, counted during one hour of its clock. */
 typedef struct {
   uint32_t hour;
   uint32_t steps;
@@ -66,65 +159,85 @@ typedef struct {
 size_t hs_last_error(char *buf, size_t cap);
 void hs_bytes_free(HsBytes bytes);
 
-/* Boot a walker from firmware and EEPROM images, as inserting a battery. */
-int32_t hs_walker_new(const uint8_t *firmware, size_t firmware_len,
-                      const uint8_t *eeprom, size_t eeprom_len, HsWalker **out);
-/* Resume exactly from hs_snapshot bytes made by the same hachistep version. */
-int32_t hs_walker_resume(const uint8_t *snapshot, size_t len, HsWalker **out);
-/* Carry a walker from hs_portable bytes, made by any version, into a new
- * machine running firmware. Retail only. */
-int32_t hs_walker_carry(const uint8_t *firmware, size_t firmware_len,
-                        const uint8_t *portable, size_t portable_len,
-                        HsWalker **out);
-void hs_walker_free(HsWalker *walker);
+/* Boot from firmware and EEPROM images, as inserting a battery. */
+int32_t hs_machine_new(const uint8_t *firmware, size_t firmware_len,
+                       const uint8_t *eeprom, size_t eeprom_len, HsMachine **out);
+/* Load a save state. firmware may be NULL when the state holds its flash. */
+int32_t hs_machine_load(const uint8_t *state, size_t len, const uint8_t *firmware,
+                        size_t firmware_len, HsMachine **out);
+/* Resume from hs_checkpoint bytes made by the same hachistep revision. */
+int32_t hs_machine_restore(const uint8_t *checkpoint, size_t len, HsMachine **out);
+void hs_machine_free(HsMachine *machine);
+uint64_t hs_now_ns(const HsMachine *machine);
 
-uint64_t hs_now_us(const HsWalker *walker);
-/* Queue input from at_us, or now if earlier. Levels hold until changed. */
-int32_t hs_buttons(HsWalker *walker, uint64_t at_us, uint8_t mask);
-/* Specific force in micro-g, including gravity; 1000000 on z is level. */
-int32_t hs_acceleration(HsWalker *walker, uint64_t at_us, int32_t x, int32_t y,
-                        int32_t z);
-int32_t hs_run_until(HsWalker *walker, uint64_t end_us);
+/* Run to end_ns. on_event may be NULL. out may be NULL. */
+int32_t hs_run_until(HsMachine *machine, uint64_t end_ns, const HsInput *inputs,
+                     size_t count, HsEventFn on_event, void *context, uint32_t flags,
+                     HsRunResult *out);
 
+/* Capture a save state (docs/save-state.md). HS_BUSY while work is in flight;
+ * options may be NULL for the defaults. */
+int32_t hs_save_state(const HsMachine *machine, const HsSaveOptions *options,
+                      HsBytes *out);
+/* Run on to the first instant a save state can be captured, at most to end_ns,
+ * and capture it there. out is empty if end_ns or a stop came first. */
+int32_t hs_run_to_save_state(HsMachine *machine, uint64_t end_ns,
+                             const HsInput *inputs, size_t count,
+                             HsEventFn on_event, void *context, uint32_t flags,
+                             const HsSaveOptions *options, HsRunResult *result,
+                             HsBytes *out);
+int32_t hs_save_state_inspect(const uint8_t *state, size_t len, HsSaveStateInfo *out);
+/* hachistep's whole internal state, for undo within one revision. */
+int32_t hs_checkpoint(const HsMachine *machine, HsBytes *out);
+
+int32_t hs_read(const HsMachine *machine, uint32_t domain, size_t offset,
+                uint8_t *buf, size_t len);
+int32_t hs_edit(HsMachine *machine, uint32_t domain, size_t offset,
+                const uint8_t *data, size_t len);
+int32_t hs_inputs(const HsMachine *machine, HsInputs *out);
 /* Row-major 96x64 shades from 0 (clear) to 255 (darkest). */
-int32_t hs_display(const HsWalker *walker, uint8_t *pixels);
-bool hs_display_on(const HsWalker *walker);
-/* The LCD's electronic-volume setting, 0..63, set by the firmware's contrast
- * option. Map it to your panel's darkness; hs_display already shows duty. */
-uint8_t hs_display_contrast(const HsWalker *walker);
-/* Render the buzzer from now on; hs_audio_take returns up to cap samples.
- * Up to one second waits; older samples are dropped. */
-int32_t hs_audio_start(HsWalker *walker, uint32_t sample_rate);
-size_t hs_audio_take(HsWalker *walker, int16_t *samples, size_t cap);
-/* Whether the EEPROM finished a write since the last call. */
-bool hs_saved(HsWalker *walker);
+int32_t hs_display(const HsMachine *machine, uint8_t *pixels);
+bool hs_display_on(const HsMachine *machine);
+/* The LCD's electronic-volume setting, 0..63. Map it to your panel's
+ * darkness; hs_display already shows duty. */
+uint8_t hs_display_contrast(const HsMachine *machine);
+int32_t hs_rtc(const HsMachine *machine, HsCalendar *out);
+int32_t hs_set_rtc(HsMachine *machine, const HsCalendar *calendar);
 
-/* Infrared as bytes at 115200 baud. Received bytes go out from now. Sent
- * bytes come in bursts that ended when the walker's line fell idle: the next
- * burst's length is returned, and copied and removed only if it fits. */
-int32_t hs_ir_receive(HsWalker *walker, const uint8_t *data, size_t len);
-size_t hs_ir_send(HsWalker *walker, uint8_t *buf, size_t cap);
+/* Buzzer audio from the machine's time: feed it every buzzer event, then
+ * advance it to each run's end, silence included. */
+int32_t hs_audio_new(const HsMachine *machine, uint32_t sample_rate, HsAudio **out);
+int32_t hs_audio_event(HsAudio *audio, const HsEvent *event, HsSamplesFn on_samples,
+                       void *context);
+int32_t hs_audio_advance(HsAudio *audio, uint64_t end_ns, HsSamplesFn on_samples,
+                         void *context);
+void hs_audio_free(HsAudio *audio);
 
-int32_t hs_snapshot(const HsWalker *walker, HsBytes *out);
-/* What survives removing the battery: the EEPROM image. */
-int32_t hs_eeprom(const HsWalker *walker, HsBytes *out);
-/* A resting retail walker for hs_walker_carry. */
-int32_t hs_portable(const HsWalker *walker, HsBytes *out);
+/* Infrared as bytes at 115200 baud. The decoder takes the walker's emitter
+ * edges and returns each burst of bytes once the line has been idle; burst is
+ * empty until then. */
+int32_t hs_ir_decoder_new(HsIrDecoder **out);
+int32_t hs_ir_decoder_edge(HsIrDecoder *decoder, uint64_t at_ns, bool emitting,
+                           HsBytes *burst);
+int32_t hs_ir_decoder_burst(HsIrDecoder *decoder, uint64_t now_ns, HsBytes *burst);
+void hs_ir_decoder_free(HsIrDecoder *decoder);
+/* The encoder turns bytes into light inputs for a receiving walker, sent from
+ * at_ns or after its previous bytes. inputs needs room for 18 per byte. */
+int32_t hs_ir_encoder_new(HsIrEncoder **out);
+int32_t hs_ir_encoder_bytes(HsIrEncoder *encoder, uint64_t at_ns, const uint8_t *data,
+                            size_t len, HsInput *inputs, size_t cap, size_t *count);
+/* Send nothing before at_ns, so the next bytes start a separate burst. */
+void hs_ir_encoder_hold(HsIrEncoder *encoder, uint64_t at_ns);
+void hs_ir_encoder_free(HsIrEncoder *encoder);
 
-int32_t hs_walk(const HsWalker *walker, HsWalk *out);
-/* Run without new input until the walker rests, at most limit_ms. */
-int32_t hs_settle(HsWalker *walker, uint32_t limit_ms);
-/* Bring a resting walker to clock, adding steps in counted (hourly totals) that
- * ledger lacks, as the firmware would have kept them. Repeating the same
- * totals adds nothing. out may be NULL. */
-int32_t hs_catch_up(HsWalker *walker, uint32_t clock, const HsHourSteps *counted,
-                    size_t count, HsLedger *ledger, HsCatchUp *out);
-
-HsLedger *hs_ledger_new(void);
-int32_t hs_ledger_decode(const uint8_t *data, size_t len, HsLedger **out);
-int32_t hs_ledger_encode(const HsLedger *ledger, HsBytes *out);
-/* Record the steps the walker counted itself this hour; call after runs. */
-int32_t hs_ledger_observe(HsLedger *ledger, const HsWalker *walker);
-void hs_ledger_free(HsLedger *ledger);
+/* Retail firmware only (HS_NOT_RETAIL otherwise). */
+int32_t hs_walk(const HsMachine *machine, HsWalk *out);
+/* HS_OK when the walker rests: asleep, display off, nothing under way. */
+int32_t hs_at_rest(const HsMachine *machine);
+/* Bring a resting walker to clock, adding steps it hasn't seen, as the
+ * firmware would have kept them. Calling again with the same steps adds them
+ * again. out may be NULL. */
+int32_t hs_catch_up(HsMachine *machine, uint32_t clock, const HsHourSteps *steps,
+                    size_t count, HsCatchUp *out);
 
 #endif

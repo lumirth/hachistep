@@ -5,6 +5,7 @@
 mod access;
 pub use access::{Debugger, Stops, Watch};
 mod execution;
+mod save_state;
 mod serial;
 mod state;
 use crate::{
@@ -21,6 +22,7 @@ use crate::{
     signals::{Drive, Event, Input, Output, Piezo, TimedInput},
     time::{Time, TimeError},
 };
+pub use save_state::{SaveOptions, SaveStateInfo, WallClock};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]
@@ -152,7 +154,7 @@ impl Resume {
 /// In-memory hardware checkpoint, including unfinished operations and emulated
 /// time. Host input queues, delivered events and audio history remain caller state.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Snapshot {
+pub struct Checkpoint {
     state: Machine,
 }
 
@@ -163,7 +165,7 @@ pub struct Machine {
     cpu: Cpu,
     board: Board,
 }
-impl Clone for Snapshot {
+impl Clone for Checkpoint {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone_state(),
@@ -231,17 +233,21 @@ impl Machine {
     /// Start a new session with the supplied physical conditions. Zero supply
     /// starts a discharged board; a later supply input can energize it.
     pub fn with_conditions(images: &Images, conditions: Conditions) -> Result<Self, Error> {
+        Self::starting(images, conditions, Time::ZERO)
+    }
+    /// A machine whose first instant is `start`.
+    fn starting(images: &Images, conditions: Conditions, start: Time) -> Result<Self, Error> {
         if conditions.avcc_override_millivolts == Some(0) {
             return Err(Error::BadInput("AVCC fixture must be positive"));
         }
-        let mcu = Mcu::new(&images.flash[..], conditions.clocks)?;
+        let mcu = Mcu::new(&images.flash[..], conditions.clocks, start)?;
         let mut board = Board {
             firmware_origin: Sha256::digest(&images.flash[..]).into(),
-            now: Time::ZERO,
-            last_effect: Time::ZERO,
+            now: start,
+            last_effect: start,
             mcu,
             eeprom: M95512::new(&images.eeprom[..], images.eeprom_status)?,
-            sensor: Bma150::from_nonvolatile(Time::ZERO, &images.sensor_nonvolatile)?,
+            sensor: Bma150::from_nonvolatile(start, &images.sensor_nonvolatile)?,
             lcd: Nt7508::new(),
             conditions,
             analog_pins: [None; 7],
@@ -260,7 +266,7 @@ impl Machine {
             reset_release: None,
             watchdog_reset: None,
             connected: true,
-            power: Power::new(conditions.supply_millivolts)?,
+            power: Power::new(conditions.supply_millivolts, start)?,
             fault: None,
             stats: Statistics::default(),
             shift: Default::default(),
@@ -362,7 +368,7 @@ impl Machine {
     }
     /// Capture without advancing execution or emitting events. Diagnostic totals
     /// are excluded. Record the caller's input cursor and output position alongside it.
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn checkpoint(&self) -> Checkpoint {
         let mut state = self.clone_state();
         state.cpu.retired = 0;
         state.cpu.interrupt_entries = 0;
@@ -372,21 +378,21 @@ impl Machine {
         state.board.mcu.sci.transmitted = 0;
         state.board.mcu.sci.received = 0;
         *state.board.stops = None;
-        Snapshot { state }
+        Checkpoint { state }
     }
     /// Atomically restore the same firmware lineage, including all saved NV cells.
-    pub fn restore(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
+    pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<(), Error> {
         crate::state::require(
-            self.board.firmware_origin == snapshot.state.board.firmware_origin,
-            "save state belongs to different firmware",
+            self.board.firmware_origin == checkpoint.state.board.firmware_origin,
+            "checkpoint belongs to different firmware",
         )?;
-        *self = snapshot.state.clone();
+        *self = checkpoint.state.clone();
         Ok(())
     }
     /// Construct from captured state, including its firmware identity.
     /// Diagnostic counters start at zero after either typed or file restoration.
-    pub fn from_snapshot(snapshot: &Snapshot) -> Self {
-        snapshot.state.clone()
+    pub fn from_checkpoint(checkpoint: &Checkpoint) -> Self {
+        checkpoint.state.clone()
     }
     /// Captures and projections need hardware state without runnable caches.
     fn clone_state(&self) -> Self {

@@ -64,7 +64,7 @@ interruption a repeatable result. Those particular bytes are a nominal predictio
 successful programming still follows the documented completion and verification
 procedures.
 
-A [save state](api.md#save-and-resume) preserves progress through a pulse. Persistent
+A [checkpoint](api.md#save-and-resume) preserves progress through a pulse. Persistent
 image exports preserve the bytes reached at the observation time.
 
 ## Sensor

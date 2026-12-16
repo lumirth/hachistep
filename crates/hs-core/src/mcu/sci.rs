@@ -1466,3 +1466,51 @@ impl Sci {
         )
     }
 }
+
+impl Sci {
+    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) -> Result<(), Error> {
+        if self.holding.is_some()
+            || self.tx.is_some()
+            || self.rx.is_some()
+            || self.pulse_start.is_some()
+            || self.pulse_end.is_some()
+            || self.receive_pulse.is_some()
+            || self.sync_next.is_some()
+            || self.mux_glitch.is_some()
+            || !self.uart
+            || self.infrared
+        {
+            return Err(crate::save_state::busy("an SCI3 transfer"));
+        }
+        let (counter, level, half) = self.baud.position();
+        hidden.sci_counter = counter;
+        hidden.sci_level = level;
+        hidden.sci_halves = half as u8;
+        hidden.seen[1] = self.seen;
+        Ok(())
+    }
+    /// Load before the board powers the module, which selects its clock.
+    pub(crate) fn load_state(
+        &mut self,
+        io: &crate::save_state::Io,
+        hidden: &crate::save_state::Hidden,
+        now: Time,
+    ) {
+        self.spcr = (io.get(0xff91) & 0x13) | 0xc0;
+        self.smr = io.get(0xff98);
+        self.brr = io.get(0xff99);
+        self.scr = io.get(0xff9a) & 0xf7;
+        self.tdr = io.get(0xff9b);
+        self.ssr = io.get(0xff9c);
+        self.rdr = io.get(0xff9d);
+        self.semr = io.get(0xffa6) & 8;
+        self.ircr = io.get(0xffa7) & 0xf0;
+        self.seen = hidden.seen[1] & 0xfc;
+        self.baud.set_position(
+            hidden.sci_counter,
+            hidden.sci_level,
+            u64::from(hidden.sci_halves),
+            now,
+        );
+    }
+}

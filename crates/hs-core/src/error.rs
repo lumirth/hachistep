@@ -32,7 +32,10 @@ pub enum Error {
     },
     BadInput(&'static str),
     Internal(&'static str),
-    Snapshot(&'static str),
+    State(&'static str),
+    /// A save state cannot be captured while this is in flight; run on and
+    /// capture again.
+    Busy(&'static str),
 }
 impl From<TimeError> for Error {
     fn from(e: TimeError) -> Self {
@@ -78,7 +81,8 @@ impl fmt::Display for Error {
             Self::PastInput { now, requested } => {
                 write!(f, "past input/horizon {requested:?}; machine is at {now:?}")
             }
-            Self::BadInput(v) | Self::Internal(v) | Self::Snapshot(v) => f.write_str(v),
+            Self::BadInput(v) | Self::Internal(v) | Self::State(v) => f.write_str(v),
+            Self::Busy(v) => write!(f, "cannot capture a save state during {v}"),
         }
     }
 }

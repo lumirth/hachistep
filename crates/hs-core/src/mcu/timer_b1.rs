@@ -1,6 +1,10 @@
 //! Timer B1: interval/reload operation, shared prescaler phase, and lazy reads.
 use super::clocks::{Clocks, Tap};
-use crate::{error::Error, time::Time};
+use crate::{
+    error::Error,
+    save_state::{Hidden, Io},
+    time::Time,
+};
 #[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TimerB1 {
     mode: u8,
@@ -109,5 +113,17 @@ impl TimerB1 {
             self.mode & 0x38 == 0x38 && self.last.checked_add(256).is_some(),
             "invalid Timer B1 progress",
         )
+    }
+}
+
+impl TimerB1 {
+    pub(crate) fn save_state(&self, hidden: &mut Hidden) {
+        hidden.timer_b1_reload = self.load;
+    }
+    pub(crate) fn load_state(&mut self, io: &Io, hidden: &Hidden, now: Time, clocks: &Clocks) {
+        self.mode = io.get(0xf0d0) | 0x38;
+        self.count = io.get(0xf0d1);
+        self.load = hidden.timer_b1_reload;
+        self.last = clocks.ticks(now, self.tap());
     }
 }

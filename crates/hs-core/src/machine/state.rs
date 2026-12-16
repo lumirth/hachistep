@@ -113,7 +113,7 @@ impl Saved {
             power: self.power,
             fault: self
                 .stopped_by_core_fault
-                .then_some(Error::Snapshot("saved session was stopped by a core fault")),
+                .then_some(Error::State("saved session was stopped by a core fault")),
             stats: Statistics::default(),
             shift: Default::default(),
             late_output: LateOutput::default(),
@@ -148,7 +148,7 @@ impl Saved {
                     width == Width::Word && !Mcu::native_word(address & !1)
                 }
                 Action::Idle(_) => false,
-                Action::Sleep => return Err(Error::Snapshot("sleep cannot be a timed bus action")),
+                Action::Sleep => return Err(Error::State("sleep cannot be a timed bus action")),
             };
             require(
                 p.split == split && p.lane <= u8::from(split) && (p.lane != 0 || p.high == 0),
@@ -184,7 +184,7 @@ impl Saved {
         Ok(Machine { cpu, board: m })
     }
 }
-impl Snapshot {
+impl Checkpoint {
     /// Maximum native file size, for bounded frontend reads.
     pub const MAX_ENCODED_SIZE: usize = HEADER + MAX_PAYLOAD;
 
@@ -196,7 +196,7 @@ impl Snapshot {
     /// Encode the state needed to reproduce subsequent hardware behavior.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let payload = borsh::to_vec(&Saved::capture(&self.state)?)
-            .map_err(|_| Error::Snapshot("cannot encode saved state"))?;
+            .map_err(|_| Error::State("cannot encode saved state"))?;
         require(
             payload.len() <= MAX_PAYLOAD,
             "saved state exceeds hardware storage bound",
@@ -213,22 +213,22 @@ impl Snapshot {
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         require(
             bytes.len() >= HEADER && bytes.len() <= HEADER + MAX_PAYLOAD,
-            "invalid save-state length",
+            "invalid checkpoint length",
         )?;
-        require(&bytes[..7] == MAGIC, "invalid save-state signature")?;
+        require(&bytes[..7] == MAGIC, "invalid checkpoint signature")?;
         require(
             bytes[7] == VERSION,
-            "save state is from a different hachistep version",
+            "checkpoint is from a different hachistep version",
         )?;
         let size = u32::from_le_bytes(bytes[8..12].try_into().expect("checked header")) as usize;
-        require(size == bytes.len() - HEADER, "save-state length mismatch")?;
+        require(size == bytes.len() - HEADER, "checkpoint length mismatch")?;
         let payload = &bytes[HEADER..];
         require(
             Sha256::digest(payload)[..] == bytes[12..HEADER],
-            "save-state checksum mismatch",
+            "checkpoint checksum mismatch",
         )?;
-        let saved: Saved = borsh::from_slice(payload)
-            .map_err(|_| Error::Snapshot("malformed save-state payload"))?;
+        let saved: Saved =
+            borsh::from_slice(payload).map_err(|_| Error::State("malformed checkpoint payload"))?;
         Ok(Self {
             state: saved.restore()?,
         })

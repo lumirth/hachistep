@@ -1,6 +1,8 @@
 - Applications can inspect and change the device without forking the core: read and edit every memory, read back inputs and outputs, and set the clock to any point in a second.
 - A debugger runs to breakpoints and watched addresses and replaces registers, without slowing ordinary runs.
-- `hs-retail` reads a retail walker's steps and brings a resting walker up to date at once: hourly step totals from a phone, applied once through a ledger kept beside the save, with the saves, diary, history and clock the firmware would have kept. `Portable` carries a resting walker, including today's steps, across hachistep versions.
+- Save states keep a walker as its chips define it, in a documented format ([save-state.md](https://github.com/lumirth/hachistep/blob/main/docs/save-state.md)) that later hachistep versions and other emulators can load. A loaded walker continues exactly as the original would have. `Machine::save_state`, `run_to_save_state` and `from_save_state` write and load them.
+- `Snapshot` becomes `Checkpoint`: `machine.checkpoint()` and `Machine::from_checkpoint`, with `Error::State` for invalid ones. The CLI's `--load-state` and `--save-state` become `--load-checkpoint` and `--save-checkpoint`, writing `checkpoint.bin`.
+- `hs-retail` reads a retail walker's steps and brings a resting walker up to date at once, given step counts from a phone it hasn't seen yet, with the saves, diary, history and clock the firmware would have kept.
 - `hs-ir` turns the walker's infrared light into bytes and back; the desktop's network link uses it.
 - `hs-ffi` gives native frontends a C interface (`crates/hs-ffi/include/hachistep.h`).
 - The CLI gains `--edit`, `--rtc`, `--break`, `--watch` and `--continue`. `--edit ram:OFFSET:HEX` replaces `--write-ram ADDRESS:HEX`.

@@ -98,7 +98,7 @@ impl Watchdog {
         let revision = clocks.revision();
         let end = match self.period_end.0.get() {
             Some((r, start, at)) if r == revision && start == self.rosc_last => at,
-            _ => match clocks.edge(self.rosc_last + 2048, Tap::on_chip(1)) {
+            _ => match clocks.edge(self.rosc_last.wrapping_add(2048), Tap::on_chip(1)) {
                 Ok(at) => {
                     self.period_end.0.set(Some((revision, self.rosc_last, at)));
                     at
@@ -111,9 +111,9 @@ impl Watchdog {
     /// Count the divider's completed periods through on-chip ordinal `raw`.
     fn rosc_settle(&mut self, raw: u64) {
         if self.rosc_required() {
-            let periods = raw.saturating_sub(self.rosc_last) / 2048;
+            let periods = raw.wrapping_sub(self.rosc_last) / 2048;
             self.rosc_ticks += periods;
-            self.rosc_last += periods * 2048;
+            self.rosc_last = self.rosc_last.wrapping_add(periods * 2048);
         }
     }
     /// After the divider's counting condition may have changed at `now`.
@@ -124,10 +124,11 @@ impl Watchdog {
         }
         let raw = clocks.ticks(now, Tap::on_chip(1));
         if counted {
-            self.rosc_phase = (raw - self.rosc_last) as u16;
+            self.rosc_phase = raw.wrapping_sub(self.rosc_last) as u16;
             self.rosc_last = raw;
         } else {
-            self.rosc_last = raw - u64::from(self.rosc_phase);
+            // A loaded divider may have begun its period before time zero.
+            self.rosc_last = raw.wrapping_sub(u64::from(self.rosc_phase));
             self.rosc_phase = 0;
         }
     }
@@ -312,7 +313,7 @@ impl Watchdog {
         };
         let count = 256 - u64::from(self.count);
         let at = if self.mode & 15 <= 3 {
-            clocks.edge(self.rosc_last + count * 2048, Tap::on_chip(1))?
+            clocks.edge(self.rosc_last.wrapping_add(count * 2048), Tap::on_chip(1))?
         } else {
             clocks.edge(self.last + count, tap)?
         };
@@ -331,17 +332,54 @@ impl Watchdog {
                 && self.mode & 0xf0 == 0xf0
                 // The private divider can count only source edges that have
                 // actually occurred, including across stopped clock intervals.
-                && self.rosc_last <= raw
-                && self.rosc_ticks <= self.rosc_last / 2048
-                && raw
-                    .saturating_sub(self.rosc_last)
-                    .checked_add(u64::from(self.rosc_phase))
-                    .and_then(|n| self.rosc_ticks.checked_add(n / 2048))
-                    .is_some()
-                && self.rosc_last.checked_add(524288).is_some()
+                // A loaded divider may have begun its period before time zero.
+                && raw.wrapping_sub(self.rosc_last) < 1 << 62
+                && self.rosc_ticks <= raw / 2048 + 1
+                && self.rosc_ticks.checked_add(1 << 62).is_some()
                 && self.last.checked_add(256).is_some()
                 && self.rosc_ticks.checked_add(65536).is_some(),
             "invalid watchdog divider",
         )
+    }
+}
+
+impl Watchdog {
+    pub(crate) fn save_state(
+        &self,
+        now: Time,
+        clocks: &Clocks,
+        hidden: &mut crate::save_state::Hidden,
+    ) {
+        hidden.seen[5] = if self.seen_overflow { 0x80 } else { 0 };
+        hidden.watchdog_divider = if self.rosc_required() {
+            (clocks
+                .ticks(now, Tap::on_chip(1))
+                .wrapping_sub(self.rosc_last)
+                % 2048) as u16
+        } else {
+            self.rosc_phase
+        };
+    }
+    /// Load before the board gates the module, so the gating starts the
+    /// divider from its position.
+    pub(crate) fn load_state(
+        &mut self,
+        io: &crate::save_state::Io,
+        hidden: &crate::save_state::Hidden,
+        now: Time,
+        clocks: &Clocks,
+    ) {
+        self.mode = io.get(0xffb0) | 0xf0;
+        self.control1 = io.get(0xffb1) | 0xaa;
+        self.control2 = io.get(0xffb2) | 0x57;
+        self.count = io.get(0xffb3);
+        self.seen_overflow = hidden.seen[5] & 0x80 != 0;
+        // Held, as if the divider were not counting; the board's gating
+        // starts it with this phase.
+        self.reset_held = true;
+        self.rosc_phase = hidden.watchdog_divider;
+        self.rosc_last = clocks.ticks(now, Tap::on_chip(1));
+        self.rosc_ticks = 0;
+        self.last = self.tick(now, clocks);
     }
 }

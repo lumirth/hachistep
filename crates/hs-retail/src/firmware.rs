@@ -26,9 +26,6 @@ pub mod ram {
     /// Position in the 64-sample motion ring.
     pub const SAMPLE_INDEX: usize = 0x2e;
     pub const SAMPLES: u32 = 64;
-    pub const RANDOM_STATE: usize = 0x40;
-    /// `MotionStepPacing`: a batch of steps credited over later ticks.
-    pub const STEP_PACING: usize = 0x32;
     pub const EVENTS: usize = 0x35;
     pub const BATTERY_CHECK: u8 = 0x04;
     pub const IR_REQUESTED: u8 = 0x20;

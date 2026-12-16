@@ -862,3 +862,33 @@ impl Instant {
         ClockWait::after(self.time, edges, tap, clocks)
     }
 }
+
+impl Ssu {
+    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) -> Result<(), Error> {
+        if self.next.is_some() || self.active || self.receive_started || self.select_active {
+            return Err(crate::save_state::busy("an SSU transfer"));
+        }
+        hidden.ssu_sol_protected = self.sol_protected;
+        hidden.seen[0] = self.seen;
+        Ok(())
+    }
+    pub(crate) fn load_state(
+        &mut self,
+        io: &crate::save_state::Io,
+        hidden: &crate::save_state::Hidden,
+    ) {
+        let high = io.get(0xf0e0);
+        self.high = (high & 0xe7) | 8;
+        self.mosi = high & 0x10 != 0;
+        self.low = io.get(0xf0e1) & 0x58;
+        self.mode = io.get(0xf0e2) & 0xe7;
+        self.enable = io.get(0xf0e3) & 0xef;
+        self.status = io.get(0xf0e4) & 0x4f;
+        self.rdr = io.get(0xf0e9);
+        self.tdr = io.get(0xf0eb);
+        self.seen = hidden.seen[0] & 0x4f;
+        self.sol_protected = hidden.ssu_sol_protected;
+        self.msb_first = self.mode & 0x80 != 0;
+        self.clock_high = self.idle_high();
+    }
+}

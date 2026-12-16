@@ -7,12 +7,9 @@
 //! reproduces what the firmware would keep or show after the same time and
 //! steps, and nothing a resting walker never looks at again.
 mod firmware;
-mod portable;
-
-pub use portable::Portable;
 
 use firmware::{eeprom, ram, save};
-use hs_core::{Calendar, Domain, Duration, Machine, Output};
+use hs_core::{Calendar, Domain, Duration, Machine};
 use std::collections::BTreeMap;
 
 /// SHA-256 of the retail flash image whose layouts this crate knows.
@@ -20,22 +17,16 @@ pub const FIRMWARE_SHA256: [u8; 32] = [
     0xf9, 0xe2, 0x10, 0xa3, 0xb7, 0x4a, 0xfb, 0xbd, 0x12, 0xc5, 0xa6, 0x6a, 0x51, 0xcc, 0x05, 0xcb,
     0x9f, 0xba, 0xc9, 0x86, 0x80, 0x5f, 0xf0, 0xa3, 0xbf, 0xb4, 0xbe, 0x60, 0x74, 0xd1, 0x56, 0x07,
 ];
-/// Hours the [`Ledger`] remembers, and how far back [`catch_up`] accepts
-/// steps: the week the walker's own history covers.
-pub const LEDGER_HOURS: u32 = 7 * 24;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The machine runs firmware other than [`FIRMWARE_SHA256`].
     Firmware,
-    /// The walker is not at rest; [`settle`] brings it there.
+    /// The walker is not at rest. Run it without input until it is.
     Busy(&'static str),
     /// The requested clock is earlier than the walker's.
     Past,
-    /// A [`Ledger`] encoding is malformed.
-    Ledger,
-    /// A [`Portable`] encoding is malformed or from an unknown version.
-    Portable,
+    /// Steps for an hour after the requested clock's.
+    Future,
     Core(hs_core::Error),
 }
 impl From<hs_core::Error> for Error {
@@ -49,8 +40,7 @@ impl core::fmt::Display for Error {
             Self::Firmware => f.write_str("not the retail firmware"),
             Self::Busy(why) => write!(f, "the walker is not at rest: {why}"),
             Self::Past => f.write_str("the clock is earlier than the walker's"),
-            Self::Ledger => f.write_str("malformed step ledger"),
-            Self::Portable => f.write_str("malformed or unknown portable walker"),
+            Self::Future => f.write_str("steps for an hour after the clock's"),
             Self::Core(error) => error.fmt(f),
         }
     }
@@ -108,58 +98,6 @@ pub struct HourSteps {
     pub steps: u32,
 }
 
-/// Steps the walker already holds for each recent hour of its clock, kept by
-/// the frontend beside the save. It lets [`catch_up`] add only what is new,
-/// however often the same counts arrive.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Ledger {
-    hours: BTreeMap<u32, u32>,
-}
-impl Ledger {
-    /// Record the steps the walker has counted itself in its current hour.
-    /// Call it after each run, so steps the walker counts from motion are not
-    /// added again when the phone's counts for the same hour arrive. Steps
-    /// counted after the last call before an hour ends are not recorded.
-    pub fn observe(&mut self, machine: &Machine) -> Result<(), Error> {
-        identify(machine)?;
-        let state = State::read(machine)?;
-        self.hold(state.time() / 3600, u32::from(state.u16(ram::HOUR_STEPS)));
-        Ok(())
-    }
-    /// Steps recorded for `hour`.
-    pub fn steps(&self, hour: u32) -> u32 {
-        self.hours.get(&hour).copied().unwrap_or(0)
-    }
-    fn hold(&mut self, hour: u32, steps: u32) {
-        let held = self.hours.entry(hour).or_default();
-        *held = (*held).max(steps);
-    }
-    pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = vec![1];
-        for (hour, steps) in &self.hours {
-            bytes.extend(hour.to_le_bytes());
-            bytes.extend(steps.to_le_bytes());
-        }
-        bytes
-    }
-    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let (&[1], entries) = bytes.split_at_checked(1).ok_or(Error::Ledger)? else {
-            return Err(Error::Ledger);
-        };
-        if entries.len() % 8 != 0 || entries.len() / 8 > LEDGER_HOURS as usize + 1 {
-            return Err(Error::Ledger);
-        }
-        let hours = entries
-            .chunks(8)
-            .map(|e| (le32(&e[..4]), le32(&e[4..])))
-            .collect::<BTreeMap<_, _>>();
-        if hours.len() != entries.len() / 8 {
-            return Err(Error::Ledger);
-        }
-        Ok(Self { hours })
-    }
-}
-
 /// What [`catch_up`] changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CatchUp {
@@ -178,44 +116,17 @@ pub fn at_rest(machine: &Machine) -> Result<(), Error> {
     Rest::read(machine).map(|_| ())
 }
 
-/// Run the walker without new input until it rests. Release held buttons
-/// first. Output receives the run's events as from [`Machine::run_until`].
-pub fn settle(machine: &mut Machine, out: &mut dyn Output, limit: Duration) -> Result<(), Error> {
-    identify(machine)?;
-    let end = machine
-        .now()
-        .checked_add(limit)
-        .ok_or(Error::Busy("limit too far"))?;
-    let step = Duration::from_millis(100);
-    loop {
-        match Rest::read(machine) {
-            Err(Error::Busy(why)) if machine.now() >= end => return Err(Error::Busy(why)),
-            Err(Error::Busy(_)) => {
-                let next = machine.now().checked_add(step).unwrap_or(end).min(end);
-                machine.run_until(next, &[], out)?;
-            }
-            result => return result.map(|_| ()),
-        }
-    }
-}
-
-/// Bring a resting walker to `clock`, adding the steps in `counted` that
-/// `ledger` does not hold, as the firmware would have kept them had it counted
-/// them through the hours between. Counts are each hour's totals; giving the
-/// same totals again adds nothing. Hours after `clock`'s are left for later,
-/// and hours more than [`LEDGER_HOURS`] before it are ignored. Steps for hours
-/// the walker has already finished count toward its current hour.
+/// Bring a resting walker to `clock`, adding `steps` as the firmware would
+/// have kept them had it counted them through the hours between. Each entry is
+/// steps the walker has not seen yet; the frontend tracks which counts it has
+/// already given, so a repeated call adds them again. Steps for hours the
+/// walker has already finished count toward its current hour.
 ///
 /// Like a walker that slept through those hours, the result carries each
 /// hour's save and diary entry, each day's history and peer-record clearing,
 /// and the clock. The machine's own time does not advance, and nothing changes
-/// unless every check passes.
-pub fn catch_up(
-    machine: &mut Machine,
-    clock: u32,
-    counted: &[HourSteps],
-    ledger: &mut Ledger,
-) -> Result<CatchUp, Error> {
+/// unless every check passes. An unregistered walker counts no steps.
+pub fn catch_up(machine: &mut Machine, clock: u32, steps: &[HourSteps]) -> Result<CatchUp, Error> {
     identify(machine)?;
     let rest = Rest::read(machine)?;
     let mut walker = Walker::read(machine, rest.state)?;
@@ -225,24 +136,14 @@ pub fn catch_up(
         return Err(Error::Past);
     }
     let (first, last) = (start / 3600, clock / 3600);
-    let oldest = last.saturating_sub(LEDGER_HOURS - 1);
-    let mut ledger_next = ledger.clone();
-    ledger_next.hold(first, u32::from(walker.state.u16(ram::HOUR_STEPS)));
-    ledger_next.hours.retain(|&hour, _| hour >= oldest);
-
+    if steps.iter().any(|s| s.hour > last) {
+        return Err(Error::Future);
+    }
     let mut credits = BTreeMap::<u32, u32>::new();
     if walker.state.byte(ram::FLAGS) & ram::REGISTERED != 0 {
-        let mut totals = BTreeMap::<u32, u32>::new();
-        for c in counted.iter().filter(|c| (oldest..=last).contains(&c.hour)) {
-            let total = totals.entry(c.hour).or_default();
-            *total = (*total).max(c.steps);
-        }
-        for (hour, total) in totals {
-            let new = total.saturating_sub(ledger_next.steps(hour));
-            if new != 0 {
-                *credits.entry(hour.max(first)).or_default() += new;
-                ledger_next.hold(hour, total);
-            }
+        for s in steps {
+            let credit = credits.entry(s.hour.max(first)).or_default();
+            *credit = credit.saturating_add(s.steps);
         }
     }
 
@@ -295,7 +196,6 @@ pub fn catch_up(
 
     walker.write(machine)?;
     machine.set_rtc(calendar, rest.since_second)?;
-    *ledger = ledger_next;
     Ok(result)
 }
 
@@ -584,7 +484,4 @@ fn time_of_day(clock: u32) -> Calendar {
 
 fn be32(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-fn le32(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }

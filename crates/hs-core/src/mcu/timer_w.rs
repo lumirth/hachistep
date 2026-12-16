@@ -504,3 +504,40 @@ impl TimerW {
         Ok(())
     }
 }
+
+impl TimerW {
+    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) -> Result<(), Error> {
+        if self.capture_visible.iter().any(Option::is_some)
+            || self.input_next.is_some()
+            || self.pipeline.iter().any(|stage| *stage != self.pins)
+        {
+            return Err(crate::save_state::busy("a Timer W input capture"));
+        }
+        hidden.timer_w_outputs = self.output | u8::from(self.standby_irq) << 4;
+        hidden.seen[3] = self.seen;
+        Ok(())
+    }
+    pub(crate) fn load_state(
+        &mut self,
+        io: &crate::save_state::Io,
+        hidden: &crate::save_state::Hidden,
+        now: Time,
+        clocks: &Clocks,
+    ) {
+        self.mode = io.get(0xf0f0) | 0x48;
+        self.control = io.get(0xf0f1);
+        self.enable = io.get(0xf0f2) | 0x70;
+        self.status = io.get(0xf0f3) | 0x70;
+        self.io = [io.get(0xf0f4) | 0x88, io.get(0xf0f5) | 0x88];
+        self.count = io.word(0xf0f6);
+        for (i, general) in self.general.iter_mut().enumerate() {
+            *general = io.word(0xf0f8 + 2 * i as u16);
+        }
+        self.capture_before = self.general;
+        self.output = hidden.timer_w_outputs & 15;
+        self.standby_irq = hidden.timer_w_outputs & 16 != 0;
+        self.seen = hidden.seen[3] & 0x8f;
+        self.last = clocks.ticks(now, self.tap());
+        self.at = now;
+    }
+}

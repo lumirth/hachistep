@@ -641,3 +641,21 @@ impl Flash {
         )
     }
 }
+
+impl Flash {
+    pub(crate) fn save_state(&self) -> Result<(), Error> {
+        if self.control != 0
+            || self.erase != 0
+            || self.error
+            || self.verify_pending.is_some()
+            || (!self.enabled && self.power_down_disabled)
+        {
+            return Err(crate::save_state::busy("flash programming"));
+        }
+        Ok(())
+    }
+    pub(crate) fn load_state(&mut self, io: &crate::save_state::Io) {
+        self.enabled = io.get(0xf02b) & 0x80 != 0;
+        self.power_down_disabled = self.enabled && io.get(0xf022) & 0x80 != 0;
+    }
+}

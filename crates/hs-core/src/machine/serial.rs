@@ -684,3 +684,15 @@ impl Wires<'_, '_> {
         Ok(())
     }
 }
+
+impl Board {
+    /// Take the serial nets' levels as long settled, as a loaded save state
+    /// requires: its devices saw no edge when the walker was saved.
+    pub(super) fn assume_serial_levels(&mut self) {
+        let mut gpio = self.mcu.gpio.clone();
+        gpio.set_iic_pins(self.mcu.iic.pins());
+        let pins = self.mcu.ssu.pins();
+        let route = gpio.serial_route(pins);
+        self.serial = gpio.resolve_serial_route(&route, pins, self.serial_data());
+    }
+}

@@ -1,18 +1,17 @@
 //! C interface to hachistep for native frontends, declared in
-//! `include/hachistep.h`. A walker handle owns the machine, the inputs queued
-//! for it, its infrared link as bytes and an optional audio stream. Time is in
-//! microseconds since the machine's power-on.
+//! `include/hachistep.h`. Each function mirrors one in hs-core, hs-ir or
+//! hs-retail; the frontend owns its inputs, events, audio and links.
 #![allow(clippy::missing_safety_doc)]
 use hs_core::{
-    Acceleration, Audio, Buttons, Conditions, Domain, Event, Images, Input, Machine, Output,
-    Snapshot, Time, TimedInput,
+    Acceleration, Audio, Buttons, Calendar, Checkpoint, Domain, Duration, Error, Event, Images,
+    Input, Machine, Output, Piezo, RunResult, SaveOptions, SaveStateInfo, StopReason, Time,
+    TimedInput, WallClock,
 };
 use hs_ir::{Decoder, Encoder};
-use hs_retail::{HourSteps, Ledger, Portable};
+use hs_retail::HourSteps;
 use std::{
     cell::RefCell,
-    collections::VecDeque,
-    ffi::c_char,
+    ffi::{c_char, c_void},
     ops::ControlFlow,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice,
@@ -20,10 +19,8 @@ use std::{
 
 const OK: i32 = 0;
 const ERROR: i32 = -1;
-const NOT_AT_REST: i32 = -2;
+const BUSY: i32 = -2;
 const NOT_RETAIL: i32 = -3;
-/// Audio kept for the frontend to take, in seconds.
-const AUDIO_SECONDS: usize = 1;
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
@@ -35,13 +32,24 @@ impl<E: std::fmt::Display> From<E> for Failure {
         Self(ERROR, error.to_string())
     }
 }
+fn core(error: Error) -> Failure {
+    let code = if matches!(error, Error::Busy(_)) {
+        BUSY
+    } else {
+        ERROR
+    };
+    Failure(code, error.to_string())
+}
 fn retail(error: hs_retail::Error) -> Failure {
     let code = match error {
-        hs_retail::Error::Busy(_) => NOT_AT_REST,
+        hs_retail::Error::Busy(_) => BUSY,
         hs_retail::Error::Firmware => NOT_RETAIL,
         _ => ERROR,
     };
     Failure(code, error.to_string())
+}
+fn fail(message: &str) -> Failure {
+    Failure(ERROR, message.into())
 }
 /// Run `f`, recording any failure or panic as this thread's last error.
 fn guard(f: impl FnOnce() -> Result<(), Failure>) -> i32 {
@@ -54,24 +62,46 @@ fn guard(f: impl FnOnce() -> Result<(), Failure>) -> i32 {
     code
 }
 unsafe fn bytes<'a>(data: *const u8, len: usize) -> Result<&'a [u8], Failure> {
-    if data.is_null() && len != 0 {
-        return Err(Failure(ERROR, "null buffer".into()));
+    match (data.is_null(), len) {
+        (_, 0) => Ok(&[]),
+        (true, _) => Err(fail("null buffer")),
+        (false, _) => Ok(unsafe { slice::from_raw_parts(data, len) }),
     }
-    Ok(if len == 0 {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(data, len) }
-    })
+}
+unsafe fn bytes_mut<'a>(data: *mut u8, len: usize) -> Result<&'a mut [u8], Failure> {
+    match (data.is_null(), len) {
+        (_, 0) => Ok(&mut []),
+        (true, _) => Err(fail("null buffer")),
+        (false, _) => Ok(unsafe { slice::from_raw_parts_mut(data, len) }),
+    }
 }
 unsafe fn handle<'a, T>(value: *mut T) -> Result<&'a mut T, Failure> {
-    unsafe { value.as_mut() }.ok_or(Failure(ERROR, "null handle".into()))
+    unsafe { value.as_mut() }.ok_or(fail("null handle"))
+}
+unsafe fn shared<'a, T>(value: *const T) -> Result<&'a T, Failure> {
+    unsafe { value.as_ref() }.ok_or(fail("null handle"))
 }
 unsafe fn store<T>(out: *mut T, value: T) -> Result<(), Failure> {
     if out.is_null() {
-        return Err(Failure(ERROR, "null output".into()));
+        return Err(fail("null output"));
     }
     unsafe { out.write(value) };
     Ok(())
+}
+fn new_handle<T>(value: T, out: *mut *mut T) -> Result<(), Failure> {
+    if out.is_null() {
+        return Err(fail("null output"));
+    }
+    unsafe { out.write(Box::into_raw(Box::new(value))) };
+    Ok(())
+}
+
+/// Nanoseconds to the first instant at or after them, so `ns(time(x)) == x`.
+fn time(ns: u64) -> Time {
+    Time::from_raw((u128::from(ns) << 64).div_ceil(1_000_000_000))
+}
+fn ns(time: Time) -> u64 {
+    u64::try_from(time.raw().saturating_mul(1_000_000_000) >> 64).unwrap_or(u64::MAX)
 }
 
 /// Bytes owned by hachistep; release them with `hs_bytes_free`.
@@ -81,6 +111,10 @@ pub struct HsBytes {
     pub len: usize,
 }
 impl HsBytes {
+    const EMPTY: Self = Self {
+        data: ptr::null_mut(),
+        len: 0,
+    };
     fn from(bytes: Vec<u8>) -> Self {
         let bytes = bytes.into_boxed_slice();
         let len = bytes.len();
@@ -88,122 +122,6 @@ impl HsBytes {
             data: Box::into_raw(bytes).cast(),
             len,
         }
-    }
-}
-
-pub struct HsWalker {
-    machine: Machine,
-    pending: Vec<TimedInput>,
-    decoder: Decoder,
-    encoder: Encoder,
-    bursts: VecDeque<Vec<u8>>,
-    audio: Option<Audio>,
-    samples: VecDeque<i16>,
-    saved: bool,
-}
-impl HsWalker {
-    fn new(machine: Machine) -> *mut Self {
-        Box::into_raw(Box::new(Self {
-            machine,
-            pending: Vec::new(),
-            decoder: Decoder::default(),
-            encoder: Encoder::default(),
-            bursts: VecDeque::new(),
-            audio: None,
-            samples: VecDeque::new(),
-            saved: false,
-        }))
-    }
-    fn queue(&mut self, at_us: u64, input: Input) {
-        let at = Time::from_micros(at_us).max(self.machine.now());
-        self.pending.push(TimedInput { at, input });
-    }
-    fn run(&mut self, end: Time) -> Result<(), Failure> {
-        let mut sink = Sink {
-            decoder: &mut self.decoder,
-            bursts: &mut self.bursts,
-            audio: self.audio.as_mut(),
-            samples: &mut self.samples,
-            saved: &mut self.saved,
-            error: None,
-        };
-        while self.machine.now() < end {
-            let now = self.machine.now();
-            for input in &mut self.pending {
-                input.at = input.at.max(now);
-            }
-            self.pending.sort_by_key(|i| i.at);
-            let result = self.machine.run_until(end, &self.pending, &mut sink)?;
-            self.pending.drain(..result.inputs_consumed);
-            if let Some(error) = sink.error.take() {
-                return Err(Failure(ERROR, error));
-            }
-        }
-        let now = self.machine.now();
-        if let Some(audio) = sink.audio {
-            let samples = &mut *sink.samples;
-            let cap = audio.sample_rate() as usize * AUDIO_SECONDS;
-            audio.advance(now, &mut |chunk| keep(samples, chunk, cap))?;
-        }
-        if let Some(burst) = self.decoder.burst(now)? {
-            self.bursts.push_back(burst);
-        }
-        Ok(())
-    }
-}
-fn keep(samples: &mut VecDeque<i16>, chunk: &[i16], cap: usize) {
-    samples.extend(chunk);
-    let excess = samples.len().saturating_sub(cap);
-    samples.drain(..excess);
-}
-
-struct Sink<'a> {
-    decoder: &'a mut Decoder,
-    bursts: &'a mut VecDeque<Vec<u8>>,
-    audio: Option<&'a mut Audio>,
-    samples: &'a mut VecDeque<i16>,
-    saved: &'a mut bool,
-    error: Option<String>,
-}
-impl Output for Sink<'_> {
-    fn event(&mut self, event: Event) -> ControlFlow<()> {
-        let result = match event {
-            Event::Infrared { at, emitting } => match self.decoder.edge(at, emitting) {
-                Ok(burst) => {
-                    self.bursts.extend(burst);
-                    Ok(())
-                }
-                Err(error) => Err(error.to_string()),
-            },
-            Event::NvCommit {
-                domain: Domain::Eeprom,
-                ..
-            } => {
-                *self.saved = true;
-                Ok(())
-            }
-            _ => Ok(()),
-        };
-        let result = result.and_then(|()| match self.audio.as_deref_mut() {
-            Some(audio) => {
-                let cap = audio.sample_rate() as usize * AUDIO_SECONDS;
-                let samples = &mut *self.samples;
-                audio
-                    .event(event, &mut |chunk| keep(samples, chunk, cap))
-                    .map_err(|e| e.to_string())
-            }
-            None => Ok(()),
-        });
-        match result {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(error) => {
-                self.error = Some(error);
-                ControlFlow::Break(())
-            }
-        }
-    }
-    fn exact_stops(&self) -> bool {
-        false
     }
 }
 
@@ -230,208 +148,700 @@ pub unsafe extern "C" fn hs_bytes_free(bytes: HsBytes) {
     }
 }
 
+// Machines.
+
+pub struct HsMachine(Machine);
+
 #[no_mangle]
-pub unsafe extern "C" fn hs_walker_new(
+pub unsafe extern "C" fn hs_machine_new(
     firmware: *const u8,
     firmware_len: usize,
     eeprom: *const u8,
     eeprom_len: usize,
-    out: *mut *mut HsWalker,
+    out: *mut *mut HsMachine,
 ) -> i32 {
     guard(|| {
-        let images = Images::new(unsafe { bytes(firmware, firmware_len)? }, unsafe {
-            bytes(eeprom, eeprom_len)?
-        })?;
-        unsafe { store(out, HsWalker::new(Machine::new(&images)?)) }
+        let firmware = unsafe { bytes(firmware, firmware_len)? };
+        let images = Images::new(firmware, unsafe { bytes(eeprom, eeprom_len)? })?;
+        new_handle(HsMachine(Machine::new(&images)?), out)
     })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hs_walker_resume(
-    snapshot: *const u8,
+pub unsafe extern "C" fn hs_machine_load(
+    state: *const u8,
     len: usize,
-    out: *mut *mut HsWalker,
-) -> i32 {
-    guard(|| {
-        let snapshot = Snapshot::decode(unsafe { bytes(snapshot, len)? })?;
-        unsafe { store(out, HsWalker::new(Machine::from_snapshot(&snapshot))) }
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_walker_carry(
     firmware: *const u8,
     firmware_len: usize,
-    portable: *const u8,
-    portable_len: usize,
-    out: *mut *mut HsWalker,
+    out: *mut *mut HsMachine,
 ) -> i32 {
     guard(|| {
-        let portable =
-            Portable::decode(unsafe { bytes(portable, portable_len)? }).map_err(retail)?;
-        let firmware = unsafe { bytes(firmware, firmware_len)? };
-        let machine = portable
-            .restore(firmware, Conditions::default(), &mut ())
-            .map_err(retail)?;
-        unsafe { store(out, HsWalker::new(machine)) }
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_walker_free(walker: *mut HsWalker) {
-    if !walker.is_null() {
-        drop(unsafe { Box::from_raw(walker) });
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_now_us(walker: *const HsWalker) -> u64 {
-    unsafe { walker.as_ref() }.map_or(0, |w| w.machine.now().as_micros() as u64)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_buttons(walker: *mut HsWalker, at_us: u64, mask: u8) -> i32 {
-    guard(|| {
-        let buttons = Buttons {
-            left: mask & 1 != 0,
-            center: mask & 2 != 0,
-            right: mask & 4 != 0,
+        let state = unsafe { bytes(state, len)? };
+        let firmware = match firmware.is_null() {
+            true => None,
+            false => Some(unsafe { bytes(firmware, firmware_len)? }),
         };
-        unsafe { handle(walker)? }.queue(at_us, Input::Buttons(buttons));
-        Ok(())
+        new_handle(HsMachine(Machine::from_save_state(state, firmware)?), out)
     })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hs_acceleration(
-    walker: *mut HsWalker,
-    at_us: u64,
-    x: i32,
-    y: i32,
-    z: i32,
+pub unsafe extern "C" fn hs_machine_restore(
+    checkpoint: *const u8,
+    len: usize,
+    out: *mut *mut HsMachine,
 ) -> i32 {
     guard(|| {
-        unsafe { handle(walker)? }.queue(at_us, Input::Acceleration(Acceleration { x, y, z }));
-        Ok(())
+        let checkpoint = Checkpoint::decode(unsafe { bytes(checkpoint, len)? })?;
+        new_handle(HsMachine(Machine::from_checkpoint(&checkpoint)), out)
     })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hs_run_until(walker: *mut HsWalker, end_us: u64) -> i32 {
-    guard(|| unsafe { handle(walker)? }.run(Time::from_micros(end_us)))
+pub unsafe extern "C" fn hs_machine_free(machine: *mut HsMachine) {
+    if !machine.is_null() {
+        drop(unsafe { Box::from_raw(machine) });
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hs_display(walker: *const HsWalker, pixels: *mut u8) -> i32 {
-    guard(|| {
-        let walker = unsafe { walker.as_ref() }.ok_or(Failure(ERROR, "null handle".into()))?;
-        if pixels.is_null() {
-            return Err(Failure(ERROR, "null output".into()));
+pub unsafe extern "C" fn hs_now_ns(machine: *const HsMachine) -> u64 {
+    unsafe { machine.as_ref() }.map_or(0, |m| ns(m.0.now()))
+}
+
+// Running.
+
+const INPUT_POWER: u32 = 0;
+const INPUT_BUTTONS: u32 = 1;
+const INPUT_ACCELERATION: u32 = 2;
+const INPUT_SUPPLY: u32 = 3;
+const INPUT_TEMPERATURE: u32 = 4;
+const INPUT_INFRARED: u32 = 5;
+const INPUT_RESET: u32 = 6;
+const INPUT_NMI: u32 = 7;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HsInput {
+    pub at_ns: u64,
+    pub kind: u32,
+    pub value: [i32; 3],
+}
+fn input(i: &HsInput) -> Result<TimedInput, Failure> {
+    let [a, b, c] = i.value;
+    let input = match i.kind {
+        INPUT_POWER => Input::Power(a != 0),
+        INPUT_BUTTONS => Input::Buttons(Buttons {
+            left: a & 1 != 0,
+            center: a & 2 != 0,
+            right: a & 4 != 0,
+        }),
+        INPUT_ACCELERATION => Input::Acceleration(Acceleration { x: a, y: b, z: c }),
+        INPUT_SUPPLY => {
+            Input::SupplyMillivolts(u16::try_from(a).map_err(|_| fail("supply out of range"))?)
         }
-        let pixels = unsafe { &mut *pixels.cast::<[u8; 6144]>() };
-        walker.machine.display(pixels);
-        Ok(())
+        INPUT_TEMPERATURE => Input::TemperatureMillicelsius(a),
+        INPUT_INFRARED => Input::InfraredLevel(a != 0),
+        INPUT_RESET => Input::ResetPin(a != 0),
+        INPUT_NMI => Input::NmiPin(a != 0),
+        _ => return Err(fail("unknown input kind")),
+    };
+    Ok(TimedInput {
+        at: time(i.at_ns),
+        input,
+    })
+}
+unsafe fn inputs(data: *const HsInput, count: usize) -> Result<Vec<TimedInput>, Failure> {
+    match (data.is_null(), count) {
+        (_, 0) => Ok(Vec::new()),
+        (true, _) => Err(fail("null inputs")),
+        (false, _) => unsafe { slice::from_raw_parts(data, count) }
+            .iter()
+            .map(input)
+            .collect(),
+    }
+}
+
+const EVENT_POWER: u32 = 0;
+const EVENT_LCD_WRITE: u32 = 1;
+const EVENT_LCD_CONTROL: u32 = 2;
+const EVENT_BUZZER: u32 = 3;
+const EVENT_INFRARED: u32 = 4;
+const EVENT_NV_BYTE: u32 = 5;
+const EVENT_NV_COMMIT: u32 = 6;
+const EVENT_NV_INTERRUPTED: u32 = 7;
+const EVENT_RESET: u32 = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HsEvent {
+    pub at_ns: u64,
+    pub kind: u32,
+    pub value: [u32; 3],
+}
+fn domain_index(domain: Domain) -> u32 {
+    Domain::ALL
+        .iter()
+        .position(|&d| d == domain)
+        .expect("listed") as u32
+}
+fn domain(index: u32) -> Result<Domain, Failure> {
+    Domain::ALL
+        .get(index as usize)
+        .copied()
+        .ok_or(fail("unknown domain"))
+}
+fn event(event: &Event) -> Option<HsEvent> {
+    let (at, kind, value) = match *event {
+        Event::Power { at, on } => (at, EVENT_POWER, [u32::from(on), 0, 0]),
+        Event::LcdWrite {
+            at,
+            page,
+            column_byte,
+            value,
+        } => (
+            at,
+            EVENT_LCD_WRITE,
+            [page.into(), column_byte.into(), value.into()],
+        ),
+        Event::LcdControl {
+            at,
+            command,
+            parameter,
+        } => (
+            at,
+            EVENT_LCD_CONTROL,
+            [
+                command.into(),
+                parameter.unwrap_or(0).into(),
+                u32::from(parameter.is_some()),
+            ],
+        ),
+        Event::Buzzer { at, drive } => (at, EVENT_BUZZER, [drive as u32, 0, 0]),
+        Event::Infrared { at, emitting } => (at, EVENT_INFRARED, [u32::from(emitting), 0, 0]),
+        Event::NvByte {
+            at,
+            domain,
+            offset,
+            value,
+        } => (
+            at,
+            EVENT_NV_BYTE,
+            [domain_index(domain), offset.into(), value.into()],
+        ),
+        Event::NvCommit {
+            at,
+            domain,
+            offset,
+            length,
+        } => (
+            at,
+            EVENT_NV_COMMIT,
+            [domain_index(domain), offset.into(), length.into()],
+        ),
+        Event::NvInterrupted {
+            at,
+            domain,
+            offset,
+            length,
+        } => (
+            at,
+            EVENT_NV_INTERRUPTED,
+            [domain_index(domain), offset.into(), length.into()],
+        ),
+        Event::Reset { at, watchdog } => (at, EVENT_RESET, [u32::from(watchdog), 0, 0]),
+        #[allow(unreachable_patterns)]
+        _ => return None,
+    };
+    Some(HsEvent {
+        at_ns: ns(at),
+        kind,
+        value,
     })
 }
 
-/// The LCD's electronic-volume setting, 0..63, which the panel's darkness follows.
-#[no_mangle]
-pub unsafe extern "C" fn hs_display_contrast(walker: *const HsWalker) -> u8 {
-    unsafe { walker.as_ref() }.map_or(0, |w| w.machine.display_contrast())
+/// Receives each event; with `HS_RUN_STOPS`, nonzero ends the run after
+/// the event's instant.
+pub type HsEventFn =
+    Option<unsafe extern "C" fn(context: *mut c_void, event: *const HsEvent) -> i32>;
+const RUN_STOPS: u32 = 1;
+
+struct Callback {
+    f: HsEventFn,
+    context: *mut c_void,
+    stops: bool,
+}
+impl Callback {
+    fn new(f: HsEventFn, context: *mut c_void, flags: u32) -> Self {
+        Self {
+            f,
+            context,
+            stops: flags & RUN_STOPS != 0,
+        }
+    }
+}
+impl Output for Callback {
+    fn event(&mut self, e: Event) -> ControlFlow<()> {
+        let (Some(f), Some(e)) = (self.f, event(&e)) else {
+            return ControlFlow::Continue(());
+        };
+        if unsafe { f(self.context, &e) } != 0 && self.stops {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+    fn exact_stops(&self) -> bool {
+        self.stops
+    }
+}
+
+#[repr(C)]
+pub struct HsRunResult {
+    pub now_ns: u64,
+    pub inputs_consumed: usize,
+    pub stopped: bool,
+}
+fn run_result(r: RunResult) -> HsRunResult {
+    HsRunResult {
+        now_ns: ns(r.now),
+        inputs_consumed: r.inputs_consumed,
+        stopped: r.reason == StopReason::Output,
+    }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hs_display_on(walker: *const HsWalker) -> bool {
-    unsafe { walker.as_ref() }.is_some_and(|w| w.machine.display_enabled())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_audio_start(walker: *mut HsWalker, sample_rate: u32) -> i32 {
+pub unsafe extern "C" fn hs_run_until(
+    machine: *mut HsMachine,
+    end_ns: u64,
+    input: *const HsInput,
+    count: usize,
+    on_event: HsEventFn,
+    context: *mut c_void,
+    flags: u32,
+    out: *mut HsRunResult,
+) -> i32 {
     guard(|| {
-        let walker = unsafe { handle(walker)? };
-        walker.audio = Some(walker.machine.audio(sample_rate)?);
-        walker.samples.clear();
+        let machine = unsafe { handle(machine)? };
+        let inputs = unsafe { inputs(input, count)? };
+        let mut callback = Callback::new(on_event, context, flags);
+        let result = machine
+            .0
+            .run_until(time(end_ns), &inputs, &mut callback)
+            .map_err(core)?;
+        if !out.is_null() {
+            unsafe { out.write(run_result(result)) };
+        }
+        Ok(())
+    })
+}
+
+// Save states and checkpoints.
+
+#[repr(C)]
+pub struct HsSaveOptions {
+    pub flash: bool,
+    pub has_wall: bool,
+    pub unix_millis: i64,
+    pub utc_offset_minutes: i16,
+}
+unsafe fn options(options: *const HsSaveOptions) -> SaveOptions {
+    match unsafe { options.as_ref() } {
+        None => SaveOptions::default(),
+        Some(o) => SaveOptions {
+            flash: o.flash,
+            wall: o.has_wall.then_some(WallClock {
+                unix_millis: o.unix_millis,
+                utc_offset_minutes: o.utc_offset_minutes,
+            }),
+        },
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_save_state(
+    machine: *const HsMachine,
+    save: *const HsSaveOptions,
+    out: *mut HsBytes,
+) -> i32 {
+    guard(|| {
+        let machine = unsafe { shared(machine)? };
+        let state = machine
+            .0
+            .save_state(&unsafe { options(save) })
+            .map_err(core)?;
+        unsafe { store(out, HsBytes::from(state)) }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_run_to_save_state(
+    machine: *mut HsMachine,
+    end_ns: u64,
+    input: *const HsInput,
+    count: usize,
+    on_event: HsEventFn,
+    context: *mut c_void,
+    flags: u32,
+    save: *const HsSaveOptions,
+    result: *mut HsRunResult,
+    out: *mut HsBytes,
+) -> i32 {
+    guard(|| {
+        let machine = unsafe { handle(machine)? };
+        let inputs = unsafe { inputs(input, count)? };
+        let mut callback = Callback::new(on_event, context, flags);
+        let save = unsafe { options(save) };
+        let (run, state) = machine
+            .0
+            .run_to_save_state(time(end_ns), &inputs, &mut callback, &save)
+            .map_err(core)?;
+        if !result.is_null() {
+            unsafe { result.write(run_result(run)) };
+        }
+        unsafe { store(out, state.map_or(HsBytes::EMPTY, HsBytes::from)) }
+    })
+}
+
+#[repr(C)]
+pub struct HsSaveStateInfo {
+    pub firmware_sha256: [u8; 32],
+    pub flash: bool,
+    pub has_wall: bool,
+    pub unix_millis: i64,
+    pub utc_offset_minutes: i16,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_save_state_inspect(
+    state: *const u8,
+    len: usize,
+    out: *mut HsSaveStateInfo,
+) -> i32 {
+    guard(|| {
+        let info = SaveStateInfo::inspect(unsafe { bytes(state, len)? })?;
+        let info = HsSaveStateInfo {
+            firmware_sha256: info.firmware_sha256,
+            flash: info.flash,
+            has_wall: info.wall.is_some(),
+            unix_millis: info.wall.map_or(0, |w| w.unix_millis),
+            utc_offset_minutes: info.wall.map_or(0, |w| w.utc_offset_minutes),
+        };
+        unsafe { store(out, info) }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_checkpoint(machine: *const HsMachine, out: *mut HsBytes) -> i32 {
+    guard(|| {
+        let machine = unsafe { shared(machine)? };
+        unsafe { store(out, HsBytes::from(machine.0.checkpoint().encode()?)) }
+    })
+}
+
+// The device.
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_read(
+    machine: *const HsMachine,
+    domain_index: u32,
+    offset: usize,
+    buf: *mut u8,
+    len: usize,
+) -> i32 {
+    guard(|| {
+        let machine = unsafe { shared(machine)? };
+        let buf = unsafe { bytes_mut(buf, len)? };
+        machine.0.read(domain(domain_index)?, offset, buf)?;
         Ok(())
     })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hs_audio_take(
-    walker: *mut HsWalker,
-    samples: *mut i16,
+pub unsafe extern "C" fn hs_edit(
+    machine: *mut HsMachine,
+    domain_index: u32,
+    offset: usize,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    guard(|| {
+        let machine = unsafe { handle(machine)? };
+        let data = unsafe { bytes(data, len)? };
+        machine.0.edit(domain(domain_index)?, offset, data)?;
+        Ok(())
+    })
+}
+
+#[repr(C)]
+pub struct HsInputs {
+    pub power: bool,
+    pub buttons: u8,
+    pub acceleration: [i32; 3],
+    pub supply_millivolts: u16,
+    pub temperature_millicelsius: i32,
+    pub infrared: bool,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_inputs(machine: *const HsMachine, out: *mut HsInputs) -> i32 {
+    guard(|| {
+        let i = unsafe { shared(machine)? }.0.inputs();
+        let b = i.buttons;
+        let inputs = HsInputs {
+            power: i.power,
+            buttons: u8::from(b.left) | u8::from(b.center) << 1 | u8::from(b.right) << 2,
+            acceleration: [i.acceleration.x, i.acceleration.y, i.acceleration.z],
+            supply_millivolts: i.supply_millivolts,
+            temperature_millicelsius: i.temperature_millicelsius,
+            infrared: i.infrared,
+        };
+        unsafe { store(out, inputs) }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_display(machine: *const HsMachine, pixels: *mut u8) -> i32 {
+    guard(|| {
+        let machine = unsafe { shared(machine)? };
+        if pixels.is_null() {
+            return Err(fail("null output"));
+        }
+        machine
+            .0
+            .display(unsafe { &mut *pixels.cast::<[u8; 6144]>() });
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_display_on(machine: *const HsMachine) -> bool {
+    unsafe { machine.as_ref() }.is_some_and(|m| m.0.display_enabled())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_display_contrast(machine: *const HsMachine) -> u8 {
+    unsafe { machine.as_ref() }.map_or(0, |m| m.0.display_contrast())
+}
+
+#[repr(C)]
+pub struct HsCalendar {
+    pub seconds: u8,
+    pub minutes: u8,
+    pub hours: u8,
+    pub day_of_week: u8,
+    pub pm: bool,
+    pub since_second_ns: u64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_rtc(machine: *const HsMachine, out: *mut HsCalendar) -> i32 {
+    guard(|| {
+        let (c, since) = unsafe { shared(machine)? }.0.rtc();
+        let calendar = HsCalendar {
+            seconds: c.seconds,
+            minutes: c.minutes,
+            hours: c.hours,
+            day_of_week: c.day_of_week,
+            pm: c.pm,
+            since_second_ns: ns(Time::from_raw(since.raw())),
+        };
+        unsafe { store(out, calendar) }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_set_rtc(machine: *mut HsMachine, calendar: *const HsCalendar) -> i32 {
+    guard(|| {
+        let machine = unsafe { handle(machine)? };
+        let c = unsafe { shared(calendar)? };
+        let calendar = Calendar {
+            seconds: c.seconds,
+            minutes: c.minutes,
+            hours: c.hours,
+            day_of_week: c.day_of_week,
+            pm: c.pm,
+        };
+        let since = Duration::from_raw(time(c.since_second_ns).raw());
+        machine.0.set_rtc(calendar, since)?;
+        Ok(())
+    })
+}
+
+// Audio.
+
+pub struct HsAudio(Audio);
+/// Receives rendered samples.
+pub type HsSamplesFn =
+    Option<unsafe extern "C" fn(context: *mut c_void, samples: *const i16, count: usize)>;
+fn samples(f: HsSamplesFn, context: *mut c_void) -> impl FnMut(&[i16]) {
+    move |chunk: &[i16]| {
+        if let Some(f) = f {
+            unsafe { f(context, chunk.as_ptr(), chunk.len()) };
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_audio_new(
+    machine: *const HsMachine,
+    sample_rate: u32,
+    out: *mut *mut HsAudio,
+) -> i32 {
+    guard(|| {
+        let audio = unsafe { shared(machine)? }.0.audio(sample_rate)?;
+        new_handle(HsAudio(audio), out)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_audio_event(
+    audio: *mut HsAudio,
+    event: *const HsEvent,
+    on_samples: HsSamplesFn,
+    context: *mut c_void,
+) -> i32 {
+    guard(|| {
+        let audio = unsafe { handle(audio)? };
+        let e = unsafe { shared(event)? };
+        if e.kind != EVENT_BUZZER {
+            return Ok(());
+        }
+        let drive = match e.value[0] {
+            0 => Piezo::Negative,
+            1 => Piezo::Neutral,
+            2 => Piezo::Positive,
+            _ => return Err(fail("unknown buzzer drive")),
+        };
+        let at = time(e.at_ns);
+        audio.0.event(
+            Event::Buzzer { at, drive },
+            &mut samples(on_samples, context),
+        )?;
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_audio_advance(
+    audio: *mut HsAudio,
+    end_ns: u64,
+    on_samples: HsSamplesFn,
+    context: *mut c_void,
+) -> i32 {
+    guard(|| {
+        let audio = unsafe { handle(audio)? };
+        audio
+            .0
+            .advance(time(end_ns), &mut samples(on_samples, context))?;
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_audio_free(audio: *mut HsAudio) {
+    if !audio.is_null() {
+        drop(unsafe { Box::from_raw(audio) });
+    }
+}
+
+// Infrared as bytes.
+
+pub struct HsIrDecoder(Decoder);
+pub struct HsIrEncoder(Encoder);
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_ir_decoder_new(out: *mut *mut HsIrDecoder) -> i32 {
+    guard(|| new_handle(HsIrDecoder(Decoder::default()), out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_ir_decoder_edge(
+    decoder: *mut HsIrDecoder,
+    at_ns: u64,
+    emitting: bool,
+    burst: *mut HsBytes,
+) -> i32 {
+    guard(|| {
+        let decoder = unsafe { handle(decoder)? };
+        let done = decoder.0.edge(time(at_ns), emitting)?;
+        unsafe { store(burst, done.map_or(HsBytes::EMPTY, HsBytes::from)) }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_ir_decoder_burst(
+    decoder: *mut HsIrDecoder,
+    now_ns: u64,
+    burst: *mut HsBytes,
+) -> i32 {
+    guard(|| {
+        let decoder = unsafe { handle(decoder)? };
+        let done = decoder.0.burst(time(now_ns))?;
+        unsafe { store(burst, done.map_or(HsBytes::EMPTY, HsBytes::from)) }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_ir_decoder_free(decoder: *mut HsIrDecoder) {
+    if !decoder.is_null() {
+        drop(unsafe { Box::from_raw(decoder) });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_ir_encoder_new(out: *mut *mut HsIrEncoder) -> i32 {
+    guard(|| new_handle(HsIrEncoder(Encoder::default()), out))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_ir_encoder_bytes(
+    encoder: *mut HsIrEncoder,
+    at_ns: u64,
+    data: *const u8,
+    len: usize,
+    inputs: *mut HsInput,
     cap: usize,
-) -> usize {
-    let Some(walker) = (unsafe { walker.as_mut() }) else {
-        return 0;
-    };
-    if samples.is_null() {
-        return 0;
+    count: *mut usize,
+) -> i32 {
+    guard(|| {
+        let encoder = unsafe { handle(encoder)? };
+        let data = unsafe { bytes(data, len)? };
+        if cap < data.len() * 18 || (inputs.is_null() && !data.is_empty()) {
+            return Err(fail("inputs need room for 18 per byte"));
+        }
+        let mut pulses = Vec::with_capacity(data.len() * 18);
+        encoder.0.bytes(time(at_ns), data, &mut pulses)?;
+        for (i, pulse) in pulses.iter().enumerate() {
+            let Input::InfraredLevel(light) = pulse.input else {
+                unreachable!("the encoder makes light levels");
+            };
+            let input = HsInput {
+                at_ns: ns(pulse.at),
+                kind: INPUT_INFRARED,
+                value: [i32::from(light), 0, 0],
+            };
+            unsafe { inputs.add(i).write(input) };
+        }
+        unsafe { store(count, pulses.len()) }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_ir_encoder_hold(encoder: *mut HsIrEncoder, at_ns: u64) {
+    if let Some(encoder) = unsafe { encoder.as_mut() } {
+        encoder.0.hold(time(at_ns));
     }
-    let n = walker.samples.len().min(cap);
-    for (i, sample) in walker.samples.drain(..n).enumerate() {
-        unsafe { *samples.add(i) = sample };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_ir_encoder_free(encoder: *mut HsIrEncoder) {
+    if !encoder.is_null() {
+        drop(unsafe { Box::from_raw(encoder) });
     }
-    n
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn hs_saved(walker: *mut HsWalker) -> bool {
-    unsafe { walker.as_mut() }.is_some_and(|w| std::mem::take(&mut w.saved))
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_ir_receive(walker: *mut HsWalker, data: *const u8, len: usize) -> i32 {
-    guard(|| {
-        let walker = unsafe { handle(walker)? };
-        let at = walker.machine.now();
-        walker
-            .encoder
-            .bytes(at, unsafe { bytes(data, len)? }, &mut walker.pending)?;
-        Ok(())
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_ir_send(walker: *mut HsWalker, buf: *mut u8, cap: usize) -> usize {
-    let Some(walker) = (unsafe { walker.as_mut() }) else {
-        return 0;
-    };
-    let Some(len) = walker.bursts.front().map(Vec::len) else {
-        return 0;
-    };
-    if len <= cap && !buf.is_null() {
-        let burst = walker.bursts.pop_front().expect("front exists");
-        unsafe { ptr::copy_nonoverlapping(burst.as_ptr(), buf, len) };
-    }
-    len
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_snapshot(walker: *const HsWalker, out: *mut HsBytes) -> i32 {
-    guard(|| {
-        let walker = unsafe { walker.as_ref() }.ok_or(Failure(ERROR, "null handle".into()))?;
-        unsafe { store(out, HsBytes::from(walker.machine.snapshot().encode()?)) }
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_eeprom(walker: *const HsWalker, out: *mut HsBytes) -> i32 {
-    guard(|| {
-        let walker = unsafe { walker.as_ref() }.ok_or(Failure(ERROR, "null handle".into()))?;
-        let mut eeprom = vec![0; Domain::Eeprom.size()];
-        walker.machine.read(Domain::Eeprom, 0, &mut eeprom)?;
-        unsafe { store(out, HsBytes::from(eeprom)) }
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_portable(walker: *const HsWalker, out: *mut HsBytes) -> i32 {
-    guard(|| {
-        let walker = unsafe { walker.as_ref() }.ok_or(Failure(ERROR, "null handle".into()))?;
-        let portable = Portable::capture(&walker.machine).map_err(retail)?;
-        unsafe { store(out, HsBytes::from(portable.encode())) }
-    })
-}
+// The retail walker.
 
 #[repr(C)]
 pub struct HsWalk {
@@ -448,10 +858,9 @@ pub struct HsWalk {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hs_walk(walker: *const HsWalker, out: *mut HsWalk) -> i32 {
+pub unsafe extern "C" fn hs_walk(machine: *const HsMachine, out: *mut HsWalk) -> i32 {
     guard(|| {
-        let walker = unsafe { walker.as_ref() }.ok_or(Failure(ERROR, "null handle".into()))?;
-        let w = hs_retail::walk(&walker.machine).map_err(retail)?;
+        let w = hs_retail::walk(&unsafe { shared(machine)? }.0).map_err(retail)?;
         let walk = HsWalk {
             clock: w.clock,
             total_steps: w.total_steps,
@@ -469,42 +878,16 @@ pub unsafe extern "C" fn hs_walk(walker: *const HsWalker, out: *mut HsWalk) -> i
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hs_settle(walker: *mut HsWalker, limit_ms: u32) -> i32 {
-    guard(|| {
-        let walker = unsafe { handle(walker)? };
-        let step = hs_core::Duration::from_millis(100);
-        let end = walker
-            .machine
-            .now()
-            .checked_add(hs_core::Duration::from_millis(limit_ms.into()));
-        let end = end.ok_or(Failure(ERROR, "limit too far".into()))?;
-        loop {
-            match hs_retail::at_rest(&walker.machine) {
-                Ok(()) => return Ok(()),
-                Err(error @ hs_retail::Error::Busy(_)) if walker.machine.now() >= end => {
-                    return Err(retail(error))
-                }
-                Err(hs_retail::Error::Busy(_)) => {
-                    let next = walker
-                        .machine
-                        .now()
-                        .checked_add(step)
-                        .unwrap_or(end)
-                        .min(end);
-                    walker.run(next)?;
-                }
-                Err(error) => return Err(retail(error)),
-            }
-        }
-    })
+pub unsafe extern "C" fn hs_at_rest(machine: *const HsMachine) -> i32 {
+    guard(|| hs_retail::at_rest(&unsafe { shared(machine)? }.0).map_err(retail))
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct HsHourSteps {
     pub hour: u32,
     pub steps: u32,
 }
+
 #[repr(C)]
 pub struct HsCatchUp {
     pub hours: u32,
@@ -514,82 +897,35 @@ pub struct HsCatchUp {
 
 #[no_mangle]
 pub unsafe extern "C" fn hs_catch_up(
-    walker: *mut HsWalker,
+    machine: *mut HsMachine,
     clock: u32,
-    counted: *const HsHourSteps,
+    steps: *const HsHourSteps,
     count: usize,
-    ledger: *mut Ledger,
     out: *mut HsCatchUp,
 ) -> i32 {
     guard(|| {
-        let walker = unsafe { handle(walker)? };
-        let ledger = unsafe { handle(ledger)? };
-        let counted: Vec<HourSteps> = if count == 0 {
-            Vec::new()
-        } else if counted.is_null() {
-            return Err(Failure(ERROR, "null buffer".into()));
-        } else {
-            unsafe { slice::from_raw_parts(counted, count) }
+        let machine = unsafe { handle(machine)? };
+        let steps: Vec<HourSteps> = match (steps.is_null(), count) {
+            (_, 0) => Vec::new(),
+            (true, _) => return Err(fail("null steps")),
+            (false, _) => unsafe { slice::from_raw_parts(steps, count) }
                 .iter()
-                .map(|c| HourSteps {
-                    hour: c.hour,
-                    steps: c.steps,
+                .map(|s| HourSteps {
+                    hour: s.hour,
+                    steps: s.steps,
                 })
-                .collect()
+                .collect(),
         };
-        let r =
-            hs_retail::catch_up(&mut walker.machine, clock, &counted, ledger).map_err(retail)?;
+        let result = hs_retail::catch_up(&mut machine.0, clock, &steps).map_err(retail)?;
         if !out.is_null() {
             unsafe {
                 out.write(HsCatchUp {
-                    hours: r.hours,
-                    days: r.days,
-                    steps: r.steps,
+                    hours: result.hours,
+                    days: result.days,
+                    steps: result.steps,
                 })
             };
         }
         Ok(())
     })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_ledger_new() -> *mut Ledger {
-    Box::into_raw(Box::default())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_ledger_decode(
-    data: *const u8,
-    len: usize,
-    out: *mut *mut Ledger,
-) -> i32 {
-    guard(|| {
-        let ledger = Ledger::decode(unsafe { bytes(data, len)? }).map_err(retail)?;
-        unsafe { store(out, Box::into_raw(Box::new(ledger))) }
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_ledger_encode(ledger: *const Ledger, out: *mut HsBytes) -> i32 {
-    guard(|| {
-        let ledger = unsafe { ledger.as_ref() }.ok_or(Failure(ERROR, "null handle".into()))?;
-        unsafe { store(out, HsBytes::from(ledger.encode())) }
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_ledger_observe(ledger: *mut Ledger, walker: *const HsWalker) -> i32 {
-    guard(|| {
-        let walker = unsafe { walker.as_ref() }.ok_or(Failure(ERROR, "null handle".into()))?;
-        unsafe { handle(ledger)? }
-            .observe(&walker.machine)
-            .map_err(retail)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn hs_ledger_free(ledger: *mut Ledger) {
-    if !ledger.is_null() {
-        drop(unsafe { Box::from_raw(ledger) });
-    }
 }

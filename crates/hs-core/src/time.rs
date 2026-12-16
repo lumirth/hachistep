@@ -255,3 +255,34 @@ fn micros_raw(us: u64) -> u128 {
     let low = (((part << 32) % D) << 32) / D;
     (u128::from(whole) << 64) | u128::from((high << 32) + low)
 }
+
+impl Clock {
+    /// The first edge after `now`: its time and the fraction of a time unit
+    /// past it, in 1/`denominator` units.
+    pub(crate) fn next_after(&self, now: Time) -> Result<(Time, u64), TimeError> {
+        let edges = self.edges_before(Time::from_raw(now.0.saturating_add(1)));
+        self.project(edges + 1)
+    }
+    /// This clock's rate, with its next edge at `next` and `fraction` and
+    /// its last edge, already counted at ordinal 0, one period before.
+    pub(crate) fn ending_before(&self, next: Time, fraction: u64) -> Result<Self, TimeError> {
+        if fraction >= self.denominator {
+            return Err(TimeError::Overflow);
+        }
+        let borrow = fraction < self.remainder;
+        let previous = next
+            .0
+            .checked_sub(self.whole + u128::from(borrow))
+            .ok_or(TimeError::Reversed)?;
+        Ok(Self {
+            at: Time(previous),
+            fraction: if borrow {
+                fraction + self.denominator - self.remainder
+            } else {
+                fraction - self.remainder
+            },
+            ordinal: 0,
+            ..*self
+        })
+    }
+}

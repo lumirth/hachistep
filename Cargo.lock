@@ -176,6 +176,7 @@ version = "0.7.2"
 dependencies = [
  "blip_buf",
  "borsh",
+ "serde_json",
  "sha2",
 ]
 

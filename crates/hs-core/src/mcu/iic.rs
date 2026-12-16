@@ -917,3 +917,48 @@ impl Iic {
         Ok(())
     }
 }
+
+impl Iic {
+    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) -> Result<(), Error> {
+        if self.busy
+            || self.frame.is_some()
+            || self.condition.is_some()
+            || self.command.is_some()
+            || self.hold.is_some()
+            || self.filter_wait.is_some()
+            || self.clock_wait.is_some()
+            || self.monitor_wait.is_some()
+            || self.setup_wait.is_some()
+            || self.eighth_fall.is_some()
+            || self.synchronized_hold
+            || self.selected
+            || self.completed
+            || self.receive_stopped
+            || self.stale_release
+        {
+            return Err(crate::save_state::busy("an IIC2 transfer"));
+        }
+        hidden.seen[2] = self.seen;
+        Ok(())
+    }
+    pub(crate) fn load_state(
+        &mut self,
+        io: &crate::save_state::Io,
+        hidden: &crate::save_state::Hidden,
+    ) {
+        self.control = io.get(0xf078);
+        let status2 = io.get(0xf079);
+        self.reset = status2 & 2 != 0;
+        self.drive = [status2 & 8 != 0, status2 & 0x20 != 0];
+        let mode = io.get(0xf07a);
+        self.mode = mode & 0xc0;
+        self.count = mode & 7;
+        self.enable = io.get(0xf07b);
+        self.status = io.get(0xf07c);
+        self.address = io.get(0xf07d);
+        self.tdr = io.get(0xf07e);
+        self.rdr = io.get(0xf07f);
+        self.seen = hidden.seen[2] & self.status;
+        self.receive_enabled = self.synchronous() && !self.transmit();
+    }
+}

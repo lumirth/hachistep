@@ -12,15 +12,10 @@
 //! RTC must match. The firmware's runtime state may differ
 //! only in its scratch pointer, which it resets before each use, and after
 //! walking in what the motion session leaves behind. Both copies must then
-//! agree an hour later, and the counts again must change nothing.
-//!
-//! Then a walker that has walked today, its counter 37 s behind, is carried as a [`Portable`] into a
-//! freshly booted machine. It must match the original there and two hours
-//! later across midnight, apart from the scratch pointer and up to one RTC
-//! count (1/8192 s) of the new machine's crystal phase. A walk afterwards is
-//! reported for both: their timers sample motion at different phases.
+//! agree an hour later. Catching up again to the same clock with no new steps
+//! must change nothing.
 use hs_core::{Acceleration, Calendar, Domain, Duration, Images, Input, Machine, Time, TimedInput};
-use hs_retail::{at_rest, catch_up, settle, walk, HourSteps, Ledger, Portable};
+use hs_retail::{at_rest, catch_up, walk, Error, HourSteps};
 use std::time::Instant;
 
 const STATE: usize = 0x44;
@@ -39,7 +34,6 @@ fn main() {
         let images = Images::new(&firmware, &std::fs::read(path).expect("eeprom")).unwrap();
         println!("{path}");
         failed |= !check(&images);
-        failed |= !carry(&images);
     }
     if failed {
         std::process::exit(1);
@@ -48,21 +42,22 @@ fn main() {
 
 fn check(images: &Images) -> bool {
     let mut m = Machine::new(images).unwrap();
-    settle(&mut m, &mut (), Duration::seconds(400)).unwrap();
+    rest(&mut m, Duration::seconds(400));
     let since = m.rtc().1;
     set_clock(&mut m, 21 * 3600 + 58 * 60 + 20, since);
     run_for(&mut m, Duration::seconds(3));
-    settle(&mut m, &mut (), Duration::seconds(5)).unwrap();
+    rest(&mut m, Duration::seconds(5));
     let mut ok = true;
     for (behind, walking) in [(0, false), (0, true), (37, false), (37, true)] {
         let mut a = Machine::new(images).unwrap();
-        a.restore(&m.snapshot()).unwrap();
+        a.restore(&m.checkpoint()).unwrap();
         let counter = u32::from_be_bytes(a.ram()[8..12].try_into().unwrap());
         a.edit(Domain::Ram, 8, &(counter - behind).to_be_bytes())
             .unwrap();
         let mut b = Machine::new(images).unwrap();
-        b.restore(&a.snapshot()).unwrap();
+        b.restore(&a.checkpoint()).unwrap();
         let (start, c0) = (a.now(), clock(&a));
+        let held = walk(&b).unwrap().hour_steps;
         let day = c0 - c0 % 86_400;
         let t = |h: u32, mi: u32| f64::from(day + h * 3600 + mi * 60);
         let target = day + 86_400 + 38 * 60 + 20;
@@ -101,9 +96,20 @@ fn check(images: &Images) -> bool {
             });
         }
         let emulated = wall.elapsed();
+        // Give only what b has not seen: its current hour already holds some.
+        let new: Vec<HourSteps> = counted
+            .iter()
+            .map(|c| HourSteps {
+                steps: if c.hour == c0 / 3600 {
+                    c.steps - u32::from(held)
+                } else {
+                    c.steps
+                },
+                ..*c
+            })
+            .collect();
         let wall = Instant::now();
-        let mut ledger = Ledger::default();
-        let result = catch_up(&mut b, target, &counted, &mut ledger).unwrap();
+        let result = catch_up(&mut b, target, &new).unwrap();
         let instant = wall.elapsed();
 
         let mut allowed = [false; STATE];
@@ -117,9 +123,19 @@ fn check(images: &Images) -> bool {
             walk(a).unwrap() == walk(b).unwrap() && eeprom(a) == eeprom(b)
         };
         let matched = at_rest(&a).is_ok() && same(&a, &b) && a.rtc() == b.rtc() && state_ok;
-        let before = b.snapshot().encode().unwrap();
-        let again = catch_up(&mut b, target, &counted, &mut ledger).unwrap();
-        let idempotent = again.steps == 0 && before == b.snapshot().encode().unwrap();
+        let before = b.checkpoint().encode().unwrap();
+        let again = catch_up(&mut b, target, &[]).unwrap();
+        let late = catch_up(
+            &mut b,
+            target + 3600,
+            &[HourSteps {
+                hour: target / 3600 + 2,
+                steps: 1,
+            }],
+        );
+        let idempotent = again.steps == 0
+            && late == Err(Error::Future)
+            && before == b.checkpoint().encode().unwrap();
         run_for(&mut a, Duration::seconds(3700));
         run_for(&mut b, Duration::seconds(3700));
         let later = same(&a, &b);
@@ -135,7 +151,7 @@ fn check(images: &Images) -> bool {
             },
             if pass { "match" } else { "MISMATCH" },
             result,
-            counted.iter().map(|c| c.steps).collect::<Vec<_>>(),
+            new.iter().map(|c| c.steps).collect::<Vec<_>>(),
             emulated.as_secs_f64(),
             instant.as_secs_f64() * 1e6,
             if pass {
@@ -146,105 +162,6 @@ fn check(images: &Images) -> bool {
         );
     }
     ok
-}
-
-fn carry(images: &Images) -> bool {
-    let mut original = Machine::new(images).unwrap();
-    settle(&mut original, &mut (), Duration::seconds(400)).unwrap();
-    let since = original.rtc().1;
-    set_clock(&mut original, 23 * 3600 + 30 * 60, since);
-    // A counter behind the RTC must stay behind it by as much.
-    let counter = u32::from_be_bytes(original.ram()[8..12].try_into().unwrap());
-    original
-        .edit(Domain::Ram, 8, &(counter - 37).to_be_bytes())
-        .unwrap();
-    walk_for(&mut original, 90);
-    settle(&mut original, &mut (), Duration::seconds(300)).unwrap();
-    let encoded = Portable::capture(&original).unwrap().encode();
-    let portable = Portable::decode(&encoded).unwrap();
-    let conditions = original.conditions();
-    let mut carried = portable
-        .restore(&images.flash[..], conditions, &mut ())
-        .unwrap();
-    let mut cold = Machine::new(&original.images()).unwrap();
-    settle(&mut cold, &mut (), Duration::seconds(400)).unwrap();
-
-    let state_same = |a: &Machine, b: &Machine| {
-        (0..STATE).all(|i| SCRATCH_CURSOR.contains(&i) || a.ram()[i] == b.ram()[i])
-    };
-    // The new machine's watch crystal keeps its own phase below one RTC count.
-    let tick = Duration::from_raw(1 << 51);
-    let rtc_same = |a: &Machine, b: &Machine| {
-        let ((ca, sa), (cb, sb)) = (a.rtc(), b.rtc());
-        let gap = sa.raw().abs_diff(sb.raw());
-        ca == cb && gap <= tick.raw()
-    };
-    let same = |a: &Machine, b: &Machine| {
-        walk(a).unwrap() == walk(b).unwrap() && eeprom(a) == eeprom(b) && rtc_same(a, b)
-    };
-    let now = same(&original, &carried) && state_same(&original, &carried);
-    if !now {
-        explain(&original, &carried);
-    }
-    let (o, c) = (walk(&original).unwrap(), walk(&cold).unwrap());
-    for m in [&mut original, &mut carried] {
-        run_for(m, Duration::seconds(7200));
-    }
-    let later = same(&original, &carried) && state_same(&original, &carried);
-    if !later {
-        explain(&original, &carried);
-    }
-    // Timers sample motion at the new machine's own phase, so a walk counts
-    // as another walker would count it.
-    let walked: Vec<u32> = [&mut original, &mut carried]
-        .into_iter()
-        .map(|m| {
-            let before = walk(m).unwrap().total_steps;
-            walk_for(m, 120);
-            settle(m, &mut (), Duration::seconds(300)).unwrap();
-            walk(m).unwrap().total_steps - before
-        })
-        .collect();
-    let pass = now && later;
-    println!(
-        "  carried: {} — {} bytes; today {} steps, this hour {} (a cold boot has {} and {}); \
-         two hours on at {:02x}:{:02x}; a walk then counts {} and {}",
-        if pass { "match" } else { "MISMATCH" },
-        encoded.len(),
-        o.today_steps,
-        o.hour_steps,
-        c.today_steps,
-        c.hour_steps,
-        carried.rtc().0.hours,
-        carried.rtc().0.minutes,
-        walked[0],
-        walked[1],
-    );
-    pass
-}
-
-/// Name what differs between two walkers.
-fn explain(a: &Machine, b: &Machine) {
-    let differ = |x: &[u8], y: &[u8], base: usize| -> Vec<String> {
-        (0..x.len())
-            .filter(|&i| x[i] != y[i])
-            .map(|i| format!("{:04x}", base + i))
-            .collect()
-    };
-    println!(
-        "    walk {:?}\n      vs {:?}",
-        walk(a).unwrap(),
-        walk(b).unwrap()
-    );
-    println!("    rtc {:?} vs {:?}", a.rtc(), b.rtc());
-    println!(
-        "    eeprom differs at {:?}",
-        differ(&eeprom(a), &eeprom(b), 0)
-    );
-    println!(
-        "    state differs at {:?}",
-        differ(&a.ram()[..STATE], &b.ram()[..STATE], 0xf780)
-    );
 }
 
 fn eeprom(m: &Machine) -> Vec<u8> {
@@ -276,6 +193,14 @@ fn set_clock(m: &mut Machine, tod: u32, since: Duration) {
         ..calendar
     };
     m.set_rtc(calendar, since).unwrap();
+}
+/// Run without input until the walker rests.
+fn rest(m: &mut Machine, limit: Duration) {
+    let end = m.now().checked_add(limit).unwrap();
+    while let Err(why) = at_rest(m) {
+        assert!(m.now() < end, "the walker did not rest: {why}");
+        run_for(m, Duration::from_millis(100));
+    }
 }
 fn run_for(m: &mut Machine, d: Duration) {
     let end = m.now().checked_add(d).unwrap();

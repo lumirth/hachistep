@@ -218,3 +218,66 @@ impl Interrupts {
         )
     }
 }
+
+impl Interrupts {
+    pub(super) const SAVE_STATE_SIZE: usize = 32;
+    /// Each criterion's axes, debounce count, output and latch; the
+    /// any-motion history and counters; the alert state.
+    pub(super) fn save_state(&self, b: &mut Vec<u8>) {
+        for t in &self.thresholds {
+            let axes = t
+                .axes
+                .iter()
+                .enumerate()
+                .fold(0, |v, (i, &a)| v | u8::from(a) << i);
+            b.push(axes | u8::from(t.level) << 3 | u8::from(t.latched) << 4);
+            b.extend_from_slice(&t.count.to_le_bytes());
+        }
+        for sample in self.history {
+            for code in sample {
+                b.extend_from_slice(&code.to_le_bytes());
+            }
+        }
+        b.extend_from_slice(&[
+            self.cursor,
+            self.observations,
+            self.divider,
+            self.motion_set,
+            self.motion_clear,
+            u8::from(self.motion_active)
+                | u8::from(self.motion_level) << 1
+                | u8::from(self.motion_latched) << 2
+                | u8::from(self.alert) << 3,
+            self.durations[0],
+            self.durations[1],
+        ]);
+    }
+    pub(super) fn load_state(b: &[u8]) -> Result<Self, crate::Error> {
+        let threshold = |at: usize| Threshold {
+            axes: core::array::from_fn(|i| b[at] & 1 << i != 0),
+            level: b[at] & 8 != 0,
+            latched: b[at] & 16 != 0,
+            count: u16::from_le_bytes([b[at + 1], b[at + 2]]),
+        };
+        let code = |i: usize| i16::from_le_bytes([b[6 + i * 2], b[7 + i * 2]]);
+        let s = Self {
+            thresholds: [threshold(0), threshold(3)],
+            history: core::array::from_fn(|n| core::array::from_fn(|axis| code(n * 3 + axis))),
+            cursor: b[24],
+            observations: b[25],
+            divider: b[26],
+            motion_set: b[27],
+            motion_clear: b[28],
+            motion_active: b[29] & 1 != 0,
+            motion_level: b[29] & 2 != 0,
+            motion_latched: b[29] & 4 != 0,
+            alert: b[29] & 8 != 0,
+            durations: [b[30], b[31]],
+        };
+        crate::state::require(
+            b[0] | b[3] < 32 && b[29] < 16 && s.cursor < 3,
+            "save-state sensor criterion out of range",
+        )?;
+        Ok(s)
+    }
+}

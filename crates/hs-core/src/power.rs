@@ -23,19 +23,19 @@ pub(crate) struct Power {
 impl Power {
     /// Construction starts at an already energized, reset-qualified board.
     /// A zero-volt initial rail instead starts with a discharged capacitor.
-    pub fn new(rail: u16) -> Result<Self, Error> {
+    pub fn new(rail: u16, start: Time) -> Result<Self, Error> {
         let mut p = Self {
             rail,
             capacitor: u64::from(rail) * Q,
-            at: Time::ZERO,
+            at: start,
             drive: None,
             crossing: None,
             dose: 0,
-            dose_at: Time::ZERO,
+            dose_at: start,
             loss: None,
             lost: rail == 0,
         };
-        p.schedule(Time::ZERO)?;
+        p.schedule(start)?;
         Ok(p)
     }
     pub fn mcu(&self) -> bool {

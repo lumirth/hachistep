@@ -508,3 +508,21 @@ impl M95512 {
         }
     }
 }
+
+impl M95512 {
+    /// The array, nonvolatile status bits and write-enable latch, with no
+    /// command or write under way.
+    pub(crate) fn save_state(&self) -> Result<(Box<[u8; EEPROM_SIZE]>, u8, bool), Error> {
+        if self.programming != Programming::None || self.pending_status.is_some() {
+            return Err(crate::save_state::busy("an EEPROM write"));
+        }
+        if self.selected || self.command != Command::Opcode || self.rx_bits != 0 {
+            return Err(crate::save_state::busy("an EEPROM command"));
+        }
+        Ok((self.array.clone(), self.status & PERSISTENT_MASK, self.wel))
+    }
+    pub(crate) fn load_state(&mut self, wel: bool) {
+        self.wel = wel;
+        self.select_high_seen = true;
+    }
+}

@@ -21,8 +21,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args::Options {
         firmware,
         eeprom,
-        load_state,
-        save_state,
+        load_checkpoint,
+        save_checkpoint,
         milliseconds,
         input: inputs,
         out: out_dir,
@@ -50,12 +50,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if bus_trace && !cfg!(feature = "trace") {
         return Err("--bus-trace requires cargo build -p hs-cli --features trace".into());
     }
-    let mut m = if let Some(path) = load_state {
+    let mut m = if let Some(path) = load_checkpoint {
         let mut bytes = Vec::new();
         fs::File::open(path)?
-            .take((hs_core::Snapshot::MAX_ENCODED_SIZE + 1) as u64)
+            .take((hs_core::Checkpoint::MAX_ENCODED_SIZE + 1) as u64)
             .read_to_end(&mut bytes)?;
-        Machine::from_snapshot(&hs_core::Snapshot::decode(&bytes)?)
+        Machine::from_checkpoint(&hs_core::Checkpoint::decode(&bytes)?)
     } else {
         let firmware = fs::read(firmware.ok_or("--firmware is required")?)?;
         let eeprom = fs::read(eeprom.ok_or("--eeprom is required")?)?;
@@ -220,8 +220,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         failure_message.as_deref(),
     );
-    if let Some(path) = save_state {
-        output::write_new(&path, &m.snapshot().encode()?)?;
+    if let Some(path) = save_checkpoint {
+        output::write_new(&path, &m.checkpoint().encode()?)?;
     }
     if let Some(path) = frame {
         output::write_new(&path, &output::frame(&m))?;

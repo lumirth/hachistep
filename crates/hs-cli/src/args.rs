@@ -39,22 +39,22 @@ pub struct LinkOptions {
 pub struct Options {
     #[arg(
         long,
-        required_unless_present = "load_state",
-        conflicts_with = "load_state"
+        required_unless_present = "load_checkpoint",
+        conflicts_with = "load_checkpoint"
     )]
     pub firmware: Option<PathBuf>,
     #[arg(
         long,
-        required_unless_present = "load_state",
-        conflicts_with = "load_state"
+        required_unless_present = "load_checkpoint",
+        conflicts_with = "load_checkpoint"
     )]
     pub eeprom: Option<PathBuf>,
-    /// Restore the full session, including flash and all nonvolatile contents.
+    /// Restore a checkpoint: the full session, including flash and all nonvolatile contents.
     #[arg(long, conflicts_with_all = ["sensor_nv", "status", "supply_mv", "avcc_mv", "battery_drop_mv"])]
-    pub load_state: Option<PathBuf>,
-    /// Write the final state to a new file.
+    pub load_checkpoint: Option<PathBuf>,
+    /// Write a checkpoint of the final state to a new file.
     #[arg(long)]
-    pub save_state: Option<PathBuf>,
+    pub save_checkpoint: Option<PathBuf>,
     /// Exclusive absolute horizon, in milliseconds from device time zero.
     #[arg(long, default_value_t = 1000)]
     pub milliseconds: u64,

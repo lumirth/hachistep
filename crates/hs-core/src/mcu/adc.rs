@@ -261,3 +261,31 @@ impl Adc {
         )
     }
 }
+
+impl Adc {
+    pub(crate) fn save_state(&self) -> Result<(), Error> {
+        if self.next.is_some() || self.control & 0x80 != 0 {
+            return Err(crate::save_state::busy("an A/D conversion"));
+        }
+        if self.settling.is_some()
+            || self.trigger_next.is_some()
+            || self.pipeline.iter().any(|v| *v != self.trigger)
+        {
+            return Err(crate::save_state::busy("A/D converter settling"));
+        }
+        Ok(())
+    }
+    pub(crate) fn load_state(&mut self, io: &crate::save_state::Io) {
+        self.mode = io.get(0xffbe) & 0x7f;
+        self.control = io.get(0xffbf) & 0x40 | 0x3f;
+        self.result = io.word(0xffbc) & !63;
+        self.sample = self.result >> 6;
+    }
+}
+
+impl Adc {
+    /// A loaded converter has been powered all along.
+    pub(crate) fn settle(&mut self) {
+        self.settling = None;
+    }
+}

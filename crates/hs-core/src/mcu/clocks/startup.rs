@@ -104,3 +104,14 @@ impl Startup {
         crate::state::future(self.deadline(), now)
     }
 }
+
+impl Startup {
+    /// Sources a loaded machine needs start already running.
+    pub(crate) fn settle(&mut self) {
+        for source in &mut self.sources {
+            if matches!(source, State::Starting(_)) {
+                *source = State::Ready;
+            }
+        }
+    }
+}

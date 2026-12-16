@@ -466,3 +466,35 @@ impl Aec {
         )
     }
 }
+
+impl Aec {
+    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) {
+        hidden.aec_position = self.pwm_phase;
+        hidden.aec_high = self.pwm_high;
+        hidden.aec_duty = self.duty;
+        hidden.seen[4] = self.seen;
+    }
+    pub(crate) fn load_state(
+        &mut self,
+        io: &crate::save_state::Io,
+        hidden: &crate::save_state::Hidden,
+        now: Time,
+        c: &Clocks,
+    ) {
+        self.period = io.word(0xff8c);
+        self.duty = hidden.aec_duty;
+        self.edges = io.get(0xff92);
+        self.clock = io.get(0xff94);
+        self.status = io.get(0xff95);
+        self.count = [io.get(0xff96), io.get(0xff97)];
+        self.seen = hidden.seen[4] & 0xc0;
+        self.pwm_phase = hidden.aec_position;
+        self.pwm_high = hidden.aec_high;
+        for i in 0..2 {
+            self.last[i] = c.ticks(now, self.tap(i));
+        }
+        self.pwm_last = c.ticks(now, self.pwm_tap());
+        self.requests = 0;
+        self.at = now;
+    }
+}

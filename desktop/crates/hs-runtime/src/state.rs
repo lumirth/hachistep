@@ -1,7 +1,7 @@
 use crate::{motion::Motion, optical::Link, storage, Id, Worker};
 use anyhow::{ensure, Context, Result};
 use borsh::{BorshDeserialize, BorshSerialize};
-use hs_core::{Machine, Snapshot};
+use hs_core::{Checkpoint, Machine};
 use std::path::{Path, PathBuf};
 
 pub fn slot_path(eeprom: &Path, slot: u8) -> PathBuf {
@@ -44,7 +44,7 @@ pub(crate) struct SavedSession {
 
 pub(crate) struct PendingSession {
     pub firmware: [u8; 32],
-    pub snapshot: Snapshot,
+    pub checkpoint: Checkpoint,
     pub motion: Motion,
     pub next_motion: hs_core::Time,
     pub reset_release: Option<hs_core::Time>,
@@ -54,7 +54,7 @@ impl PendingSession {
     pub(crate) fn encode(self) -> Result<SavedSession> {
         Ok(SavedSession {
             firmware: self.firmware,
-            machine: self.snapshot.encode()?,
+            machine: self.checkpoint.encode()?,
             motion: self.motion,
             next_motion: self.next_motion,
             reset_release: self.reset_release,
@@ -81,7 +81,7 @@ impl Capture {
             ensure!(link.sender < 2, "Invalid optical sender");
         }
         for session in &capture.sessions {
-            Snapshot::decode(&session.machine)?;
+            Checkpoint::decode(&session.machine)?;
             ensure!(session.motion.valid(), "Invalid walking cadence");
         }
         Ok(capture)
@@ -92,7 +92,7 @@ impl SavedSession {
     fn decode(self) -> Result<PendingSession> {
         Ok(PendingSession {
             firmware: self.firmware,
-            snapshot: Snapshot::decode(&self.machine)?,
+            checkpoint: Checkpoint::decode(&self.machine)?,
             motion: self.motion,
             next_motion: self.next_motion,
             reset_release: self.reset_release,
@@ -166,7 +166,7 @@ impl Worker {
                 "Save state belongs to different firmware"
             );
             if let Some(link) = &capture.link {
-                let machine = Machine::from_snapshot(&saved.snapshot);
+                let machine = Machine::from_checkpoint(&saved.checkpoint);
                 ensure!(
                     Some(machine.now().raw())
                         == link.origins[side].raw().checked_add(link.elapsed.raw()),

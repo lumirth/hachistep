@@ -74,11 +74,39 @@ before passing the remaining inputs again.
 
 ## Save and resume
 
-```rust
-use hs_core::Snapshot;
+A save state keeps a walker as its chips define it, in the format
+[save-state.md](save-state.md) specifies, so any hachistep version or another
+emulator can load it:
 
-fs::write("session.state", machine.snapshot().encode()?)?;
-let saved = Snapshot::decode(&fs::read("session.state")?)?;
+```rust
+use hs_core::SaveOptions;
+
+let (result, state) = machine.run_to_save_state(deadline, &inputs, &mut out, &SaveOptions::default())?;
+if let Some(state) = state {
+    fs::write("walker.pwstate", state)?;
+}
+let machine = Machine::from_save_state(&fs::read("walker.pwstate")?, None)?;
+```
+
+A save state holds nothing in progress, so `machine.save_state(&options)` refuses
+with `Error::Busy` while a bus access, transfer, conversion or nonvolatile write is
+under way. `run_to_save_state` runs on to the next instant capture succeeds,
+usually within microseconds, and is the same run `run_until` would make. Its
+result says how many inputs it consumed. The flash is included by default;
+`SaveOptions { flash: false, .. }` leaves it out, for sharing a state without the
+firmware, when the firmware hasn't reprogrammed it. Loading such a state needs
+the firmware: `from_save_state(bytes, Some(firmware))`. `SaveStateInfo::inspect`
+reads a state's firmware hash, whether it holds the flash, and its capture time
+without loading it. A loaded machine starts at one second, so schedule inputs from
+`machine.now()`, and apply the frontend's live inputs as it resumes.
+
+A checkpoint is hachistep's whole internal state:
+
+```rust
+use hs_core::Checkpoint;
+
+fs::write("session.state", machine.checkpoint().encode()?)?;
+let saved = Checkpoint::decode(&fs::read("session.state")?)?;
 machine.restore(&saved)?;
 ```
 
@@ -86,16 +114,16 @@ Keep the matching core revision with saved sessions. Also retain your input curs
 and discard queued audio when restoring, so the application resumes at the same
 point as the device. Recreate the audio renderer after restoration.
 
-A snapshot holds the whole board, including work in progress such as an EEPROM
-page partway through programming, so it resumes exactly. It belongs to the core
-revision that made it.
+A checkpoint holds the whole board, including work in progress such as an EEPROM
+page partway through programming, so it resumes exactly at any instant. It belongs
+to the core revision that made it, which suits undo and rewind rather than files a
+user keeps.
 
 `machine.images()` returns what survives removing the battery: the flash, EEPROM,
 EEPROM status bits and sensor calibration. `Machine::new` boots a walker from them,
 as inserting a battery would. The RAM and the RTC are lost, along with anything the
 firmware keeps only there. The other fields differ from `Images::new` defaults only
-after the firmware reprograms them. To carry the RAM and clock of a retail walker
-across core revisions, use `hs_retail::Portable` (see below).
+after the firmware reprograms them. A save state carries the RAM and clock as well.
 
 ## Inspect and change the device
 
@@ -160,30 +188,24 @@ choices can use hs-core alone.
 
 `walk(&machine)` reads the steps, watts, days, clock and seven-day history.
 
-`catch_up(&mut machine, clock, counted, &mut ledger)` brings a resting walker to
-`clock` at once, as the firmware would have counted the time between: hour and day
-rollovers, saves, diary entries, history, watts and the RTC. `counted` holds hourly
-step totals from another counter such as a phone, keyed by hour of the walker's
-clock. The `Ledger` records what the walker already holds for each hour, so steps
-are added once: repeating a catch-up with the same totals changes nothing, a larger
-late total adds only the difference, and steps the walker counted itself are not
-added twice. Call `ledger.observe(&machine)` after foreground runs and keep
-`ledger.encode()` beside the save. Totals older than seven days are dropped.
+`catch_up(&mut machine, clock, steps)` brings a resting walker to `clock` at once,
+as the firmware would have counted the time between: hour and day rollovers, saves,
+diary entries, history, watts and the RTC. `steps` holds hourly step counts from
+another counter such as a phone, keyed by hour of the walker's clock: steps the
+walker hasn't seen, which it adds to its totals. A frontend keeps what it has
+already delivered, so calling again with the same entries adds them again. Steps
+for hours the walker has already finished count toward its current hour, an hour
+after `clock` is refused, and an unregistered walker counts none.
 
 A walker is at rest when its screen is off, it isn't sampling motion and nothing is
-pending, which is where it spends nearly all of its life. `catch_up` and `Portable`
-refuse a busy walker with `Error::Busy`; `settle` runs it without input until it
-rests.
-
-`Portable::capture(&machine)` keeps the state the firmware holds in RAM and the RTC,
-which `images()` loses, in a form any hachistep version reads. `restore` boots the
-firmware and puts it back, so today's steps and the clock survive an update.
+pending, which is where it spends nearly all of its life. `catch_up` refuses a busy
+walker with `Error::Busy`; run it on and try again.
 
 ## Use hachistep from other languages
 
 `crates/hs-ffi` builds `libhachistep` with the C interface in
 `crates/hs-ffi/include/hachistep.h`: walkers, input, display, audio, infrared bytes,
-snapshots, portable walkers and catch-up. `crates/hs-ffi/examples/walker.c` uses
+save states, checkpoints and catch-up. `crates/hs-ffi/examples/walker.c` uses
 each of them.
 
 Run `cargo doc -p hs-core --no-deps --open` for the API reference, including event

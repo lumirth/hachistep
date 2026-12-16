@@ -156,9 +156,77 @@ impl SavedCpu {
             }) {
                 Err(Stop::Request(_)) | Err(Stop::Sample) => {}
                 Err(Stop::Core(_)) if faulted => {}
-                _ => return Err(Error::Snapshot("saved CPU progress is not unfinished work")),
+                _ => return Err(Error::State("saved CPU progress is not unfinished work")),
             }
         }
         Ok(cpu)
+    }
+}
+
+impl Cpu {
+    pub(crate) const SAVE_STATE_SIZE: usize = 42;
+    /// Registers, then interrupt deferral and the retained next fetch;
+    /// `mode` fills byte 35.
+    /// An instruction begun without an access yet is saved from its origin.
+    pub(crate) fn save_state(&self, mode: u8) -> Result<[u8; Self::SAVE_STATE_SIZE], Error> {
+        if !self.between_instructions() || self.accepted_vector.is_some() {
+            return Err(crate::save_state::busy("an instruction"));
+        }
+        let mut origin;
+        let cpu = if matches!(self.state, State::Busy(_)) {
+            origin = self.clone();
+            origin.suspend();
+            &origin
+        } else {
+            self
+        };
+        cpu.write_state(mode)
+    }
+    fn write_state(&self, mode: u8) -> Result<[u8; Self::SAVE_STATE_SIZE], Error> {
+        let mut b = [0; Self::SAVE_STATE_SIZE];
+        for (i, er) in self.registers.er.iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&er.to_le_bytes());
+        }
+        b[32..34].copy_from_slice(&self.registers.pc.to_le_bytes());
+        b[34] = self.registers.ccr;
+        b[35] = mode;
+        b[36] = self.interrupt_delay;
+        if let Some((address, word)) = self.prefetch.get() {
+            b[37] = 1;
+            b[38..40].copy_from_slice(&address.to_le_bytes());
+            b[40..42].copy_from_slice(&word.to_le_bytes());
+        }
+        Ok(b)
+    }
+    pub(crate) fn load_state(b: &[u8], sleeping: bool) -> Result<Self, Error> {
+        let registers = Registers {
+            er: core::array::from_fn(|i| {
+                u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().expect("sized"))
+            }),
+            pc: u16::from_le_bytes([b[32], b[33]]),
+            ccr: b[34],
+        };
+        let prefetch = match b[37] {
+            0 => None,
+            1 => Some((
+                u16::from_le_bytes([b[38], b[39]]),
+                u16::from_le_bytes([b[40], b[41]]),
+            )),
+            _ => return Err(Error::State("save-state flag is neither 0 nor 1")),
+        };
+        SavedCpu {
+            registers,
+            prefetch,
+            interrupt_deferral: b[36],
+            instruction_address: registers.pc,
+            exception_notification: None,
+            progress: if sleeping {
+                Progress::Sleeping
+            } else {
+                Progress::InstructionBoundary
+            },
+            completed: Vec::new(),
+        }
+        .restore(false)
     }
 }

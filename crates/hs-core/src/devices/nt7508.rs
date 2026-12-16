@@ -431,3 +431,98 @@ impl Nt7508 {
         crate::state::future(self.ready, now)
     }
 }
+
+impl Nt7508 {
+    pub(crate) const SAVE_STATE_SIZE: usize = 4389;
+    pub(crate) fn save_state(&self) -> Result<Vec<u8>, Error> {
+        if self.bits != 0 || self.pending.is_some() {
+            return Err(crate::save_state::busy("an LCD command"));
+        }
+        if self.ready.is_some() {
+            return Err(crate::save_state::busy("LCD power-up"));
+        }
+        let mut b = Vec::with_capacity(Self::SAVE_STATE_SIZE);
+        b.extend_from_slice(&self.ram);
+        b.extend_from_slice(&self.icons);
+        b.push(self.page);
+        b.extend_from_slice(&self.column_byte.to_le_bytes());
+        b.push(self.start_line);
+        for flag in [
+            self.icon_enabled,
+            self.display_on,
+            self.entire_on,
+            self.reverse,
+            self.segment_reverse,
+            self.common_reverse,
+            self.power_save,
+        ] {
+            b.push(u8::from(flag));
+        }
+        b.extend_from_slice(&[
+            self.contrast,
+            self.initial_com,
+            self.duty,
+            self.inversion_lines,
+            self.regulator,
+            self.power_control,
+            self.booster,
+            self.bias,
+            self.gray_mode,
+        ]);
+        b.extend_from_slice(&self.palette);
+        b.extend_from_slice(&[
+            self.temperature_slope,
+            self.oscillator_control,
+            self.oscillator_frequency,
+            self.contrast_trim,
+            self.otp_control,
+            u8::from(self.oscillator_enabled),
+            u8::from(self.saved_column.is_some()),
+        ]);
+        b.extend_from_slice(&self.saved_column.unwrap_or(0).to_le_bytes());
+        debug_assert_eq!(b.len(), Self::SAVE_STATE_SIZE);
+        Ok(b)
+    }
+    /// Settings take effect as at the end of their commands; the scan starts
+    /// at its first line.
+    pub(crate) fn load_state(&mut self, b: &[u8], now: Time) -> Result<(), Error> {
+        let flag = |i: usize| match b[i] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::State("save-state flag is neither 0 nor 1")),
+        };
+        self.ram.copy_from_slice(&b[..4096]);
+        self.icons.copy_from_slice(&b[4096..4352]);
+        self.page = b[4352];
+        self.column_byte = u16::from_le_bytes([b[4353], b[4354]]);
+        self.start_line = b[4355];
+        self.icon_enabled = flag(4356)?;
+        self.display_on = flag(4357)?;
+        self.entire_on = flag(4358)?;
+        self.reverse = flag(4359)?;
+        self.segment_reverse = flag(4360)?;
+        self.common_reverse = flag(4361)?;
+        self.power_save = flag(4362)?;
+        self.contrast = b[4363];
+        self.initial_com = b[4364];
+        self.duty = b[4365];
+        self.inversion_lines = b[4366];
+        self.regulator = b[4367];
+        self.power_control = b[4368];
+        self.booster = b[4369];
+        self.bias = b[4370];
+        self.gray_mode = b[4371];
+        self.palette.copy_from_slice(&b[4372..4380]);
+        self.temperature_slope = b[4380];
+        self.oscillator_control = b[4381];
+        self.oscillator_frequency = b[4382];
+        self.contrast_trim = b[4383];
+        self.otp_control = b[4384];
+        self.oscillator_enabled = flag(4385)?;
+        self.saved_column = flag(4386)?.then(|| u16::from_le_bytes([b[4387], b[4388]]));
+        self.cold = false;
+        self.ready = None;
+        self.validate(now)?;
+        self.update_clock(now, false)
+    }
+}

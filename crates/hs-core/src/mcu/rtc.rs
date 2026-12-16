@@ -2,7 +2,11 @@
 //! separately from the second rollover. The busy interval lasts 62.5 ms at
 //! the selected phase in docs/hardware.md#reconfiguration-and-infrared.
 use super::clocks::{Clocks, Tap};
-use crate::{error::Error, time::Time};
+use crate::{
+    error::Error,
+    save_state::{Hidden, Io},
+    time::Time,
+};
 /// The RTC's calendar registers: packed BCD seconds (RSECDR), minutes
 /// (RMINDR) and hours (RHRDR) without their busy bits, the day of week
 /// (RWKDR, 0 to 6 from Sunday) and RTCCR1's PM flag for 12-hour mode. Fields
@@ -313,5 +317,29 @@ impl Rtc {
                 && self.last.checked_add(8192).is_some(),
             "invalid RTC progress",
         )
+    }
+}
+
+impl Rtc {
+    pub(crate) fn save_state(&self, hidden: &mut Hidden) {
+        hidden.rtc_phase = self.phase;
+    }
+    pub(crate) fn load_state(&mut self, io: &Io, hidden: &Hidden, now: Time, clocks: &Clocks) {
+        self.source = io.get(0xf06f) & 0x7f;
+        self.flags = io.get(0xf067);
+        self.control1 = io.get(0xf06c) & 0xf8;
+        self.control2 = io.get(0xf06d);
+        let calendar = self.source & 8 != 0;
+        for (i, mask) in [0x7f, 0x7f, 0x3f, 7].into_iter().enumerate() {
+            let value = io.get(0xf068 + i as u16);
+            self.data[i] = if calendar || i > 0 {
+                value & mask
+            } else {
+                value
+            };
+        }
+        self.phase = hidden.rtc_phase;
+        self.pending = (calendar && self.phase >= BUSY_TICKS).then(|| self.next_calendar());
+        self.last = clocks.ticks(now, self.tap());
     }
 }

@@ -6,7 +6,7 @@ pub(crate) fn require(valid: bool, reason: &'static str) -> Result<(), Error> {
     if valid {
         Ok(())
     } else {
-        Err(Error::Snapshot(reason))
+        Err(Error::State(reason))
     }
 }
 pub(crate) fn future(at: Option<Time>, now: Time) -> Result<(), Error> {

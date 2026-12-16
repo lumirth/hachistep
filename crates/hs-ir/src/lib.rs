@@ -56,6 +56,13 @@ impl Decoder {
                 let cell = (at.raw() - start.raw() + BIT.raw() / 2) / BIT.raw();
                 if cell < 10 {
                     *pulses |= 1 << cell;
+                } else {
+                    // A start bit at the frame's end, as with bytes sent back
+                    // to back, begins the next frame even when rounding puts
+                    // it a moment early; a receiver resynchronizes on it.
+                    let end = Time::from_raw(start.raw() + BIT.raw() * 10);
+                    self.settle(end)?;
+                    self.frame = Some((at, 1));
                 }
             }
         }

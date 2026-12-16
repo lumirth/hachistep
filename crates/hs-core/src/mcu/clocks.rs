@@ -873,3 +873,59 @@ impl Clocks {
         Ok(())
     }
 }
+
+impl Clocks {
+    /// Prescaler S and W counts, and the watch clock's cycles since its last
+    /// φw/4 edge.
+    pub(crate) fn save_state(&self, now: Time, hidden: &mut crate::save_state::Hidden) {
+        let watch = self.raw_ticks(now, Source::Watch);
+        hidden.prescaler_s = self
+            .prescaler_s
+            .position(self.raw_ticks(now, Source::System));
+        hidden.prescaler_w = self.prescaler_w.position(watch / 4);
+        hidden.watch_phase = (watch % 4) as u8;
+        let domains = [&self.oscillator, &self.watch_crystal, &self.on_chip];
+        for (phase, domain) in hidden.phases.iter_mut().zip(domains) {
+            *phase = match domain.running.then(|| domain.clock.next_after(now)) {
+                Some(Ok((next, fraction))) => crate::save_state::Phase {
+                    ahead: (next.raw() - now.raw()) as u64,
+                    fraction,
+                },
+                _ => crate::save_state::Phase::default(),
+            };
+        }
+    }
+    /// For a machine at its first instant, before anything counts.
+    pub(crate) fn load_state(
+        &mut self,
+        now: Time,
+        hidden: &crate::save_state::Hidden,
+    ) -> Result<(), Error> {
+        let domains = [
+            &mut self.oscillator,
+            &mut self.watch_crystal,
+            &mut self.on_chip,
+        ];
+        for (phase, domain) in hidden.phases.iter().zip(domains) {
+            if phase.ahead == 0 {
+                continue;
+            }
+            let next = Time::from_raw(now.raw() + u128::from(phase.ahead));
+            // Rounded edges fall a whole period or one unit more apart.
+            crate::state::require(
+                u128::from(phase.ahead) <= domain.clock.whole + 1,
+                "save-state oscillator phase exceeds its period",
+            )?;
+            domain.clock = domain.clock.ending_before(next, phase.fraction)?;
+        }
+        self.watch = Self::divided(&self.watch_crystal, now, 1, 0)?;
+        self.watch.clock.ordinal += u64::from(hidden.watch_phase);
+        self.revision = Revision(fresh_revision());
+        let s = self.raw_ticks(now, Source::System);
+        let w = self.raw_ticks(now, Source::Watch) / 4;
+        self.prescaler_s.place(s, hidden.prescaler_s);
+        self.prescaler_w.place(w, hidden.prescaler_w);
+        self.revision = Revision(fresh_revision());
+        Ok(())
+    }
+}

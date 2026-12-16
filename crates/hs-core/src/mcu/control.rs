@@ -263,3 +263,40 @@ impl Control {
         )
     }
 }
+
+impl Control {
+    pub(crate) fn save_state(&self) -> Result<(), Error> {
+        if self.stabilizing_from.is_some() {
+            return Err(crate::save_state::busy("oscillator stabilization"));
+        }
+        if self.boundary_pending() || self.nmi_pending {
+            return Err(crate::save_state::busy("interrupt detection"));
+        }
+        Ok(())
+    }
+    /// Interrupt pins start at `irq_levels`, so loading detects no edge.
+    pub(crate) fn load_state(
+        &mut self,
+        io: &crate::save_state::Io,
+        mode: Mode,
+        irq_levels: [Option<bool>; 2],
+    ) {
+        self.sys1 = io.get(0xfff0);
+        self.sys2 = io.get(0xfff1) | 0xe0;
+        self.iegr = io.get(0xfff2) & 0xa3;
+        self.ien1 = io.get(0xfff3) & 0x87;
+        self.ien2 = io.get(0xfff4) & 0x45;
+        self.osc = io.get(0xfff5) & 0xe2;
+        self.irr1 = io.get(0xfff6) & 7;
+        self.irr2 = io.get(0xfff7) & 0x45;
+        self.gate1 = io.get(0xfffa) & 0x57;
+        self.gate2 = io.get(0xfffb) & 0x7e;
+        self.mode = mode;
+        self.feedback_cut = self.osc & 0x40 != 0
+            && matches!(
+                mode,
+                Mode::Watch | Mode::Standby | Mode::Subactive | Mode::Subsleep
+            );
+        self.irq_levels = irq_levels;
+    }
+}

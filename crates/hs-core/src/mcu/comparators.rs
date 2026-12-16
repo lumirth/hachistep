@@ -284,3 +284,56 @@ impl Comparators {
         )
     }
 }
+
+impl Comparators {
+    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) {
+        hidden.comparators = self.channels.iter().enumerate().fold(0, |v, (i, c)| {
+            v | u8::from(c.armed) << i
+                | u8::from(c.baseline) << (i + 2)
+                | u8::from(c.seen) << (i + 4)
+        });
+    }
+    /// Each comparison starts settled at its result; the board's analog
+    /// levels then re-evaluate it.
+    pub(crate) fn load_state(
+        &mut self,
+        io: &crate::save_state::Io,
+        hidden: &crate::save_state::Hidden,
+        now: Time,
+    ) {
+        let data = io.get(0xf0de);
+        for (i, c) in self.channels.iter_mut().enumerate() {
+            let result = data & (1 << i) != 0;
+            let flag = data & (0x10 << i) != 0;
+            *c = Channel {
+                control: io.get(0xf0dc + i as u16),
+                result,
+                baseline: hidden.comparators & (4 << i) != 0,
+                armed: hidden.comparators & (1 << i) != 0,
+                flag,
+                seen: hidden.comparators & (0x10 << i) != 0,
+                target: result,
+                settling: false,
+                due: None,
+                event_at: None,
+                flag_before_event: flag,
+            };
+        }
+        self.synchronized_at = now;
+    }
+    pub(crate) fn settling(&self) -> bool {
+        self.channels.iter().any(|c| c.due.is_some())
+    }
+}
+
+impl Comparators {
+    /// Comparisons a load started finish at once, without raising flags.
+    pub(crate) fn settle(&mut self) {
+        for c in &mut self.channels {
+            if c.due.take().is_some() {
+                c.settling = false;
+                c.result = c.target;
+            }
+        }
+    }
+}

@@ -77,3 +77,14 @@ impl Filter {
         Ok(())
     }
 }
+
+impl Filter {
+    /// A full window of `codes`, as after steady input.
+    pub(super) fn settle(&mut self, codes: [i16; 3]) {
+        for (axis, code) in codes.into_iter().enumerate() {
+            for _ in 0..self.window() {
+                self.push(axis, code);
+            }
+        }
+    }
+}

@@ -799,3 +799,93 @@ impl Bma150 {
         future(self.deadline(), now)
     }
 }
+
+impl Bma150 {
+    pub(crate) const SAVE_STATE_SIZE: usize = 92 + interrupts::Interrupts::SAVE_STATE_SIZE;
+    pub(crate) fn save_state(&self) -> Result<Vec<u8>, Error> {
+        if self.nv_operation.is_some() || self.image_deadline.is_some() {
+            return Err(crate::save_state::busy("a sensor calibration write"));
+        }
+        if self.selected
+            || self.serial != Serial::Address
+            || self.rx_bits != 0
+            || self.tx.is_some()
+            || self.turnaround
+            || self.i2c != i2c::State::default()
+        {
+            return Err(crate::save_state::busy("a sensor command"));
+        }
+        if self.wake_deadline.is_some()
+            || self.serial_ready.is_some()
+            || self.unpowered_since.is_some()
+            || self.test_phases.is_some()
+        {
+            return Err(crate::save_state::busy("sensor start-up"));
+        }
+        if self.automatic()
+            || self.pause_deadline.is_some()
+            || self.quiet_deadline.is_some()
+            || self.irq_hold.is_some()
+        {
+            return Err(crate::save_state::busy("a sensor interrupt"));
+        }
+        let mut b = Vec::with_capacity(Self::SAVE_STATE_SIZE);
+        b.extend_from_slice(&self.registers);
+        b.extend_from_slice(&self.nonvolatile);
+        b.push(u8::from(self.asleep));
+        b.push(u8::from(self.data_ready));
+        for axis in 0..3 {
+            match self.shadows[axis] {
+                Some([lsb, msb]) => b.extend_from_slice(&[1, lsb, msb]),
+                None => b.extend_from_slice(&[0, 0, self.last_msb[axis]]),
+            }
+        }
+        self.interrupts.save_state(&mut b);
+        debug_assert_eq!(b.len(), Self::SAVE_STATE_SIZE);
+        Ok(b)
+    }
+    /// The filter and analog response start settled at `input`, and a
+    /// waking sensor's conversion cycle starts at its temperature phase.
+    pub(crate) fn load_state(
+        b: &[u8],
+        input: Acceleration,
+        temperature_millicelsius: i32,
+        now: Time,
+    ) -> Result<Self, Error> {
+        let flag = |i: usize| match b[i] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::State("save-state flag is neither 0 nor 1")),
+        };
+        let mut s = Self::from_nonvolatile(now, &b[COUNT..COUNT + 0x13])?;
+        s.registers.copy_from_slice(&b[..COUNT]);
+        s.asleep = flag(COUNT + 0x13)?;
+        s.data_ready = flag(COUNT + 0x14)?;
+        for axis in 0..3 {
+            let at = COUNT + 0x15 + axis * 3;
+            s.shadows[axis] = flag(at)?.then_some([b[at + 1], b[at + 2]]);
+            s.last_msb[axis] = b[at + 2];
+        }
+        s.set_temperature(temperature_millicelsius);
+        s.input = input;
+        let inputs = [input.x, input.y, input.z];
+        s.analog = core::array::from_fn(|axis| analog::Axis::new(now, inputs[axis]));
+        s.filter = filter::Filter::new(s.registers[0x14] & 7);
+        s.interrupts = interrupts::Interrupts::load_state(&b[92..])?;
+        s.wake_deadline = None;
+        s.sample_clock = Clock::new(now, 12000, 1)?;
+        let range = s.range_g();
+        let codes = core::array::from_fn(|axis| {
+            if s.registers[0x0a] & 8 != 0 {
+                return 0;
+            }
+            let offset = (i64::from(s.registers[0x1a + axis]) << 2)
+                | i64::from(s.registers[0x16 + axis] >> 6);
+            let acceleration = i64::from(inputs[axis]) + (offset - 512) * 31_250;
+            ((acceleration * 512) / (range * 1_000_000)).clamp(-512, 511) as i16
+        });
+        s.filter.settle(codes);
+        s.filtered = codes;
+        Ok(s)
+    }
+}

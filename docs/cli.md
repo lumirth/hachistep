@@ -21,7 +21,7 @@ mkdir -p out
 
 This advances the device to ten seconds. `--milliseconds` is an absolute endpoint,
 which also matters when resuming a capture later. `--out` saves the final screen,
-persistent images, `state.bin`, and `report.json`. The report records the reached
+persistent images, `checkpoint.bin`, and `report.json`. The report records the reached
 time, execution counters, input identities, and any fault.
 
 Create the parent directory first and choose new paths for output files and
@@ -94,20 +94,20 @@ fit. CPU bus accesses also need a [trace build](build.md#trace-bus-accesses) and
 
 ## Continue a saved session
 
-Every `--out` capture contains `state.bin`. Resume the first example and advance to
+Every `--out` capture contains `checkpoint.bin`. Resume the first example and advance to
 twenty seconds:
 
 ```sh
-./target/release/hachistep run --load-state out/session/state.bin \
+./target/release/hachistep run --load-checkpoint out/session/checkpoint.bin \
   --milliseconds 20000 --out out/continued
 ```
 
 The device resumes at ten seconds and runs to twenty. You can supply the same input
-CSV again; the CLI skips records before the restored time. The state includes the
+CSV again; the CLI skips records before the restored time. The checkpoint includes the
 device's images and initial conditions, and needs the matching hachistep revision.
 
-`--save-state NEW_FILE` saves a state without requesting the whole output directory.
-A state preserves work in progress, such as a partly completed EEPROM write.
+`--save-checkpoint NEW_FILE` saves a checkpoint without requesting the whole output directory.
+A checkpoint preserves work in progress, such as a partly completed EEPROM write.
 Loading exported EEPROM and firmware images starts a fresh device using those bytes.
 
 ## Connect two devices
@@ -144,8 +144,8 @@ Look under `out/link/peer/` for the second device's captures.
 value with `--status` when starting a new session from exported persistent images.
 Store private images in ignored `inputs/` or pass paths directly.
 
-Without `--continue`, a run ends at the first stop; `--save-state` then captures
-the device there, and `--load-state` resumes it. The report lists stops with their
+Without `--continue`, a run ends at the first stop; `--save-checkpoint` then captures
+the device there, and `--load-checkpoint` resumes it. The report lists stops with their
 times. Reports preserve exact time as raw unsigned 64.64 seconds. The microsecond
 display truncates that value. Before editing memory, see
 [how edits interact](api.md#inspect-and-change-the-device) with instructions and

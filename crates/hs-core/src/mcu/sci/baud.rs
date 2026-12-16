@@ -222,3 +222,17 @@ impl Baud {
         )
     }
 }
+
+impl Baud {
+    /// Counts left to the basic clock's next half, its level, and the halves
+    /// counted, after synchronization.
+    pub(super) fn position(&self) -> (u16, bool, u64) {
+        (self.remaining, self.high, self.half)
+    }
+    pub(super) fn set_position(&mut self, remaining: u16, high: bool, half: u64, now: Time) {
+        self.last = now;
+        self.remaining = remaining;
+        self.high = high;
+        self.half = half;
+    }
+}

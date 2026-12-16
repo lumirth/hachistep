@@ -17,6 +17,7 @@ mod devices;
 mod error;
 mod mcu;
 mod power;
+mod save_state;
 mod signals;
 mod state;
 mod time;
@@ -33,7 +34,8 @@ pub use time::{Duration, Time, TimeError};
 
 mod machine;
 pub use machine::{
-    Conditions, Debugger, Images, Machine, RunResult, Snapshot, StopReason, Stops, Watch,
+    Checkpoint, Conditions, Debugger, Images, Machine, RunResult, SaveOptions, SaveStateInfo,
+    StopReason, Stops, WallClock, Watch,
 };
 pub use mcu::rtc::Calendar;
 

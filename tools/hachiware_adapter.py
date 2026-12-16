@@ -122,7 +122,7 @@ def session_export(output: Path, report: dict) -> None:
         "end_raw": report["time_raw"],
         "requested_raw": report["requested_time_raw"],
         "observations": fields,
-        "artifacts": {**{field: f"{field}.bin" for field in STORAGE}, "state": "state.bin"},
+        "artifacts": {**{field: f"{field}.bin" for field in STORAGE}, "state": "checkpoint.bin"},
         "counters": {key: report[key] for key in ("interrupt_entries", "nv_commits", "ir_events", "buzzer_events")},
         "history": {"path": "events.txt", "complete": report["trace_complete"],
                     "records": report["trace_records"]},
@@ -166,7 +166,7 @@ def main() -> int:
     if args.milliseconds < 0 or (not args.session and args.milliseconds == 0):
         parser.error("--milliseconds must be positive, or zero for session inspection")
     if args.load_state:
-        initial = ["--load-state", str(args.load_state.resolve())]
+        initial = ["--load-checkpoint", str(args.load_state.resolve())]
     elif args.firmware and args.eeprom:
         initial = ["--firmware", str(args.firmware.resolve()), "--eeprom", str(args.eeprom.resolve()),
                    "--battery-drop-mv", str(CONDITIONS["battery_sense_drop_mv"])]

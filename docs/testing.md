@@ -61,6 +61,22 @@ compares individual workload speeds with PocketWalker. Keep the whole table when
 reporting a result, so a gain in one workload doesn't hide a cost in another. The
 behavioral result stays beside each speed. Every command needs a new output directory.
 
+## Check save states
+
+`save_state_check` captures save states through each hachiware guest, loads them
+and runs both walkers on with the same inputs; RAM, EEPROM, display, registers and
+event timing must match, and capturing the loaded walker must give the same bytes.
+Build the fixtures with `python3 build.py out/fixtures` in hachiware, then:
+
+```sh
+cargo run --release -p hs-core --example save_state_check -- ../hachiware/out/fixtures
+cargo run --release -p hs-core --example save_state_check -- firmware.bin save.bin
+```
+
+The second form does the same through a retail session with menus and a walk.
+Guests that hold a test fixture, or keep a peripheral busy to their end, are
+counted as refused rather than checked.
+
 ## Check retail catch-up, infrared bytes and the C interface
 
 These run the retail firmware from your own images:
@@ -73,6 +89,7 @@ cc -std=c11 -I crates/hs-ffi/include crates/hs-ffi/examples/walker.c \
   target/release/libhachistep.a -o walker && ./walker firmware.bin save-with-pokemon.bin
 ```
 
-`rom_check` compares instant catch-up and portable walkers with the firmware running
-through the same hours. `peer_bytes` and `walker` carry peer play over bytes. Each
-exits nonzero on a mismatch.
+`rom_check` compares instant catch-up with the firmware running through the same
+hours. `peer_bytes` carries peer play over bytes. `walker` is a frontend loop
+over the C interface: peer play over bytes, a save state loaded and run beside the
+original, and catch-up. Each exits nonzero on a mismatch.

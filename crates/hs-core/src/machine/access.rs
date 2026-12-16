@@ -75,6 +75,14 @@ impl StopSet {
             hit: None,
         }))
     }
+    /// Stops at every instruction.
+    pub fn every_instruction() -> Box<Self> {
+        Box::new(Self {
+            breakpoints: Box::new([u64::MAX; 512]),
+            watches: Vec::new(),
+            hit: None,
+        })
+    }
     /// Whether an instruction beginning at `pc` stops, recording the stop.
     pub fn breakpoint(&mut self, pc: u16) -> bool {
         let bit = usize::from(pc >> 1);

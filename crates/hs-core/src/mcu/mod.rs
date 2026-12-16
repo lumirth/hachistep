@@ -62,11 +62,11 @@ pub struct Mcu {
     admission_enables: [u8; 10],
 }
 impl Mcu {
-    pub fn new(firmware: &[u8], frequencies: Frequencies) -> Result<Self, Error> {
+    pub fn new(firmware: &[u8], frequencies: Frequencies, start: Time) -> Result<Self, Error> {
         let mut m = Self {
             flash: Flash::new(firmware)?,
             ram: [0; RAM_SIZE],
-            clocks: Clocks::new(Time::ZERO, frequencies)?,
+            clocks: Clocks::new(start, frequencies)?,
             control: Control::default(),
             gpio: Gpio::default(),
             rtc: Rtc::default(),
@@ -83,7 +83,7 @@ impl Mcu {
             startup: Default::default(),
             admission_enables: [0; 10],
         };
-        m.apply_gates(Time::ZERO, &mut ())?;
+        m.apply_gates(start, &mut ())?;
         Ok(m)
     }
     pub fn firmware(&self, now: Time) -> Box<[u8; FLASH_SIZE]> {
@@ -445,5 +445,84 @@ impl Mcu {
         self.comparators.validate(now)?;
         self.startup.validate(now)?;
         crate::state::future(self.deadline()?, now)
+    }
+}
+
+impl Mcu {
+    /// Register cells and hidden state, refusing while work is in flight.
+    pub(crate) fn save_state(
+        &self,
+        now: Time,
+        io: &mut crate::save_state::Io,
+        hidden: &mut crate::save_state::Hidden,
+    ) -> Result<(), Error> {
+        use crate::save_state::busy;
+        if self.startup.deadline().is_some() {
+            return Err(busy("oscillator start-up"));
+        }
+        if self.reset_held {
+            return Err(busy("a reset"));
+        }
+        if self.comparators.settling() {
+            return Err(busy("a comparison"));
+        }
+        self.control.save_state()?;
+        self.flash.save_state()?;
+        self.ssu.save_state(hidden)?;
+        self.sci.save_state(hidden)?;
+        self.iic.save_state(hidden)?;
+        self.timer_w.save_state(hidden)?;
+        self.adc.save_state()?;
+        self.rtc.save_state(hidden);
+        self.timer_b1.save_state(hidden);
+        self.watchdog.save_state(now, &self.clocks, hidden);
+        self.aec.save_state(hidden);
+        self.comparators.save_state(hidden);
+        self.gpio.save_state(hidden);
+        self.clocks.save_state(now, hidden);
+        for (i, cell) in io.0.iter_mut().enumerate() {
+            *cell = self.peek8(crate::save_state::Io::address(i))?;
+        }
+        Ok(())
+    }
+    /// Assign a save state to a new MCU at its first instant. The board then
+    /// resolves pins and calls `finish_load`.
+    pub(crate) fn load_state(
+        &mut self,
+        io: &crate::save_state::Io,
+        hidden: &crate::save_state::Hidden,
+        ram: &[u8],
+        mode: Mode,
+        now: Time,
+    ) -> Result<(), Error> {
+        self.clocks.load_state(now, hidden)?;
+        self.ram.copy_from_slice(ram);
+        self.gpio.load_state(io, hidden);
+        self.control.load_state(io, mode, self.gpio.irq_levels());
+        self.flash.load_state(io);
+        self.rtc.load_state(io, hidden, now, &self.clocks);
+        self.timer_b1.load_state(io, hidden, now, &self.clocks);
+        self.timer_w.load_state(io, hidden, now, &self.clocks);
+        self.watchdog.load_state(io, hidden, now, &self.clocks);
+        self.adc.load_state(io);
+        self.aec.load_state(io, hidden, now, &self.clocks);
+        self.comparators.load_state(io, hidden, now);
+        self.ssu.load_state(io, hidden);
+        self.sci.load_state(io, hidden, now);
+        self.iic.load_state(io, hidden);
+        self.control.synchronize_clock(now, &mut self.clocks)?;
+        self.apply_gates(now, &mut ())?;
+        self.startup.settle();
+        self.apply_gates(now, &mut ())?;
+        self.adc.settle();
+        Ok(())
+    }
+    /// After the board resolves pins: interrupt pins start at their levels,
+    /// comparisons start settled, and no flag the load raised remains.
+    pub(crate) fn finish_load(&mut self, io: &crate::save_state::Io) {
+        self.comparators.settle();
+        self.control
+            .load_state(io, self.control.mode, self.gpio.irq_levels());
+        self.aec.take_requests();
     }
 }

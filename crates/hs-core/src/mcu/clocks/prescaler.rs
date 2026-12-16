@@ -46,9 +46,11 @@ impl<const N: usize> Prescaler<N> {
             .checked_sub(self.emitted[shift as usize - 1])
             .ok_or(TimeError::Reversed)?;
         let remainder = u64::from(self.phase) & ((1 << shift) - 1);
-        self.anchor
-            .checked_sub(remainder)
-            .and_then(|v| count.checked_mul(1 << shift).and_then(|n| v.checked_add(n)))
+        // A loaded divider's period may have begun before parent edge zero.
+        count
+            .checked_mul(1 << shift)
+            .and_then(|n| self.anchor.checked_add(n))
+            .and_then(|v| v.checked_sub(remainder))
             .ok_or_else(|| TimeError::Overflow.into())
     }
     fn crossings(phase: u16, elapsed: u64, shift: u32) -> u64 {
@@ -85,13 +87,25 @@ impl<const N: usize> Prescaler<N> {
         crate::state::require(
             self.phase < (1 << N)
                 && self.anchor <= parent
-                && self.anchor >= u64::from(self.phase)
+                // A loaded divider starts part-way through its count.
                 && self
                     .emitted
                     .iter()
                     .enumerate()
-                    .all(|(i, n)| *n <= self.anchor >> (i + 1)),
+                    .all(|(i, n)| *n <= (self.anchor + (1 << N)) >> (i + 1)),
             "invalid divider phase",
         )
+    }
+}
+
+impl<const N: usize> Prescaler<N> {
+    /// The divider's count at parent edge `parent`.
+    pub fn position(&self, parent: u64) -> u16 {
+        (u64::from(self.phase).wrapping_add(self.elapsed(parent)) & ((1 << N) - 1)) as u16
+    }
+    /// Start counting from `position` at parent edge `parent`.
+    pub fn place(&mut self, parent: u64, position: u16) {
+        self.settle(parent);
+        self.phase = position & ((1 << N) - 1) as u16;
     }
 }

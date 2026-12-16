@@ -562,14 +562,14 @@ impl Session {
     fn capture_state(&self) -> PendingSession {
         PendingSession {
             firmware: storage::hash(&self.firmware),
-            snapshot: self.machine.snapshot(),
+            checkpoint: self.machine.checkpoint(),
             motion: self.motion.clone(),
             next_motion: self.next_motion,
             reset_release: self.reset_release,
         }
     }
     fn restore(&mut self, saved: PendingSession, rate: u32, linked: bool) -> Result<()> {
-        self.machine = Machine::from_snapshot(&saved.snapshot);
+        self.machine = Machine::from_checkpoint(&saved.checkpoint);
         self.motion = saved.motion;
         self.motion_samples.clear();
         self.activity.clear();

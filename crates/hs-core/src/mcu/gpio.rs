@@ -626,3 +626,41 @@ impl Gpio {
         )
     }
 }
+
+impl Gpio {
+    pub(crate) fn save_state(&self, hidden: &mut crate::save_state::Hidden) {
+        hidden.port_latches.copy_from_slice(&self.latch[..4]);
+    }
+    pub(crate) fn load_state(
+        &mut self,
+        io: &crate::save_state::Io,
+        hidden: &crate::save_state::Hidden,
+    ) {
+        self.pfcr = io.get(0xf085) & 31;
+        self.pull = [
+            io.get(0xffe0) & 7,
+            io.get(0xffe1) & 7,
+            io.get(0xf086) & 0x1c,
+            io.get(0xf087) & 15,
+        ];
+        self.open_drain9 = io.get(0xf08c) & 15;
+        self.pmr = [
+            io.get(0xffc0) & 0x3f,
+            io.get(0xffc2) & 1,
+            io.get(0xffca) & 0x0b,
+        ];
+        for (latch, (value, mask)) in self
+            .latch
+            .iter_mut()
+            .zip(hidden.port_latches.into_iter().zip([7, 7, 0x1c, 15]))
+        {
+            *latch = value & mask;
+        }
+        self.direction = [
+            io.get(0xffe4) & 7,
+            io.get(0xffe6) & 7,
+            io.get(0xffeb) & 0x1c,
+            io.get(0xffec) & 15,
+        ];
+    }
+}
