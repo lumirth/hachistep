@@ -103,12 +103,9 @@ fn options(title: &str, width: f32, height: f32) -> WindowOptions {
 
 enum Launch {
     Firmware(PathBuf),
-    Files {
-        pair: settings::Recent,
-        watch_firmware: bool,
-    },
-    Blank {
-        firmware: PathBuf,
+    Open {
+        source: hs_runtime::Source,
+        firmware: Option<PathBuf>,
         watch_firmware: bool,
     },
 }
@@ -118,23 +115,19 @@ fn new_window(cx: &mut App, launch: Option<Launch>) {
 }
 
 fn create_window(cx: &mut App, launch: Option<Launch>) {
-    let (firmware, files, blank, watch_firmware) = match launch {
-        Some(Launch::Firmware(firmware)) => (Some(firmware), None, None, false),
-        Some(Launch::Files {
-            pair,
-            watch_firmware,
-        }) => (None, Some(pair), None, watch_firmware),
-        Some(Launch::Blank {
+    let (firmware, open, watch_firmware) = match launch {
+        Some(Launch::Firmware(firmware)) => (Some(firmware), None, false),
+        Some(Launch::Open {
+            source,
             firmware,
             watch_firmware,
-        }) => (Some(firmware.clone()), None, Some(firmware), watch_firmware),
+        }) => (firmware.clone(), Some((source, firmware)), watch_firmware),
         None => (
             cx.global::<Desktop>()
                 .preferences
                 .default_firmware
                 .as_ref()
                 .and_then(firmware::Firmware::path),
-            None,
             None,
             false,
         ),
@@ -233,10 +226,8 @@ fn create_window(cx: &mut App, launch: Option<Launch>) {
             if watch_firmware {
                 view.update(cx, |view, _| view.set_auto_reload(true));
             }
-            if let Some(pair) = files {
-                view.update(cx, |view, cx| view.open_pair(pair, cx));
-            } else if let Some(firmware) = blank {
-                view.update(cx, |view, cx| view.open_image(firmware, None, cx));
+            if let Some((source, firmware)) = open {
+                view.update(cx, |view, cx| view.open(source, firmware, cx));
             }
         }
         Err(error) => eprintln!("Could not open player: {error:#}"),
@@ -271,57 +262,33 @@ fn opening_window(cx: &mut App) -> Option<(AnyWindowHandle, WeakEntity<PlayerVie
 }
 fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
     for path in paths {
-        let canonical = path.canonicalize().ok();
-        let existing = cx
-            .global::<Desktop>()
-            .windows
-            .iter()
-            .find(|window| {
-                window.view.upgrade().is_some_and(|view| {
-                    canonical.is_some()
-                        && view.read(cx).presentation().eeprom.as_ref() == canonical.as_ref()
-                })
-            })
-            .map(|w| w.handle);
-        if let Some(handle) = existing {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-            continue;
-        }
         let (handle, view) = opening_window(cx).unwrap_or_else(|| {
             create_window(cx, None);
             let window = cx.global::<Desktop>().windows.last().unwrap();
             (window.handle, window.view.clone())
         });
         let _ = handle.update(cx, |_, window, cx| {
-            let _ = view.update(cx, |view, cx| {
-                if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == 65_536) {
-                    let known = cx
-                        .global::<Desktop>()
-                        .preferences
-                        .recent
-                        .iter()
-                        .find(|recent| recent.eeprom == path)
-                        .cloned();
-                    view.open_pair(
-                        known.unwrap_or_else(|| settings::Recent {
-                            firmware: cx
-                                .global::<Desktop>()
-                                .preferences
-                                .default_firmware
-                                .as_ref()
-                                .and_then(firmware::Firmware::path)
-                                .unwrap_or_else(|| "firmware.bin".into()),
-                            eeprom: path,
-                        }),
-                        cx,
-                    );
-                } else {
-                    view.selected(player::FileCommand::Firmware, path, window, cx);
-                }
-            });
+            let _ = view.update(cx, |view, cx| view.open_file(path, window, cx));
             window.activate_window();
         });
     }
+}
+
+/// Reopen the sessions open at the last quit, and any left by a crash.
+fn restore_workspace(cx: &mut App) -> bool {
+    let recovered = hs_runtime::recovered(&settings::data_dir().join("recovery"));
+    let any = !recovered.is_empty();
+    for (path, document) in recovered {
+        create_window(
+            cx,
+            Some(Launch::Open {
+                source: hs_runtime::Source::Recovered { path, document },
+                firmware: None,
+                watch_firmware: false,
+            }),
+        );
+    }
+    any
 }
 
 pub(crate) fn application_action(intent: &commands::Intent, cx: &mut App) {
@@ -339,10 +306,10 @@ pub(crate) fn application_action(intent: &commands::Intent, cx: &mut App) {
         Intent::ShowAll => cx.unhide_other_apps(),
         Intent::BringAll => macos::bring_all(),
         Intent::OpenFirmware
-        | Intent::OpenEeprom
-        | Intent::NewEeprom
+        | Intent::Open
+        | Intent::NewWalker
         | Intent::RecentFirmware(_)
-        | Intent::RecentEeprom(_) => {
+        | Intent::RecentDocument(_) => {
             create_window(cx, None);
             let window = cx
                 .global::<Desktop>()
@@ -367,6 +334,7 @@ fn install_empty_menu(cx: &mut App) {
         4,
         &cx.global::<Desktop>().preferences,
         1,
+        [None; 10],
     )
     .with_updates(crate::updates::menu(cx))
     .install(cx);
@@ -451,12 +419,9 @@ fn main() {
         }
     }
     let launch = match (firmware, eeprom) {
-        (Some(firmware), Some(eeprom)) => Some(Launch::Files {
-            pair: settings::Recent { firmware, eeprom },
-            watch_firmware,
-        }),
-        (Some(firmware), None) => Some(Launch::Blank {
-            firmware,
+        (Some(firmware), eeprom) => Some(Launch::Open {
+            source: eeprom.map_or(hs_runtime::Source::Blank, hs_runtime::Source::Eeprom),
+            firmware: Some(firmware),
             watch_firmware,
         }),
         (None, None) if watch_firmware => {
@@ -491,7 +456,8 @@ fn main() {
         cx.set_app_identity("me.kukas.hachistep", "hachistep");
         let (preferences, persist) = Preferences::load();
         theme::apply(preferences.appearance, cx);
-        let runtime = Runtime::new();
+        let runtime = Runtime::new(settings::data_dir().join("recovery"));
+        runtime.autosave(preferences.autosave);
         cx.set_global(Desktop {
             runtime,
             preferences,
@@ -557,6 +523,7 @@ fn main() {
             4,
             &cx.global::<Desktop>().preferences,
             1,
+            [None; 10],
         )
         .with_updates(crate::updates::menu(cx))
         .install(cx);
@@ -564,10 +531,11 @@ fn main() {
         macos::install(cx);
         *open_context.borrow_mut() = Some(cx.to_async());
         let paths = initial_files.take();
-        if paths.is_empty() {
-            create_window(cx, launch);
-        } else {
+        let restored = restore_workspace(cx);
+        if !paths.is_empty() {
             open_paths(paths, cx);
+        } else if launch.is_some() || !restored {
+            create_window(cx, launch);
         }
         cx.activate(true);
     });

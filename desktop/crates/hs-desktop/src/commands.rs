@@ -15,15 +15,17 @@ pub(crate) enum Intent {
     ChangeFirmware,
     ReloadFirmware,
     AutoReloadFirmware,
-    OpenEeprom,
-    NewEeprom,
-    RecentEeprom(crate::settings::Recent),
+    Open,
+    NewWalker,
+    RecentDocument(std::path::PathBuf),
     RecentFirmware(std::path::PathBuf),
     Info,
     ClearRecents,
-    RevertEeprom,
-    SaveEeprom,
-    SaveEepromAs,
+    Revert,
+    Save,
+    SaveAs,
+    ExportEeprom,
+    CatchUp,
     SaveState,
     LoadState,
     SaveSelectedState,
@@ -76,10 +78,10 @@ pub(crate) fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     };
     let mut bindings: Vec<_> = [
         ("n", Intent::NewWindow),
-        ("o", Intent::OpenEeprom),
+        ("o", Intent::Open),
         ("shift-o", Intent::OpenFirmware),
-        ("s", Intent::SaveEeprom),
-        ("shift-s", Intent::SaveEepromAs),
+        ("s", Intent::Save),
+        ("shift-s", Intent::SaveAs),
         (",", Intent::Settings),
         ("w", Intent::Close),
         ("q", Intent::Quit),
@@ -318,14 +320,14 @@ pub(crate) struct MenuState {
     turbo: bool,
     muted: bool,
     modified: bool,
-    saving: bool,
+    has_document: bool,
+    behind: bool,
     can_undo: bool,
     slots: [Option<u64>; 10],
-    has_eeprom: bool,
     raw: bool,
     status: bool,
     scale: u8,
-    recent: Vec<crate::settings::Recent>,
+    recent: Vec<std::path::PathBuf>,
     recent_firmware: Vec<std::path::PathBuf>,
     palettes: Vec<(String, String)>,
     active_palette_id: String,
@@ -343,6 +345,7 @@ impl MenuState {
         scale: u8,
         preferences: &crate::settings::Preferences,
         selected_slot: u8,
+        slots: [Option<u64>; 10],
     ) -> Self {
         Self {
             ready: frame.ready,
@@ -357,14 +360,14 @@ impl MenuState {
             turbo: frame.turbo,
             muted: frame.muted,
             modified: frame.modified,
-            saving: frame.saving,
+            has_document: frame.document.is_some(),
+            behind: frame.behind.is_some(),
             can_undo: frame.can_undo,
-            slots: frame.slots,
-            has_eeprom: frame.eeprom.is_some(),
+            slots,
             raw,
             status,
             scale,
-            recent: preferences.recent.clone(),
+            recent: preferences.recent_documents.clone(),
             recent_firmware: preferences.recent_firmware.clone(),
             palettes: preferences
                 .palettes
@@ -480,22 +483,17 @@ impl MenuState {
         format!("Slot {slot} · {suffix}")
     }
     fn state_slots(&self, load: bool) -> MenuItem {
-        let mut items = Vec::new();
-        if !self.has_eeprom {
-            items.push(self.info("Save the EEPROM to use slots"));
-        } else {
-            items.extend((1..=10).map(|slot| {
-                self.active(
-                    &self.slot_label(slot),
-                    if load {
-                        Intent::LoadSlot(slot)
-                    } else {
-                        Intent::SaveSlot(slot)
-                    },
-                )
-                .disabled(!self.ready || (load && self.slots[usize::from(slot - 1)].is_none()))
-            }));
-        }
+        let items = (1..=10).map(|slot| {
+            self.active(
+                &self.slot_label(slot),
+                if load {
+                    Intent::LoadSlot(slot)
+                } else {
+                    Intent::SaveSlot(slot)
+                },
+            )
+            .disabled(!self.ready || (load && self.slots[usize::from(slot - 1)].is_none()))
+        });
         MenuItem::submenu(
             Menu::new(if load {
                 "Load from Slot"
@@ -510,14 +508,12 @@ impl MenuState {
             Menu::new("Save States").disabled(!self.ready).items([
                 self.state_slots(false),
                 self.state_slots(true),
-                MenuItem::submenu(
-                    Menu::new("Quick Slot")
-                        .disabled(!self.ready || !self.has_eeprom)
-                        .items((1..=10).map(|slot| {
-                            item(&format!("Slot {slot}"), Intent::SelectSlot(slot))
-                                .checked(slot == self.selected_slot)
-                        })),
-                ),
+                MenuItem::submenu(Menu::new("Quick Slot").disabled(!self.ready).items(
+                    (1..=10).map(|slot| {
+                        item(&format!("Slot {slot}"), Intent::SelectSlot(slot))
+                            .checked(slot == self.selected_slot)
+                    }),
+                )),
                 MenuItem::separator(),
                 self.active("Save to File…", Intent::SaveState),
                 self.active("Load from File…", Intent::LoadState),
@@ -531,7 +527,7 @@ impl MenuState {
                 &format!("Quick Save (Slot {})", self.selected_slot),
                 Intent::SaveSelectedState,
             )
-            .disabled(!self.ready || !self.has_eeprom),
+            .disabled(!self.ready),
             self.active(
                 &format!("Quick Load (Slot {})", self.selected_slot),
                 Intent::LoadSelectedState,
@@ -577,18 +573,14 @@ impl MenuState {
             .iter()
             .map(|path| path.as_path())
             .collect();
-        let eeprom: Vec<_> = self
-            .recent
-            .iter()
-            .map(|pair| pair.eeprom.as_path())
-            .collect();
+        let documents: Vec<_> = self.recent.iter().map(|path| path.as_path()).collect();
         let mut items: Vec<_> = self
             .recent
             .iter()
-            .map(|pair| {
+            .map(|path| {
                 item(
-                    &crate::settings::recent_label(&pair.eeprom, &eeprom),
-                    Intent::RecentEeprom(pair.clone()),
+                    &crate::settings::recent_label(path, &documents),
+                    Intent::RecentDocument(path.clone()),
                 )
             })
             .collect();
@@ -638,8 +630,8 @@ impl MenuState {
         let recent = self.recents();
         let mut files = vec![
             item("New Window", Intent::NewWindow),
-            item("New EEPROM", Intent::NewEeprom),
-            item("Open EEPROM…", Intent::OpenEeprom),
+            item("New Walker", Intent::NewWalker),
+            item("Open…", Intent::Open),
             item("Open Firmware…", Intent::OpenFirmware),
             MenuItem::submenu(
                 Menu::new("Open Recent")
@@ -654,12 +646,12 @@ impl MenuState {
                 .checked(self.auto_reload)
                 .disabled(!self.ready || !self.has_firmware),
             MenuItem::separator(),
-            self.active("Save EEPROM", Intent::SaveEeprom)
-                .disabled(!self.ready || !self.modified || self.saving),
-            self.active("Save EEPROM As…", Intent::SaveEepromAs)
-                .disabled(!self.ready || self.saving),
-            self.active("Revert to Saved…", Intent::RevertEeprom)
-                .disabled(!self.ready || !self.has_eeprom || !self.modified || self.saving),
+            self.active("Save", Intent::Save)
+                .disabled(!self.ready || !self.modified),
+            self.active("Save As…", Intent::SaveAs),
+            self.active("Revert to Saved…", Intent::Revert)
+                .disabled(!self.ready || !self.has_document || !self.modified),
+            self.active("Export EEPROM…", Intent::ExportEeprom),
             MenuItem::separator(),
             self.active("Save Screenshot…", Intent::Screenshot),
             item("Close Window", Intent::Close),
@@ -685,6 +677,11 @@ impl MenuState {
                 .checked(self.walking),
         );
         system.push(self.pace_menu());
+        system.push(MenuItem::separator());
+        system.push(
+            self.active("Catch Up Clock", Intent::CatchUp)
+                .disabled(!self.behind),
+        );
         system.push(MenuItem::separator());
         system.extend(self.quick_states());
 

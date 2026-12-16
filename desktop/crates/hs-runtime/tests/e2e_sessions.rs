@@ -1,7 +1,7 @@
-use hs_runtime::{Buttons, Command, Completion, Player, Presentation, Runtime};
+use hs_runtime::{Buttons, Command, Completion, Player, Presentation, Runtime, Source};
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -79,16 +79,6 @@ impl Guest {
         self.byte(0xFFD4, 5);
     }
 
-    fn write_eeprom_status(&mut self, status: u8) {
-        self.byte(0xFFD4, 1);
-        self.spi(0x06); // WREN
-        self.byte(0xFFD4, 5);
-        self.byte(0xFFD4, 1);
-        self.spi(0x01); // WRSR
-        self.spi(status);
-        self.byte(0xFFD4, 5);
-    }
-
     fn wait_center_button(&mut self) {
         // mov.b @0xffde, r0l; btst #0, r0l; beq -8
         self.code
@@ -120,192 +110,298 @@ fn wait_for(
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for runtime state (ready={}, modified={}, display_on={}, error={:?}, eeprom_error={:?})",
+            "timed out waiting for runtime state (ready={}, modified={}, display_on={}, error={:?}, save_error={:?})",
             view.ready,
             view.modified,
             view.display_enabled,
             view.error,
-            view.eeprom_error,
+            view.save_error,
         );
         thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn companion_path(eeprom: &Path) -> std::path::PathBuf {
-    let mut name = eeprom.as_os_str().to_owned();
-    name.push(".hachistep");
-    name.into()
+/// Send `command` and wait for the completion it reports.
+fn complete(player: &Player, command: Command, done: fn(&Completion) -> bool) -> Presentation {
+    let previous = player.presentation().completion.map(|(id, _)| id);
+    player.send(command);
+    wait_for(player, Duration::from_secs(5), |p| {
+        p.completion
+            .as_ref()
+            .is_some_and(|(id, c)| Some(*id) != previous && done(c))
+    })
+}
+
+fn close(player: &Player, save: bool, keep: bool) {
+    player.send(Command::Close { save, keep });
+    wait_for(player, Duration::from_secs(5), |p| p.closed);
+}
+
+fn open(runtime: &Runtime, source: Source, firmware: Option<&Path>) -> (Player, Presentation) {
+    let player = runtime.player();
+    player.send(Command::Open {
+        source,
+        firmware: firmware.map(Path::to_path_buf),
+    });
+    let view = wait_for(&player, Duration::from_secs(5), |p| p.ready);
+    (player, view)
+}
+
+fn export_eeprom(player: &Player, path: &Path) -> Vec<u8> {
+    complete(player, Command::ExportEeprom(path.into()), |c| {
+        matches!(c, Completion::Written(_))
+    });
+    fs::read(path).unwrap()
+}
+
+/// A save state's `EEPR` status byte.
+fn eeprom_status(state: &[u8]) -> u8 {
+    let mut rest = &state[12..];
+    loop {
+        let size = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+        if &rest[..4] == b"EEPR" {
+            return rest[8 + 65_536];
+        }
+        rest = &rest[8 + size..];
+    }
+}
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    runtime: Runtime,
+}
+
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let runtime = Runtime::new(root.join("recovery"));
+    Setup {
+        _dir: dir,
+        root,
+        runtime,
+    }
 }
 
 #[test]
-fn firmware_reload_preserves_eeprom_and_omits_companion_on_normal_writes() {
-    let dir = tempfile::tempdir().unwrap();
-    let fw_path = dir.path().join("fw.bin");
-    let eep_path = dir.path().join("walker.bin");
+fn an_imported_eeprom_stays_untouched_and_the_session_carries_the_work() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let fw_path = root.join("fw.bin");
+    let eep_path = root.join("walker.bin");
     fs::write(&eep_path, vec![0xFFu8; 65_536]).unwrap();
 
-    // ROM v1: writes [0x11, 0x22] to EEPROM 0x0010 and turns LCD on.
+    // ROM v1 writes [0x11, 0x22] to EEPROM 0x0010 and turns the LCD on.
     let mut g1 = Guest::new();
     g1.write_eeprom(0x0010, &[0x11, 0x22]);
     g1.enable_lcd();
     fs::write(&fw_path, g1.finish(1)).unwrap();
 
-    let runtime = Runtime::new();
-    let player = runtime.player();
-    player.send(Command::Open {
-        firmware: fw_path.clone(),
-        eeprom: Some(eep_path.clone()),
-    });
-    let opened = wait_for(&player, Duration::from_secs(5), |p| {
-        p.ready && p.display_enabled && p.modified
-    });
+    let (player, opened) = open(&runtime, Source::Eeprom(eep_path.clone()), Some(&fw_path));
+    assert!(opened.document.is_none() && opened.modified);
+    wait_for(&player, Duration::from_secs(5), |p| p.display_enabled);
     let hash_v1 = opened.firmware.clone();
 
-    player.send(Command::SaveEeprom);
-    wait_for(&player, Duration::from_secs(5), |p| {
-        matches!(p.completion, Some((_, Completion::SavedEeprom(_)))) && !p.saving
+    let document = root.join("walker.hachi");
+    let saved = complete(&player, Command::Save(Some(document.clone())), |c| {
+        matches!(c, Completion::Saved(_))
     });
+    assert_eq!(saved.document.as_deref(), Some(document.as_path()));
+    assert_eq!(fs::read(&eep_path).unwrap(), vec![0xFF; 65_536]);
+    let exported = export_eeprom(&player, &root.join("export.bin"));
+    assert_eq!(&exported[0x10..0x12], &[0x11, 0x22]);
 
-    let saved = fs::read(&eep_path).unwrap();
-    assert_eq!(&saved[0x10..0x12], &[0x11, 0x22]);
-    assert!(
-        !companion_path(&eep_path).exists(),
-        "normal EEPROM session should not create a .hachistep sidecar"
-    );
-
-    // Rebuild firmware in place (ROM v2): writes [0x33] to EEPROM 0x0012 while keeping 0x0010..0x0012.
+    // Rebuild the firmware in place (ROM v2), which adds [0x33] at 0x0012.
     let mut g2 = Guest::new();
     g2.write_eeprom(0x0012, &[0x33]);
     g2.enable_lcd();
     fs::write(&fw_path, g2.finish(2)).unwrap();
-
-    let prev_completion = player.presentation().completion.map(|(id, _)| id);
-    player.send(Command::ReloadFirmware(fw_path.clone()));
-    let reloaded = wait_for(&player, Duration::from_secs(5), |p| {
-        p.completion.as_ref().map(|(id, _)| *id) != prev_completion
-            && matches!(p.completion, Some((_, Completion::ReloadedFirmware(_))))
-            && p.modified
+    let reloaded = complete(&player, Command::ReloadFirmware(fw_path.clone()), |c| {
+        matches!(c, Completion::ReloadedFirmware(_))
     });
     assert_ne!(reloaded.firmware, hash_v1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while export_eeprom(&player, &root.join("export.bin"))[0x10..0x13] != [0x11, 0x22, 0x33] {
+        assert!(
+            Instant::now() < deadline,
+            "the rebuilt firmware never wrote 0x0012"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 
-    let prev_completion = reloaded.completion.map(|(id, _)| id);
-    player.send(Command::SaveEeprom);
-    wait_for(&player, Duration::from_secs(5), |p| {
-        p.completion.as_ref().map(|(id, _)| *id) != prev_completion
-            && matches!(p.completion, Some((_, Completion::SavedEeprom(_))))
-            && !p.saving
-    });
+    // Closing with save writes the document; the EEPROM image never changes.
+    close(&player, true, false);
+    assert_eq!(fs::read(&eep_path).unwrap(), vec![0xFF; 65_536]);
 
-    let after_reload = fs::read(&eep_path).unwrap();
-    assert_eq!(&after_reload[0x10..0x13], &[0x11, 0x22, 0x33]);
-    player.send(Command::Close);
-    wait_for(&player, Duration::from_secs(5), |p| p.closed);
-
-    // External tool edits walker.bin directly; reopening with ROM v2 succeeds cleanly.
-    let mut edited = fs::read(&eep_path).unwrap();
-    edited[0x20] = 0x5A;
-    fs::write(&eep_path, &edited).unwrap();
-    let reopened = runtime.player();
-    reopened.send(Command::Open {
-        firmware: fw_path,
-        eeprom: Some(eep_path.clone()),
-    });
-    let view = wait_for(&reopened, Duration::from_secs(5), |p| p.ready);
+    // The document reopens without its firmware file.
+    fs::remove_file(&fw_path).unwrap();
+    let (reopened, view) = open(&runtime, Source::Document(document.clone()), None);
     assert!(view.error.is_none());
-    reopened.send(Command::Close);
-    wait_for(&reopened, Duration::from_secs(5), |p| p.closed);
+    assert_eq!(view.firmware, reloaded.firmware);
+    let exported = export_eeprom(&reopened, &root.join("export.bin"));
+    assert_eq!(&exported[0x10..0x13], &[0x11, 0x22, 0x33]);
+    close(&reopened, false, false);
+    assert!(hs_runtime::recovered(&root.join("recovery")).is_empty());
 }
 
 #[test]
-fn eeprom_status_survives_rebuilt_firmware() {
-    let dir = tempfile::tempdir().unwrap();
-    let fw_path = dir.path().join("nv.bin");
-    let eep_path = dir.path().join("nv_eep.bin");
+fn an_earlier_versions_companion_applies_on_import_and_is_left_alone() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let fw_path = root.join("nv.bin");
+    let eep_path = root.join("nv_eep.bin");
     fs::write(&eep_path, vec![0xFFu8; 65_536]).unwrap();
+    let mut guest = Guest::new();
+    guest.enable_lcd();
+    let firmware = guest.finish(10);
+    fs::write(&fw_path, &firmware).unwrap();
 
-    // ROM writes M95512 status register (BP0 = 0x04), exercising extra NV state.
-    let mut g1 = Guest::new();
-    g1.write_eeprom_status(0x04);
-    g1.enable_lcd();
-    fs::write(&fw_path, g1.finish(10)).unwrap();
+    // What hachistep 0.7 wrote beside an EEPROM whose status had BP0 set:
+    // HSTEPnv2, the SHA-256 of the body, then the firmware's hash, no flash,
+    // status 0x04 and the 19-byte calibration.
+    use sha2::{Digest, Sha256};
+    let mut body = Sha256::digest(&firmware).to_vec();
+    body.push(0);
+    body.push(0x04);
+    body.extend(19u32.to_le_bytes());
+    body.extend([0x55; 19]);
+    let mut companion = b"HSTEPnv2".to_vec();
+    companion.extend(Sha256::digest(&body));
+    companion.extend(&body);
+    let companion_path = root.join("nv_eep.bin.hachistep");
+    fs::write(&companion_path, &companion).unwrap();
 
-    let runtime = Runtime::new();
-    let player = runtime.player();
-    player.send(Command::Open {
-        firmware: fw_path.clone(),
-        eeprom: Some(eep_path.clone()),
+    let (player, _) = open(&runtime, Source::Eeprom(eep_path.clone()), Some(&fw_path));
+    let state = root.join("nv.pwstate");
+    complete(&player, Command::SaveState(state.clone()), |c| {
+        matches!(c, Completion::SavedState(_))
     });
-    wait_for(&player, Duration::from_secs(5), |p| {
-        p.ready && p.display_enabled && p.modified
-    });
-    player.send(Command::SaveEeprom);
-    wait_for(&player, Duration::from_secs(5), |p| {
-        matches!(p.completion, Some((_, Completion::SavedEeprom(_)))) && !p.saving
-    });
-    assert!(
-        companion_path(&eep_path).exists(),
-        "non-default M95512 status should persist a lazy .hachistep companion"
-    );
-    player.send(Command::Close);
-    wait_for(&player, Duration::from_secs(5), |p| p.closed);
-
-    // Rebuilding firmware (different hash) re-flashes, while the companion supplies BP0.
-    let mut g2 = Guest::new();
-    g2.write_eeprom(0x0014, &[0x44]);
-    g2.enable_lcd();
-    fs::write(&fw_path, g2.finish(11)).unwrap();
-    let player2 = runtime.player();
-    player2.send(Command::Open {
-        firmware: fw_path,
-        eeprom: Some(eep_path.clone()),
-    });
-    let view = wait_for(&player2, Duration::from_secs(5), |p| {
-        p.ready && p.display_enabled && p.modified
-    });
-    assert!(view.error.is_none());
-    player2.send(Command::SaveEeprom);
-    wait_for(&player2, Duration::from_secs(5), |p| {
-        matches!(p.completion, Some((_, Completion::SavedEeprom(_)))) && !p.saving
-    });
-    assert!(
-        companion_path(&eep_path).exists(),
-        "BP0 status from before the reflash should keep the companion"
-    );
-    player2.send(Command::Close);
-    wait_for(&player2, Duration::from_secs(5), |p| p.closed);
+    assert_eq!(eeprom_status(&fs::read(&state).unwrap()), 0x04);
+    close(&player, false, false);
+    assert_eq!(fs::read(&companion_path).unwrap(), companion);
+    assert_eq!(fs::read(&eep_path).unwrap(), vec![0xFF; 65_536]);
 }
 
 #[test]
-fn save_state_load_undo_and_firmware_mismatch_rejection() {
-    let dir = tempfile::tempdir().unwrap();
-    let fw_path = dir.path().join("state_fw.bin");
-    let eep_path = dir.path().join("state_eep.bin");
-    fs::write(&eep_path, vec![0xFFu8; 65_536]).unwrap();
+fn quitting_and_crashes_keep_every_session_for_the_next_launch() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let recovery = root.join("recovery");
+    let fw_path = root.join("fw.bin");
+    let mut guest = Guest::new();
+    guest.write_eeprom(0x0040, &[0x77]);
+    guest.enable_lcd();
+    fs::write(&fw_path, guest.finish(30)).unwrap();
 
-    // ROM waits for Center button, then enables LCD.
+    // An untitled walker and a titled one, both kept at quit.
+    let (untitled, _) = open(&runtime, Source::Blank, Some(&fw_path));
+    let (titled, _) = open(&runtime, Source::Blank, Some(&fw_path));
+    wait_for(&titled, Duration::from_secs(5), |p| p.display_enabled);
+    let document = root.join("titled.hachi");
+    complete(&titled, Command::Save(Some(document.clone())), |c| {
+        matches!(c, Completion::Saved(_))
+    });
+    close(&untitled, false, true);
+    close(&titled, false, true);
+
+    let mut kept = hs_runtime::recovered(&recovery);
+    assert_eq!(kept.len(), 2);
+    kept.sort_by_key(|(_, document)| document.is_some());
+    assert_eq!(kept[0].1, None);
+    assert_eq!(kept[1].1.as_deref(), Some(document.as_path()));
+
+    // The next launch reopens both, without firmware, and the titled one
+    // under its document. Recovered sessions count as changed.
+    fs::remove_file(&fw_path).unwrap();
+    for (path, document) in kept {
+        let (player, view) = open(
+            &runtime,
+            Source::Recovered {
+                path,
+                document: document.clone(),
+            },
+            None,
+        );
+        assert!(view.error.is_none());
+        assert_eq!(view.document, document);
+        assert!(view.modified);
+        let exported = export_eeprom(&player, &root.join("export.bin"));
+        assert_eq!(exported[0x40], 0x77);
+        close(&player, false, false);
+    }
+    assert!(hs_runtime::recovered(&recovery).is_empty());
+}
+
+#[test]
+fn a_failed_save_keeps_the_walker_open() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let fw_path = root.join("fw.bin");
+    let mut guest = Guest::new();
+    guest.enable_lcd();
+    fs::write(&fw_path, guest.finish(40)).unwrap();
+    let (player, _) = open(&runtime, Source::Blank, Some(&fw_path));
+
+    // Closing an untitled walker with save has nowhere to write.
+    player.send(Command::Close {
+        save: true,
+        keep: false,
+    });
+    wait_for(&player, Duration::from_secs(5), |p| p.error.is_some());
+
+    // A document under a file, not a folder, cannot be written.
+    fs::write(root.join("file"), b"").unwrap();
+    let blocked = root.join("file").join("walker.hachi");
+    player.send(Command::Save(Some(blocked.clone())));
+    let failed = wait_for(&player, Duration::from_secs(5), |p| p.save_error.is_some());
+    assert!(failed.document.is_none() && !failed.closed);
+
+    // The walker still runs, and saves elsewhere.
+    player.send(Command::Pause);
+    let document = root.join("walker.hachi");
+    let saved = complete(&player, Command::Save(Some(document.clone())), |c| {
+        matches!(c, Completion::Saved(_))
+    });
+    assert!(saved.save_error.is_none() && document.is_file());
+    close(&player, true, false);
+}
+
+#[test]
+fn slots_load_undo_and_refuse_other_firmware() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let fw_path = root.join("state_fw.bin");
+
+    // ROM waits for the Center button, then enables the LCD.
     let mut g1 = Guest::new();
     g1.wait_center_button();
     g1.enable_lcd();
     fs::write(&fw_path, g1.finish(20)).unwrap();
-
-    let runtime = Runtime::new();
-    let player = runtime.player();
-    player.send(Command::Open {
-        firmware: fw_path.clone(),
-        eeprom: Some(eep_path.clone()),
-    });
-    let initial = wait_for(&player, Duration::from_secs(5), |p| p.ready);
+    let (player, initial) = open(&runtime, Source::Blank, Some(&fw_path));
     assert!(!initial.display_enabled);
 
-    // Save slot 1 while display is off.
-    let slot1 = hs_runtime::slot_path(&eep_path, 1);
-    player.send(Command::SaveState(slot1.clone()));
-    let saved = wait_for(&player, Duration::from_secs(5), |p| {
-        matches!(p.completion, Some((_, Completion::SavedState(_))))
+    // Save slot 1 while the display is off.
+    let slot1 = root.join("slots").join("slot-1.pwstate");
+    complete(&player, Command::SaveState(slot1.clone()), |c| {
+        matches!(c, Completion::SavedState(_))
     });
-    assert!(saved.slots[0].is_some());
 
-    // Press Center button so the guest turns LCD on.
+    // Press Center so the guest turns the LCD on.
     player.send(Command::Buttons(Buttons {
         left: false,
         center: true,
@@ -314,35 +410,22 @@ fn save_state_load_undo_and_firmware_mismatch_rejection() {
     wait_for(&player, Duration::from_secs(5), |p| p.display_enabled);
     player.send(Command::Buttons(Buttons::RELEASED));
 
-    // Load slot 1 -> LCD returns to off and emulation pauses with undo available.
-    let prev = player.presentation().completion.map(|(id, _)| id);
-    player.send(Command::LoadState(slot1.clone()));
-    let loaded = wait_for(&player, Duration::from_secs(5), |p| {
-        p.completion.as_ref().map(|(id, _)| *id) != prev
-            && matches!(p.completion, Some((_, Completion::LoadedState)))
+    // Loading slot 1 turns the LCD off again and pauses, with undo.
+    let loaded = complete(&player, Command::LoadState(slot1.clone()), |c| {
+        matches!(c, Completion::LoadedState)
     });
-    assert!(!loaded.display_enabled);
-    assert!(loaded.paused);
-    assert!(loaded.can_undo);
-
-    // Undo load -> LCD returns to on.
-    let prev = loaded.completion.map(|(id, _)| id);
-    player.send(Command::UndoLoadState);
-    let undone = wait_for(&player, Duration::from_secs(5), |p| {
-        p.completion.as_ref().map(|(id, _)| *id) != prev
-            && matches!(p.completion, Some((_, Completion::UndidLoad)))
+    assert!(!loaded.display_enabled && loaded.paused && loaded.can_undo);
+    let undone = complete(&player, Command::UndoLoadState, |c| {
+        matches!(c, Completion::UndidLoad)
     });
     assert!(undone.display_enabled);
 
-    // Reload a different firmware image -> loading slot 1 from v1 must reject with an error.
+    // After a firmware rebuild, the slot from the earlier build is refused.
     let mut g2 = Guest::new();
     g2.enable_lcd();
     fs::write(&fw_path, g2.finish(21)).unwrap();
-    let prev = undone.completion.map(|(id, _)| id);
-    player.send(Command::ReloadFirmware(fw_path));
-    wait_for(&player, Duration::from_secs(5), |p| {
-        p.completion.as_ref().map(|(id, _)| *id) != prev
-            && matches!(p.completion, Some((_, Completion::ReloadedFirmware(_))))
+    complete(&player, Command::ReloadFirmware(fw_path), |c| {
+        matches!(c, Completion::ReloadedFirmware(_))
     });
     player.send(Command::LoadState(slot1));
     let failed = wait_for(&player, Duration::from_secs(5), |p| p.error.is_some());
@@ -352,10 +435,8 @@ fn save_state_load_undo_and_firmware_mismatch_rejection() {
             .as_deref()
             .unwrap_or_default()
             .contains("firmware"),
-        "expected firmware mismatch error, got {:?}",
+        "expected a firmware mismatch, got {:?}",
         failed.error
     );
-
-    player.send(Command::Close);
-    wait_for(&player, Duration::from_secs(5), |p| p.closed);
+    close(&player, false, false);
 }

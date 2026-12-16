@@ -90,10 +90,10 @@ pub(crate) fn open(
         }
         let filename = player
             .presentation()
-            .eeprom
+            .document
             .as_deref()
             .map(settings::filename)
-            .unwrap_or_else(|| "Untitled EEPROM".into());
+            .unwrap_or_else(|| "Untitled".into());
         let (width, height) = if kind == Kind::Motion {
             (412., 260.)
         } else {
@@ -631,17 +631,15 @@ impl Tool {
             .filter_map(|view| {
                 let view = view.read(cx);
                 let other = view.player().presentation();
-                (view.player().id() != self.player.id() && other.ready && !other.closing).then(
-                    || {
-                        (
-                            view.player().id(),
-                            view.filename(),
-                            other,
-                            view.palette(cx),
-                            view.raw_display(),
-                        )
-                    },
-                )
+                (view.player().id() != self.player.id() && other.ready).then(|| {
+                    (
+                        view.player().id(),
+                        view.filename(),
+                        other,
+                        view.palette(cx),
+                        view.raw_display(),
+                    )
+                })
             })
             .collect();
         v_flex()
@@ -750,10 +748,10 @@ impl Tool {
                 .unwrap_or_else(|| self.tcp.address.clone()),
         };
         let name = frame
-            .eeprom
+            .document
             .as_deref()
             .map(settings::filename)
-            .unwrap_or_else(|| "Untitled EEPROM".into());
+            .unwrap_or_else(|| "Untitled".into());
         let recent = connected
             && frame.activity.last().is_some_and(|sample| {
                 frame.time.raw().saturating_sub(sample.at.raw()) < (1u128 << 64)
@@ -1013,10 +1011,10 @@ impl Render for Tool {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.player.presentation();
         let filename = frame
-            .eeprom
+            .document
             .as_deref()
             .map(settings::filename)
-            .unwrap_or_else(|| "Untitled EEPROM".into());
+            .unwrap_or_else(|| "Untitled".into());
         let title = format!("{} · {filename}", self.kind.name());
         window.set_window_title(&title);
         let content = if self.kind == Kind::Motion {

@@ -1,81 +1,145 @@
-use crate::{
-    state,
-    storage::{self, Binding, Persistent},
-    Id,
-};
-use anyhow::{ensure, Result};
-use hs_core::Machine;
+use crate::{document, Id};
+use anyhow::{ensure, Context, Result};
+use hs_core::{Machine, SaveStateInfo};
 use std::{
     path::PathBuf,
-    sync::{
-        mpsc::{self, Receiver, Sender},
-        Arc,
-    },
+    sync::mpsc::{self, Receiver, Sender},
     thread,
 };
+
+/// Where a walker comes from.
+pub enum Source {
+    /// A new walker with a blank EEPROM.
+    Blank,
+    /// A new walker from an EEPROM image, which is never written.
+    Eeprom(PathBuf),
+    /// An untitled walker from a save state.
+    State(PathBuf),
+    /// A session document.
+    Document(PathBuf),
+    /// A recovery snapshot, attached to the document it was taken from.
+    Recovered {
+        path: PathBuf,
+        document: Option<PathBuf>,
+    },
+}
 
 pub(crate) enum Job {
     Open {
         id: Id,
-        firmware: PathBuf,
-        eeprom: Option<PathBuf>,
+        source: Source,
+        firmware: Option<PathBuf>,
     },
     ReadFirmware {
         id: Id,
         firmware: PathBuf,
     },
-    Commit {
-        id: Id,
-        image: Persistent,
-    },
-    SaveEepromAs {
-        id: Id,
-        path: PathBuf,
-        image: Persistent,
-    },
     Write {
         id: Id,
         path: PathBuf,
         bytes: Vec<u8>,
+        kind: Written,
     },
     Load {
         id: Id,
         path: PathBuf,
     },
-    Capture {
+    Recover {
         id: Id,
-        path: PathBuf,
-        bytes: Vec<u8>,
+        at: hs_core::Time,
+        recovery: Recovery,
     },
-    Close(Id),
+    /// Write the document if asked, then keep or remove the recovery
+    /// snapshot, and close.
+    Close {
+        id: Id,
+        document: Option<(PathBuf, Vec<u8>)>,
+        recovery: Option<Recovery>,
+    },
+}
+
+/// A session's recovery snapshot, with the document it belongs to in a file
+/// beside it, or `None` to remove both.
+pub(crate) struct Recovery {
+    pub path: PathBuf,
+    pub snapshot: Option<(Vec<u8>, Option<PathBuf>)>,
+}
+
+impl Recovery {
+    fn apply(self) -> Result<()> {
+        let beside = self.path.with_extension("document");
+        let remove = |path: &std::path::Path| match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        match self.snapshot {
+            Some((bytes, document)) => {
+                document::atomic(&self.path, &bytes)?;
+                match document {
+                    Some(path) => document::atomic(&beside, path.to_string_lossy().as_bytes())?,
+                    None => remove(&beside)?,
+                }
+            }
+            None => {
+                remove(&self.path)?;
+                remove(&beside)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The recovery snapshots left by an earlier run, with their documents.
+pub fn recovered(directory: &std::path::Path) -> Vec<(PathBuf, Option<PathBuf>)> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.extension()? == "hachi").then_some(path)
+        })
+        .map(|path| {
+            let document = std::fs::read_to_string(path.with_extension("document"))
+                .ok()
+                .map(PathBuf::from);
+            (path, document)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// What a write was for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// The session document, as of this walker time.
+    Document(hs_core::Time, bool),
+    Recovery(hs_core::Time),
+    State,
+    File,
+}
+
+pub(crate) struct Opened {
+    pub machine: Machine,
+    pub document: Option<PathBuf>,
+    pub recovery: Option<PathBuf>,
+    pub metadata: Vec<u8>,
+    /// Seconds the clock fell behind since the state was captured.
+    pub behind: Option<u64>,
 }
 
 pub(crate) enum Reply {
-    Opened {
-        id: Id,
-        machine: Box<Machine>,
-        firmware: Arc<Vec<u8>>,
-        path: Option<PathBuf>,
-        slots: [Option<u64>; 10],
-    },
+    Opened(Id, Box<Opened>),
     FirmwareLoaded {
         id: Id,
-        firmware: Arc<Vec<u8>>,
+        firmware: Vec<u8>,
         path: PathBuf,
-    },
-    Saved {
-        id: Id,
-        path: PathBuf,
-        slots: [Option<u64>; 10],
     },
     Written {
         id: Id,
         path: PathBuf,
-    },
-    StateWritten {
-        id: Id,
-        path: PathBuf,
-        slots: [Option<u64>; 10],
+        kind: Written,
     },
     Loaded {
         id: Id,
@@ -99,152 +163,125 @@ impl Files {
     }
 }
 
+fn firmware(path: &std::path::Path) -> Result<Vec<u8>> {
+    let firmware = document::read(path)?;
+    ensure!(
+        firmware.len() == 49_152,
+        "Firmware must contain 49,152 bytes"
+    );
+    Ok(firmware)
+}
+
+fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
+    let firmware = || firmware(firmware_path.as_deref().context("Open firmware first")?);
+    let fresh = |machine| Opened {
+        machine,
+        document: None,
+        recovery: None,
+        metadata: Vec::new(),
+        behind: None,
+    };
+    let (path, document, recovery) = match source {
+        Source::Blank => {
+            let images = hs_core::Images::new(&firmware()?, &[0xff; 65_536])?;
+            return Ok(fresh(Machine::new(&images)?));
+        }
+        Source::Eeprom(path) => return Ok(fresh(document::import_eeprom(&firmware()?, &path)?)),
+        Source::State(path) => (path, None, None),
+        Source::Document(path) => (path.clone(), Some(path), None),
+        Source::Recovered { path, document } => (path.clone(), document, Some(path)),
+    };
+    let bytes = document::read(&path)?;
+    let info = SaveStateInfo::inspect(&bytes)?;
+    // A firmware file is needed only by a state without its flash.
+    let firmware = if info.flash { None } else { Some(firmware()?) };
+    let machine = Machine::from_save_state(&bytes, firmware.as_deref())?;
+    let behind = info.wall.and_then(|wall| {
+        let seconds = (chrono::Utc::now().timestamp_millis() - wall.unix_millis) / 1000;
+        u64::try_from(seconds).ok().filter(|&s| s >= 60)
+    });
+    Ok(Opened {
+        machine,
+        metadata: document::metadata(&bytes),
+        document,
+        recovery,
+        behind,
+    })
+}
+
 pub(crate) fn start() -> (Files, Receiver<Reply>) {
     let (send, receive) = mpsc::channel();
     let (responses, replies) = mpsc::channel();
     thread::Builder::new()
         .name("hachistep-files".into())
         .spawn(move || {
-            let mut bindings =
-                std::collections::BTreeMap::<Id, (Option<Binding>, Arc<Vec<u8>>)>::new();
             for job in receive {
                 let (id, operation, result): (Id, _, Result<Reply>) = match job {
                     Job::Open {
                         id,
+                        source,
                         firmware,
-                        eeprom,
                     } => (
                         id,
                         "Open",
-                        (|| {
-                            let firmware = Arc::new(storage::read(&firmware)?);
-                            ensure!(
-                                firmware.len() == 49_152,
-                                "Firmware must contain 49,152 bytes"
-                            );
-                            let (binding, machine) = match eeprom {
-                                Some(path) => {
-                                    let (binding, machine) =
-                                        Binding::open(&path, false, &firmware)?;
-                                    (Some(binding), machine)
-                                }
-                                None => (
-                                    None,
-                                    Machine::new(&hs_core::Images::new(
-                                        &firmware,
-                                        &[0xff; 65_536],
-                                    )?)?,
-                                ),
-                            };
-                            let path = binding.as_ref().map(|binding| binding.path.clone());
-                            let slots = path
-                                .as_ref()
-                                .map(|path| state::slots(path))
-                                .unwrap_or([None; 10]);
-                            bindings.insert(id, (binding, firmware.clone()));
-                            Ok(Reply::Opened {
-                                id,
-                                machine: Box::new(machine),
-                                firmware,
-                                path,
-                                slots,
-                            })
-                        })(),
+                        open(source, firmware).map(|opened| Reply::Opened(id, Box::new(opened))),
                     ),
                     Job::ReadFirmware { id, firmware: path } => (
                         id,
                         "Reload firmware",
-                        (|| {
-                            let firmware = Arc::new(storage::read(&path)?);
-                            ensure!(
-                                firmware.len() == 49_152,
-                                "Firmware must contain 49,152 bytes"
-                            );
-                            if let Some((_, active)) = bindings.get_mut(&id) {
-                                *active = firmware.clone();
-                            }
-                            Ok(Reply::FirmwareLoaded { id, firmware, path })
-                        })(),
+                        firmware(&path).map(|firmware| Reply::FirmwareLoaded {
+                            id,
+                            firmware,
+                            path,
+                        }),
                     ),
-                    Job::Commit { id, image } => (
+                    Job::Write {
                         id,
-                        "EEPROM",
-                        (|| {
-                            let (binding, _) = bindings
-                                .get_mut(&id)
-                                .ok_or_else(|| anyhow::anyhow!("Player closed"))?;
-                            let binding = binding.as_mut().ok_or_else(|| {
-                                anyhow::anyhow!("Choose an EEPROM filename first")
-                            })?;
-                            binding.commit(image)?;
-                            Ok(Reply::Saved {
-                                id,
-                                path: binding.path.clone(),
-                                slots: state::slots(&binding.path),
-                            })
-                        })(),
-                    ),
-                    Job::SaveEepromAs { id, path, image } => (
+                        path,
+                        bytes,
+                        kind,
+                    } => (
                         id,
-                        "EEPROM",
-                        (|| {
-                            let canonical = path.canonicalize().ok();
-                            ensure!(
-                                !bindings.iter().any(|(other, (binding, _))| *other != id
-                                    && binding.as_ref().is_some_and(
-                                        |binding| Some(&binding.path) == canonical.as_ref()
-                                    )),
-                                "EEPROM is open in another player"
-                            );
-                            let (binding, firmware) = bindings
-                                .get_mut(&id)
-                                .ok_or_else(|| anyhow::anyhow!("Player closed"))?;
-                            if let Some(binding) = binding {
-                                binding.save_as(&path, image, firmware)?;
-                            } else {
-                                let (mut replacement, _) =
-                                    Binding::open(&path, !path.exists(), firmware)?;
-                                replacement.commit(image)?;
-                                *binding = Some(replacement);
-                            }
-                            let binding = binding.as_ref().unwrap();
-                            Ok(Reply::Saved {
-                                id,
-                                path: binding.path.clone(),
-                                slots: state::slots(&binding.path),
-                            })
-                        })(),
-                    ),
-                    Job::Write { id, path, bytes } => (
-                        id,
-                        "Write file",
-                        storage::atomic(&path, &bytes).map(|()| Reply::Written { id, path }),
+                        match kind {
+                            Written::Document(..) => "Save",
+                            _ => "Write file",
+                        },
+                        document::atomic(&path, &bytes).map(|()| Reply::Written { id, path, kind }),
                     ),
                     Job::Load { id, path } => (
                         id,
                         "Load state",
-                        storage::read(&path).map(|bytes| Reply::Loaded { id, bytes }),
+                        document::read(&path).map(|bytes| Reply::Loaded { id, bytes }),
                     ),
-                    Job::Capture { id, path, bytes } => (
+                    Job::Recover { id, at, recovery } => {
+                        let path = recovery.path.clone();
+                        (
+                            id,
+                            "Recovery",
+                            recovery.apply().map(|()| Reply::Written {
+                                id,
+                                path,
+                                kind: Written::Recovery(at),
+                            }),
+                        )
+                    }
+                    Job::Close {
                         id,
-                        "Save state",
+                        document,
+                        recovery,
+                    } => (
+                        id,
+                        "Save",
                         (|| {
-                            if let Some(parent) = path.parent() {
-                                std::fs::create_dir_all(parent)?;
+                            if let Some((path, bytes)) = document {
+                                document::atomic(&path, &bytes)?;
                             }
-                            storage::atomic(&path, &bytes)?;
-                            let slots = bindings
-                                .get(&id)
-                                .and_then(|(binding, _)| binding.as_ref())
-                                .map(|binding| state::slots(&binding.path))
-                                .unwrap_or([None; 10]);
-                            Ok(Reply::StateWritten { id, path, slots })
+                            if let Some(recovery) = recovery {
+                                recovery.apply()?;
+                            }
+                            Ok(Reply::Closed(id))
                         })(),
                     ),
-                    Job::Close(id) => {
-                        bindings.remove(&id);
-                        (id, "Close", Ok(Reply::Closed(id)))
-                    }
                 };
                 let reply = result.unwrap_or_else(|error| Reply::Failed {
                     id,

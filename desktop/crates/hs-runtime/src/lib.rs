@@ -1,21 +1,22 @@
+mod document;
 mod files;
 mod melonds;
 mod motion;
 mod optical;
 mod sound;
 mod state;
-mod storage;
 mod tcp;
 
-use anyhow::{bail, ensure, Context, Result};
-use files::{Job, Reply};
+use anyhow::{ensure, Context, Result};
+pub use document::metadata;
+pub use files::{recovered, Source};
+use files::{Job, Recovery, Reply, Written};
 pub use gilrs::Button as GamepadButton;
 pub use hs_core::Buttons;
 use hs_core::{Audio, Event, Input, Machine, Output, Time, TimedInput};
 use motion::Motion;
 use optical::{Edge, Link};
 use sound::{Samples, Sound};
-pub use state::slot_path;
 use state::{PendingSession, RestorePoint};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -62,20 +63,15 @@ pub struct Runtime {
     gamepad_press: Arc<Mutex<Option<(u64, GamepadButton)>>>,
 }
 
-impl Default for Runtime {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Runtime {
-    pub fn new() -> Self {
+    /// A runtime that keeps each session's recovery snapshot in `recovery`.
+    pub fn new(recovery: PathBuf) -> Self {
         let (commands, receiver) = mpsc::channel();
         let gamepad_press = Arc::new(Mutex::new(None));
         let presses = gamepad_press.clone();
         let worker = thread::Builder::new()
             .name("hachistep-machines".into())
-            .spawn(move || Worker::new(receiver, presses).run())
+            .spawn(move || Worker::new(receiver, presses, recovery).run())
             .expect("create emulation worker")
             .thread()
             .clone();
@@ -98,6 +94,11 @@ impl Runtime {
         player.send(Command::Attach(presentation));
         player
     }
+    /// Whether sessions with a document save it as they run.
+    pub fn autosave(&self, enabled: bool) {
+        let _ = self.commands.send((0, Command::Autosave(enabled)));
+        self.worker.unpark();
+    }
     pub fn retry_audio(&self) {
         let _ = self.commands.send((0, Command::RetryAudio));
         self.worker.unpark();
@@ -113,9 +114,11 @@ impl Runtime {
 
 pub enum Command {
     Attach(Arc<Mutex<Presentation>>),
+    /// Open a walker. `firmware` is needed for a new walker and for a state
+    /// without its flash.
     Open {
-        firmware: PathBuf,
-        eeprom: Option<PathBuf>,
+        source: Source,
+        firmware: Option<PathBuf>,
     },
     ReloadFirmware(PathBuf),
     Buttons(Buttons),
@@ -132,16 +135,25 @@ pub enum Command {
     Mute(bool),
     RetryAudio,
     GamepadMapping([gilrs::Button; 3]),
-    SaveEepromAs(PathBuf),
+    /// Write the session document, to a new path or the current one.
+    Save(Option<PathBuf>),
+    ExportEeprom(PathBuf),
     SaveState(PathBuf),
+    /// The desktop's metadata, kept in the session document.
+    Metadata(Vec<u8>),
+    /// Whether to save documents as they run. Applies to every session.
+    Autosave(bool),
+    /// Bring the clock to now, as the firmware would have counted the time
+    /// since the session was saved.
+    CatchUp,
+    /// Leave the clock where the session was saved.
+    KeepTime,
     LoadState(PathBuf),
     UndoLoadState,
     WriteFile {
         path: PathBuf,
         bytes: Vec<u8>,
     },
-    SaveEeprom,
-    PrepareClose,
     Link(Id),
     Tcp {
         address: String,
@@ -152,8 +164,12 @@ pub enum Command {
         port: u16,
     },
     Disconnect,
-    Close,
-    CancelClose,
+    /// Close the session, writing its document first with `save`. With
+    /// `keep`, its recovery snapshot stays, to reopen at the next launch.
+    Close {
+        save: bool,
+        keep: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -165,7 +181,6 @@ pub struct Presentation {
     pub loading: bool,
     pub paused: bool,
     pub can_undo: bool,
-    pub slots: [Option<u64>; 10],
     pub walking: bool,
     pub cadence: u16,
     pub muted: bool,
@@ -174,15 +189,18 @@ pub struct Presentation {
     pub turbo_percent: u16,
     pub turbo: bool,
     pub time: Time,
-    pub eeprom: Option<PathBuf>,
+    pub document: Option<PathBuf>,
+    /// The desktop's metadata as the opened file held it.
+    pub metadata: Arc<[u8]>,
+    /// Seconds the clock fell behind while the session was closed.
+    pub behind: Option<u64>,
     pub firmware: String,
     pub peer: Option<Id>,
     pub connection: Connection,
     pub connection_address: Option<String>,
     pub melon_ds: bool,
-    pub saving: bool,
     pub modified: bool,
-    pub eeprom_error: Option<String>,
+    pub save_error: Option<String>,
     pub error: Option<String>,
     pub audio_error: Option<String>,
     pub audio_resets: u64,
@@ -193,7 +211,6 @@ pub struct Presentation {
     pub motion_samples: Arc<[hs_core::Acceleration]>,
     pub activity: Arc<[InfraredActivity]>,
     pub display_enabled: bool,
-    pub closing: bool,
     pub closed: bool,
     pub completion: Option<(u64, Completion)>,
 }
@@ -207,8 +224,9 @@ pub struct InfraredActivity {
 
 #[derive(Clone)]
 pub enum Completion {
-    SavedEeprom(PathBuf),
+    Saved(PathBuf),
     SavedState(PathBuf),
+    CaughtUp(hs_retail::CatchUp),
     LoadedState,
     UndidLoad,
     ReloadedFirmware(PathBuf),
@@ -224,7 +242,6 @@ impl Default for Presentation {
             loading: false,
             paused: false,
             can_undo: false,
-            slots: [None; 10],
             walking: false,
             cadence: 120,
             muted: false,
@@ -233,15 +250,16 @@ impl Default for Presentation {
             turbo_percent: 400,
             turbo: false,
             time: Time::ZERO,
-            eeprom: None,
+            document: None,
+            metadata: Arc::from([]),
+            behind: None,
             firmware: String::new(),
             peer: None,
             connection: Connection::Disconnected,
             connection_address: None,
             melon_ds: false,
-            saving: false,
             modified: false,
-            eeprom_error: None,
+            save_error: None,
             error: None,
             audio_error: None,
             audio_resets: 0,
@@ -252,7 +270,6 @@ impl Default for Presentation {
             motion_samples: Arc::from([]),
             activity: Arc::from([]),
             display_enabled: false,
-            closing: false,
             closed: false,
             completion: None,
         }
@@ -282,14 +299,21 @@ impl Presentation {
     }
 }
 
-enum SaveTarget {
-    Current,
-    Path(PathBuf),
+/// A file to write from a save state captured at the end of the
+/// instruction under way.
+enum Request {
+    State(PathBuf),
+    /// The session document; `true` reports it to the user.
+    Document(PathBuf, bool),
+    Recovery,
+    Close {
+        document: Option<PathBuf>,
+        keep: bool,
+    },
 }
 
 struct Session {
     machine: Machine,
-    firmware: Arc<Vec<u8>>,
     motion: Motion,
     next_motion: Time,
     reset_release: Option<Time>,
@@ -302,15 +326,18 @@ struct Session {
     speed_percent: u16,
     turbo_percent: u16,
     muted: bool,
-    dirty: bool,
-    saving: bool,
+    document: Option<PathBuf>,
+    metadata: Vec<u8>,
+    recovery: PathBuf,
+    /// The walker time the document holds, if it is current.
+    saved: Option<Time>,
+    /// The walker time of the last recovery snapshot.
+    recorded: Option<Time>,
+    persisted: Instant,
+    behind: Option<u64>,
+    requests: Vec<Request>,
+    /// Waiting for its document and snapshot to be written before closing.
     closing: bool,
-    pending_save: Option<SaveTarget>,
-    /// A save state to write once the walker reaches an instant with nothing
-    /// in flight, and the walker time by which it must.
-    state_request: Option<(PathBuf, Time)>,
-    /// A save state captured while running, awaiting its file.
-    captured: Option<Vec<u8>>,
     anchor: Instant,
     anchor_time: Time,
     speed_start: (Instant, Time),
@@ -325,13 +352,12 @@ struct Session {
 }
 
 impl Session {
-    fn new(machine: Machine, firmware: Arc<Vec<u8>>, samples: Samples, rate: u32) -> Result<Self> {
+    fn new(machine: Machine, recovery: PathBuf, samples: Samples, rate: u32) -> Result<Self> {
         let now = machine.now();
         let wall = Instant::now();
         let sound = machine.audio(rate)?;
         Ok(Self {
             machine,
-            firmware,
             motion: Motion::default(),
             next_motion: now,
             reset_release: None,
@@ -344,12 +370,15 @@ impl Session {
             speed_percent: 100,
             turbo_percent: 400,
             muted: false,
-            dirty: false,
-            saving: false,
+            document: None,
+            metadata: Vec::new(),
+            recovery,
+            saved: None,
+            recorded: None,
+            persisted: wall,
+            behind: None,
+            requests: Vec::new(),
             closing: false,
-            pending_save: None,
-            state_request: None,
-            captured: None,
             anchor: wall,
             anchor_time: now,
             speed_start: (wall, now),
@@ -408,9 +437,6 @@ impl Session {
             });
         }
     }
-    fn image(&self) -> storage::Persistent {
-        storage::Persistent::capture(&self.machine)
-    }
     fn target(&self) -> Time {
         let micros = self.anchor.elapsed().as_micros().min(u64::MAX as u128) as u64;
         Time::from_raw(
@@ -450,14 +476,11 @@ impl Session {
         inputs.sort_by_key(|input| input.at);
         inputs
     }
-    /// Run to `end`. With `capture`, a pending save state is taken at the
-    /// first instant with nothing in flight, where the run then stops.
     fn advance(
         &mut self,
         end: Time,
         mut inputs: Vec<TimedInput>,
         stop_on_ir: bool,
-        capture: bool,
     ) -> Result<Vec<Edge>> {
         let now = self.machine.now();
         if let Some(tcp) = &mut self.tcp {
@@ -468,22 +491,13 @@ impl Session {
             sound: &mut self.sound,
             samples: Vec::new(),
             edges: Vec::new(),
-            dirty: false,
             error: None,
             stop_on_ir,
         };
         self.machine.run_until(end, &inputs, &mut sink)?;
-        if capture && self.state_request.is_some() && self.captured.is_none() {
-            let next = inputs.partition_point(|input| input.at < self.machine.now());
-            let (_, state) = self
-                .machine
-                .capture(&inputs[next..], &mut sink, &state_options())?;
-            self.captured = Some(state);
-        }
         if let Some(error) = sink.error {
             return Err(error);
         }
-        self.dirty |= sink.dirty;
         let Sink { edges, samples, .. } = sink;
         let end = self.machine.now();
         let count = self.inputs.partition_point(|input| input.at < end);
@@ -523,9 +537,9 @@ impl Session {
         self.enqueue_audio(samples);
         Ok(edges)
     }
-    /// Finish a paused walker's instruction and capture a save state. Sound
+    /// Finish the instruction under way and capture a save state. Sound
     /// from the interval is dropped.
-    fn seek_state(&mut self) -> Result<()> {
+    fn snapshot(&mut self) -> Result<Vec<u8>> {
         let end = self
             .machine
             .now()
@@ -536,7 +550,6 @@ impl Session {
             sound: &mut self.sound,
             samples: Vec::new(),
             edges: Vec::new(),
-            dirty: false,
             error: None,
             stop_on_ir: false,
         };
@@ -544,8 +557,6 @@ impl Session {
         if let Some(error) = sink.error {
             return Err(error);
         }
-        self.captured = Some(state);
-        self.dirty |= sink.dirty;
         let now = self.machine.now();
         let count = self.inputs.partition_point(|input| input.at < now);
         self.inputs.drain(..count);
@@ -553,8 +564,10 @@ impl Session {
         if self.reset_release.is_some_and(|at| at < now) {
             self.reset_release = None;
         }
-        self.reanchor();
-        Ok(())
+        if self.paused {
+            self.reanchor();
+        }
+        Ok(state)
     }
     fn finish_audio(&mut self) -> Result<()> {
         let mut samples = Vec::new();
@@ -618,8 +631,6 @@ impl Session {
     }
     fn restore(&mut self, saved: PendingSession, rate: u32, linked: bool) -> Result<()> {
         self.machine = saved.machine;
-        self.state_request = None;
-        self.captured = None;
         self.motion = saved.motion;
         self.motion_samples.clear();
         self.activity.clear();
@@ -648,9 +659,32 @@ impl Session {
                 input: Input::InfraredLevel(false),
             });
         }
-        self.dirty = true;
+        self.saved = None;
         self.reanchor();
         self.clear_audio(rate)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A recovery snapshot's file name, unique across runs.
+fn token(id: Id) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seed = format!("{nanos}-{}-{id}", std::process::id());
+    format!("{}.hachi", &hex(&document::hash(seed.as_bytes()))[..16])
+}
+
+fn retail(error: hs_retail::Error) -> anyhow::Error {
+    match error {
+        hs_retail::Error::Firmware => anyhow::anyhow!("Catching up needs the retail firmware"),
+        hs_retail::Error::Busy(_) => {
+            anyhow::anyhow!("The walker is busy. Leave it alone for a minute, then catch up")
+        }
+        error => anyhow::anyhow!("{error}"),
     }
 }
 
@@ -668,7 +702,6 @@ struct Sink<'a> {
     sound: &'a mut Audio,
     samples: Vec<i16>,
     edges: Vec<Edge>,
-    dirty: bool,
     error: Option<anyhow::Error>,
     stop_on_ir: bool,
 }
@@ -684,9 +717,6 @@ impl Output for Sink<'_> {
                 }) {
                     self.error = Some(error.into());
                 }
-            }
-            Event::NvCommit { .. } | Event::NvInterrupted { .. } | Event::NvByte { .. } => {
-                self.dirty = true
             }
             Event::Infrared { at, emitting } => {
                 self.edges.push(Edge { at, emitting });
@@ -713,12 +743,15 @@ struct Worker {
     gamepad_press: Arc<Mutex<Option<(u64, GamepadButton)>>>,
     mapping: [gilrs::Button; 3],
     focused: Option<Id>,
+    recovery: PathBuf,
+    autosave: bool,
 }
 
 impl Worker {
     fn new(
         receive: Receiver<(Id, Command)>,
         gamepad_press: Arc<Mutex<Option<(u64, GamepadButton)>>>,
+        recovery: PathBuf,
     ) -> Self {
         let (jobs, replies) = files::start();
         Self {
@@ -738,6 +771,8 @@ impl Worker {
                 gilrs::Button::DPadRight,
             ],
             focused: None,
+            recovery,
+            autosave: true,
         }
     }
     fn view(&self, id: Id, update: impl FnOnce(&mut Presentation)) {
@@ -792,7 +827,7 @@ impl Worker {
             }
             last = Instant::now();
             self.advance();
-            self.flush();
+            self.persist();
             if publish.elapsed() >= Duration::from_millis(16) {
                 self.publish();
                 publish = Instant::now();
@@ -830,10 +865,10 @@ impl Worker {
                 self.views.insert(id, view);
                 return Ok(());
             }
-            Command::Open { firmware, eeprom } => {
+            Command::Open { source, firmware } => {
                 ensure!(
                     !self.sessions.contains_key(&id),
-                    "Close the current EEPROM before opening another"
+                    "Close this walker before opening another"
                 );
                 self.view(id, |view| {
                     view.loading = true;
@@ -841,9 +876,13 @@ impl Worker {
                 });
                 self.jobs.send(Job::Open {
                     id,
+                    source,
                     firmware,
-                    eeprom,
                 })?;
+                return Ok(());
+            }
+            Command::Autosave(enabled) => {
+                self.autosave = enabled;
                 return Ok(());
             }
             Command::ReloadFirmware(firmware) => {
@@ -877,7 +916,12 @@ impl Worker {
                 return Ok(());
             }
             Command::WriteFile { path, bytes } => {
-                self.jobs.send(Job::Write { id, path, bytes })?;
+                self.jobs.send(Job::Write {
+                    id,
+                    path,
+                    bytes,
+                    kind: Written::File,
+                })?;
                 return Ok(());
             }
             Command::UndoLoadState => {
@@ -889,26 +933,39 @@ impl Worker {
                 });
                 return Ok(());
             }
-            Command::SaveState(path) => return self.request_state(id, path),
-            Command::Close => {
-                self.disconnect(id)?;
-                self.sessions.remove(&id);
-                self.jobs.send(Job::Close(id))?;
-                return Ok(());
+            Command::SaveState(path) => return self.request(id, Request::State(path)),
+            Command::Save(path) => {
+                let session = self.sessions.get(&id).context("Open firmware first")?;
+                let path = path
+                    .or_else(|| session.document.clone())
+                    .context("Choose where to save this walker")?;
+                self.view(id, |view| view.save_error = None);
+                return self.request(id, Request::Document(path, true));
             }
-            Command::PrepareClose => {
+            Command::Close { save, keep } => {
                 self.disconnect(id)?;
-                if let Some(session) = self.sessions.get_mut(&id) {
-                    ensure!(
-                        !session.machine.eeprom_busy() || !session.paused,
-                        "EEPROM programming is paused. Resume before closing."
-                    );
-                    session.release();
-                    session.closing = true;
-                } else {
-                    self.jobs.send(Job::Close(id))?;
-                }
-                return Ok(());
+                let Some(session) = self.sessions.get_mut(&id) else {
+                    self.jobs.send(Job::Close {
+                        id,
+                        document: None,
+                        recovery: None,
+                    })?;
+                    return Ok(());
+                };
+                let document = match save {
+                    true => Some(
+                        session
+                            .document
+                            .clone()
+                            .context("Choose where to save this walker")?,
+                    ),
+                    false => None,
+                };
+                session.release();
+                session.paused = true;
+                session.closing = true;
+                self.view(id, |view| view.save_error = None);
+                return self.request(id, Request::Close { document, keep });
             }
             Command::Release => {
                 if let Some(session) = self.sessions.get_mut(&id) {
@@ -1059,7 +1116,6 @@ impl Worker {
                         input: Input::ResetPin(false),
                     }],
                     false,
-                    false,
                 )?;
                 session.reset_release = Some(Time::from_raw(
                     session.machine.now().raw() + hs_core::Duration::from_micros(1000).raw(),
@@ -1079,20 +1135,29 @@ impl Worker {
                 session.muted = muted;
                 session.clear_audio(self.sound.rate)?;
             }
-            Command::SaveEepromAs(_) | Command::SaveEeprom => {
-                ensure!(
-                    !session.saving && session.pending_save.is_none(),
-                    "EEPROM is being saved"
-                );
-                ensure!(
-                    !session.machine.eeprom_busy() || !session.paused,
-                    "EEPROM programming is paused. Resume before saving."
-                );
-                session.pending_save = Some(match command {
-                    Command::SaveEepromAs(path) => SaveTarget::Path(path),
-                    _ => SaveTarget::Current,
-                });
-                self.view(id, |view| view.eeprom_error = None);
+            Command::ExportEeprom(path) => {
+                let bytes = session.machine.images().eeprom.to_vec();
+                self.jobs.send(Job::Write {
+                    id,
+                    path,
+                    bytes,
+                    kind: Written::File,
+                })?;
+            }
+            Command::Metadata(metadata) => session.metadata = metadata,
+            Command::KeepTime => session.behind = None,
+            Command::CatchUp => {
+                let behind = session.behind.context("The clock is current")?;
+                let clock = hs_retail::walk(&session.machine)
+                    .map_err(retail)?
+                    .clock
+                    .saturating_add(u32::try_from(behind).unwrap_or(u32::MAX));
+                let result =
+                    hs_retail::catch_up(&mut session.machine, clock, &[]).map_err(retail)?;
+                session.behind = None;
+                session.saved = None;
+                self.publish();
+                self.view(id, |view| view.completed(Completion::CaughtUp(result)));
             }
             Command::Tcp {
                 address,
@@ -1125,7 +1190,6 @@ impl Worker {
                 session.clear_audio(self.sound.rate)?;
                 session.tcp = Some(tcp::Tcp::melon_ds(port, thread::current()));
             }
-            Command::CancelClose => session.closing = false,
             _ => (),
         }
         self.view(id, |view| view.error = None);
@@ -1209,27 +1273,33 @@ impl Worker {
     }
     fn reply(&mut self, reply: Reply) {
         match reply {
-            Reply::Opened {
-                id,
-                machine,
-                firmware,
-                path,
-                slots,
-            } => {
-                let identity = storage::hash(&firmware)
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                match Session::new(*machine, firmware, self.sound.add(id), self.sound.rate) {
+            Reply::Opened(id, opened) => {
+                let files::Opened {
+                    machine,
+                    document,
+                    recovery,
+                    metadata,
+                    behind,
+                } = *opened;
+                let identity = hex(&machine.firmware_origin());
+                let fresh = recovery.is_none();
+                let recovery = recovery.unwrap_or_else(|| self.recovery.join(token(id)));
+                match Session::new(machine, recovery, self.sound.add(id), self.sound.rate) {
                     Ok(mut session) => {
-                        session.dirty = path.is_none();
+                        session.saved =
+                            (fresh && document.is_some()).then(|| session.machine.now());
+                        session.document = document.clone();
+                        session.metadata = metadata.clone();
+                        session.behind = behind;
+                        let modified = session.saved.is_none();
                         self.sessions.insert(id, session);
                         self.view(id, |view| {
                             view.ready = true;
+                            view.modified = modified;
                             view.loading = false;
-                            view.modified = path.is_none();
-                            view.eeprom = path;
-                            view.slots = slots;
+                            view.document = document;
+                            view.metadata = metadata.into();
+                            view.behind = behind;
                             view.firmware = identity;
                         });
                     }
@@ -1246,15 +1316,9 @@ impl Worker {
                     let mut images = hs_core::Images::new(&firmware, &current.eeprom[..])?;
                     images.eeprom_status = current.eeprom_status;
                     images.sensor_nonvolatile = current.sensor_nonvolatile;
-                    let machine = Machine::new(&images)?;
-                    let identity = storage::hash(&firmware)
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect();
-                    session.machine = machine;
-                    session.firmware = firmware;
-                    session.state_request = None;
-                    session.captured = None;
+                    session.machine = Machine::new(&images)?;
+                    session.saved = None;
+                    session.behind = None;
                     session.release();
                     session.fast = false;
                     session.turbo_toggle = false;
@@ -1265,13 +1329,14 @@ impl Worker {
                     session.next_motion = Time::ZERO;
                     session.reanchor();
                     session.clear_audio(self.sound.rate)?;
-                    Ok(identity)
+                    Ok(hex(&session.machine.firmware_origin()))
                 })();
                 match result {
                     Ok(identity) => {
                         self.publish();
                         self.view(id, |view| {
                             view.firmware = identity;
+                            view.behind = None;
                             view.error = None;
                             view.completed(Completion::ReloadedFirmware(path));
                         });
@@ -1279,44 +1344,48 @@ impl Worker {
                     Err(error) => self.view(id, |view| view.error = Some(format!("{error:#}"))),
                 }
             }
-            Reply::Saved { id, path, slots } => {
+            Reply::Written { id, path, kind } => {
                 if let Some(session) = self.sessions.get_mut(&id) {
-                    session.saving = false;
+                    match kind {
+                        Written::Document(at, _) => {
+                            session.document = Some(path.clone());
+                            session.saved = Some(at);
+                        }
+                        Written::Recovery(at) => session.recorded = Some(at),
+                        _ => (),
+                    }
                 }
-                self.view(id, |view| {
-                    view.completed(Completion::SavedEeprom(path.clone()));
-                    view.eeprom = Some(path);
-                    view.slots = slots;
-                    view.eeprom_error = None;
+                self.view(id, |view| match kind {
+                    Written::Document(_, notify) => {
+                        view.document = Some(path.clone());
+                        view.save_error = None;
+                        if notify {
+                            view.completed(Completion::Saved(path));
+                        }
+                    }
+                    Written::Recovery(_) => (),
+                    Written::State => view.completed(Completion::SavedState(path)),
+                    Written::File => view.completed(Completion::Written(path)),
                 });
             }
-            Reply::StateWritten { id, path, slots } => self.view(id, |view| {
-                view.slots = slots;
-                view.error = None;
-                view.completed(Completion::SavedState(path));
-            }),
-            Reply::Written { id, path } => self.view(id, |view| {
-                view.error = None;
-                view.completed(Completion::Written(path));
-            }),
             Reply::Failed {
                 id,
                 operation,
                 error,
             } => {
                 if let Some(session) = self.sessions.get_mut(&id) {
-                    if operation == "EEPROM" {
-                        session.saving = false;
-                        session.dirty = true;
+                    if operation == "Save" {
                         session.closing = false;
                     }
                 }
                 self.view(id, |view| {
                     view.loading = false;
-                    if operation == "EEPROM" {
-                        view.eeprom_error = Some(error);
-                    } else {
-                        view.error = Some(error);
+                    match operation {
+                        "Save" => view.save_error = Some(error),
+                        "Recovery" => {
+                            view.error = Some(format!("Could not keep a recovery copy: {error}"))
+                        }
+                        _ => view.error = Some(error),
                     }
                 });
             }
@@ -1366,7 +1435,7 @@ impl Worker {
             )
             .min(target);
             if end > session.machine.now() {
-                if let Err(error) = session.advance(end, Vec::new(), false, true) {
+                if let Err(error) = session.advance(end, Vec::new(), false) {
                     session.paused = true;
                     self.view(id, |view| view.error = Some(format!("{error:#}")));
                 }
@@ -1414,7 +1483,7 @@ impl Worker {
                         .sessions
                         .get_mut(&ids[other])
                         .unwrap()
-                        .advance(horizon, inputs, true, false)?;
+                        .advance(horizon, inputs, true)?;
                     let to = Time::from_raw(
                         self.sessions[&ids[other]].machine.now().raw()
                             - self.links[ix].origins[other].raw(),
@@ -1425,7 +1494,7 @@ impl Worker {
                         .sessions
                         .get_mut(&ids[first])
                         .unwrap()
-                        .advance(horizon, inputs, false, false)?;
+                        .advance(horizon, inputs, false)?;
                     let link = &mut self.links[ix];
                     for side in [first, other] {
                         link.consume(side, to);
@@ -1459,7 +1528,7 @@ impl Worker {
                 }
             }
         }
-        self.capture_states();
+        self.serve_requests();
         for (&id, session) in &mut self.sessions {
             if let Err(error) = session.finish_audio() {
                 session.paused = true;
@@ -1469,48 +1538,83 @@ impl Worker {
             }
         }
     }
-    /// Save a state once the walker reaches an instant with nothing in flight,
-    /// usually within milliseconds of running. A paused walker runs on to
-    /// one, unless it is linked, where that would leave its peer behind.
-    fn request_state(&mut self, id: Id, path: PathBuf) -> Result<()> {
-        let linked = self.links.iter().any(|link| link.ids.contains(&id));
-        let session = self.sessions.get_mut(&id).context("Open firmware first")?;
-        let deadline = session
-            .machine
-            .now()
-            .checked_add(hs_core::Duration::from_millis(1000))
-            .context("Walker time overflow")?;
-        session.state_request = Some((path, deadline));
-        if session.paused && !linked {
-            session.seek_state()?;
-        }
-        self.capture_states();
-        let session = &mut self.sessions.get_mut(&id).unwrap();
-        if session.paused && session.state_request.take().is_some() {
-            bail!("The walker is busy. Resume it to finish saving the state");
-        }
+    fn request(&mut self, id: Id, request: Request) -> Result<()> {
+        self.sessions
+            .get_mut(&id)
+            .context("Open firmware first")?
+            .requests
+            .push(request);
+        self.serve_requests();
         Ok(())
     }
-    fn capture_states(&mut self) {
+    /// Capture a save state for each session with files to write. A walker
+    /// finishes the instruction under way first, unless it is linked, where
+    /// that would leave its peer behind; then it waits for an instruction to
+    /// end as it runs.
+    fn serve_requests(&mut self) {
+        let linked: Vec<_> = self.links.iter().flat_map(|link| link.ids).collect();
         let mut failures = Vec::new();
         for (&id, session) in &mut self.sessions {
-            let Some((path, deadline)) = session.state_request.take() else {
+            if session.requests.is_empty() {
                 continue;
-            };
-            let state = match session.captured.take() {
-                Some(bytes) => Ok(bytes),
-                None => session.machine.save_state(&state_options()),
-            };
-            match state {
-                Ok(bytes) => {
-                    if let Err(error) = self.jobs.send(Job::Capture { id, path, bytes }) {
-                        failures.push((id, error));
-                    }
+            }
+            let state = if linked.contains(&id) {
+                match session.machine.save_state(&state_options()) {
+                    Err(hs_core::Error::Busy(_)) if !session.paused => continue,
+                    Err(hs_core::Error::Busy(_)) => Err(anyhow::anyhow!(
+                        "The walker is mid-instruction. Resume it to finish saving"
+                    )),
+                    state => state.map_err(anyhow::Error::from),
                 }
-                Err(hs_core::Error::Busy(_)) if session.machine.now() < deadline => {
-                    session.state_request = Some((path, deadline));
+            } else {
+                session.snapshot()
+            };
+            let requests = std::mem::take(&mut session.requests);
+            let state = match state {
+                Ok(state) => state,
+                Err(error) => {
+                    session.closing = false;
+                    failures.push((id, error));
+                    continue;
                 }
-                Err(error) => failures.push((id, anyhow::Error::from(error))),
+            };
+            let at = session.machine.now();
+            let document = |metadata: &[u8]| document::with_metadata(&state, metadata);
+            let recovery = |keep: bool| Recovery {
+                path: session.recovery.clone(),
+                snapshot: keep.then(|| (document(&session.metadata), session.document.clone())),
+            };
+            for request in requests {
+                let job = match request {
+                    Request::State(path) => Job::Write {
+                        id,
+                        path,
+                        bytes: state.clone(),
+                        kind: Written::State,
+                    },
+                    Request::Document(path, notify) => Job::Write {
+                        id,
+                        path,
+                        bytes: document(&session.metadata),
+                        kind: Written::Document(at, notify),
+                    },
+                    Request::Recovery => Job::Recover {
+                        id,
+                        at,
+                        recovery: recovery(true),
+                    },
+                    Request::Close {
+                        document: path,
+                        keep,
+                    } => Job::Close {
+                        id,
+                        document: path.map(|path| (path, document(&session.metadata))),
+                        recovery: Some(recovery(keep)),
+                    },
+                };
+                if let Err(error) = self.jobs.send(job) {
+                    failures.push((id, error));
+                }
             }
         }
         for (id, error) in failures {
@@ -1519,33 +1623,29 @@ impl Worker {
             });
         }
     }
-    fn flush(&mut self) {
-        let mut stopping = Vec::new();
-        for (&id, session) in &mut self.sessions {
-            if session.saving || session.machine.eeprom_busy() {
+    /// Every half minute, write each session's recovery snapshot and, with
+    /// autosave, its document, when the walker has changed since.
+    fn persist(&mut self) {
+        let autosave = self.autosave;
+        let mut due = false;
+        for session in self.sessions.values_mut() {
+            if session.closing || session.persisted.elapsed() < Duration::from_secs(30) {
                 continue;
             }
-            if let Some(path) = session.pending_save.take() {
-                let image = session.image();
-                let job = match path {
-                    SaveTarget::Path(path) => Job::SaveEepromAs { id, path, image },
-                    SaveTarget::Current => Job::Commit { id, image },
-                };
-                if self.jobs.send(job).is_ok() {
-                    session.dirty = false;
-                    session.saving = true;
+            session.persisted = Instant::now();
+            let now = Some(session.machine.now());
+            if autosave && session.saved != now {
+                if let Some(path) = session.document.clone() {
+                    session.requests.push(Request::Document(path, false));
                 }
-            } else if session.closing {
-                stopping.push(id);
             }
+            if session.recorded != now {
+                session.requests.push(Request::Recovery);
+            }
+            due |= !session.requests.is_empty();
         }
-        for id in stopping {
-            let session = self.sessions.get_mut(&id).unwrap();
-            if !session.paused {
-                session.paused = true;
-                session.reanchor();
-                let _ = session.clear_audio(self.sound.rate);
-            }
+        if due {
+            self.serve_requests();
         }
     }
     fn publish(&mut self) {
@@ -1579,9 +1679,9 @@ impl Worker {
                 view.speed_percent = session.speed_percent;
                 view.turbo_percent = session.turbo_percent;
                 view.turbo = session.fast;
-                view.saving = session.saving || session.pending_save.is_some();
-                view.modified = session.dirty || view.saving;
-                view.closing = session.closing;
+                view.modified = session.saved != Some(session.machine.now());
+                view.document = session.document.clone();
+                view.behind = session.behind;
                 view.peer = self.links.iter().find(|l| l.ids.contains(&id)).map(|l| {
                     if l.ids[0] == id {
                         l.ids[1]

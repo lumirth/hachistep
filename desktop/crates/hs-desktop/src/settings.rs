@@ -9,12 +9,6 @@ use std::{
     thread,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub(crate) struct Recent {
-    pub firmware: PathBuf,
-    pub eeprom: PathBuf,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SavedPalette {
     pub id: String,
@@ -32,6 +26,72 @@ pub(crate) struct WalkerPreferences {
     pub muted: Option<bool>,
     pub raw: bool,
     pub status: bool,
+}
+
+/// What a session document keeps for the desktop, in its `desk` chunk.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Metadata {
+    /// Names the session's state slots; copies of a document share them.
+    pub id: String,
+    pub firmware: Option<PathBuf>,
+    pub slot: u8,
+    #[serde(flatten)]
+    pub options: WalkerPreferences,
+}
+
+impl Metadata {
+    pub fn read(bytes: &[u8]) -> Self {
+        let mut metadata: Self = serde_json::from_slice(bytes).unwrap_or_default();
+        if metadata.id.is_empty() {
+            use std::hash::{BuildHasher, Hasher};
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos()),
+            );
+            metadata.id = format!("{:016x}", hasher.finish());
+        }
+        metadata.slot = metadata.slot.clamp(1, 10);
+        metadata
+    }
+    pub fn bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+    /// The file of state slot `slot`, in the app's data folder.
+    pub fn slot_path(&self, slot: u8) -> Option<PathBuf> {
+        let id: String = self
+            .id
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        (!id.is_empty()).then(|| {
+            data_dir()
+                .join("slots")
+                .join(id)
+                .join(format!("slot-{slot}.pwstate"))
+        })
+    }
+    /// When each slot was saved, in seconds since 1970.
+    pub fn slots(&self) -> [Option<u64>; 10] {
+        std::array::from_fn(|index| {
+            let metadata = fs::metadata(self.slot_path(index as u8 + 1)?).ok()?;
+            metadata.is_file().then(|| {
+                metadata
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |age| age.as_secs())
+            })
+        })
+    }
+}
+
+pub(crate) fn data_dir() -> PathBuf {
+    ProjectDirs::from("", "", "hachistep")
+        .map(|p| p.data_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("hachistep"))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -59,9 +119,8 @@ pub(crate) struct Preferences {
     pub walk_key: String,
     pub cadence: u16,
     pub hotkeys: BTreeMap<String, String>,
-    pub walkers: BTreeMap<PathBuf, WalkerPreferences>,
-    pub slots: BTreeMap<PathBuf, u8>,
-    pub recent: Vec<Recent>,
+    pub autosave: bool,
+    pub recent_documents: Vec<PathBuf>,
     pub recent_firmware: Vec<PathBuf>,
 }
 
@@ -89,9 +148,8 @@ impl Default for Preferences {
             walk_key: "w".into(),
             cadence: 120,
             hotkeys: BTreeMap::new(),
-            walkers: BTreeMap::new(),
-            slots: BTreeMap::new(),
-            recent: Vec::new(),
+            autosave: true,
+            recent_documents: Vec::new(),
             recent_firmware: Vec::new(),
         }
     }
@@ -184,10 +242,6 @@ impl Preferences {
         if settings.keys.iter().any(String::is_empty) {
             settings.keys = ["a".into(), "s".into(), "d".into()];
         }
-        settings
-            .slots
-            .values_mut()
-            .for_each(|slot| *slot = (*slot).clamp(1, 10));
         if !(30..=240).contains(&settings.cadence) {
             settings.cadence = 120;
         }
@@ -222,11 +276,6 @@ impl Preferences {
                 }
             })
             .expect("create preferences worker");
-        if settings.recent_firmware.is_empty() {
-            for pair in settings.recent.clone().into_iter().rev() {
-                settings.remember_firmware(pair.firmware);
-            }
-        }
         (settings, send)
     }
     pub fn palette_named(&self, id: &str) -> Option<crate::lcd::Palette> {
@@ -443,12 +492,11 @@ impl Preferences {
             self.palette_id = id.to_owned();
         }
     }
-    pub fn remember(&mut self, pair: Recent) {
-        self.remember_firmware(pair.firmware.clone());
-        self.recent
-            .retain(|existing| existing.eeprom != pair.eeprom);
-        self.recent.insert(0, pair);
-        self.recent.truncate(12);
+    pub fn remember(&mut self, document: PathBuf) {
+        self.recent_documents
+            .retain(|existing| existing != &document);
+        self.recent_documents.insert(0, document);
+        self.recent_documents.truncate(12);
     }
     pub fn remember_firmware(&mut self, path: PathBuf) {
         self.recent_firmware.retain(|existing| existing != &path);

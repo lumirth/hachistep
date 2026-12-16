@@ -15,42 +15,53 @@ Then build:
 cargo run --manifest-path desktop/Cargo.toml -p hs-desktop --release --locked
 ```
 
-Firmware must be a raw 49,152-byte image; EEPROM images must contain 65,536 bytes.
-The first firmware you open becomes the default for new windows. Change it in
-**Settings → General**. Recent EEPROMs remember their last firmware and read it from
-disk when opened.
+Each window holds one walker session. **File → New Walker** starts one with a blank
+EEPROM from the default firmware, set in **Settings → General**. **File → Open…**
+takes a session (`.hachi`), a [save state](save-state.md) (`.pwstate`), a
+65,536-byte EEPROM image or 49,152-byte firmware, and so does dropping a file on a
+window. An imported EEPROM is read, never written: **File → Export EEPROM…** writes
+the walker's EEPROM to a new image. hachistep 0.7 kept flash, M95512 status bits and
+sensor calibration in a `.hachistep` file beside the EEPROM; importing applies it
+and leaves it as it was. State slots from 0.7 don't load.
+
+**File → Save** keeps the session as a `.hachi` document: a save state with the
+firmware and the window's options, which any save-state reader can load. With
+**Settings → General → Save sessions automatically** on (the default), a saved
+session writes itself every 30 seconds and when its window closes. Otherwise,
+closing a session with changes offers Save, Don't Save, or Cancel. Untitled sessions
+always ask.
+
+hachistep keeps a recovery copy of every open session in its data folder every 30
+seconds, apart from your documents. Quitting keeps them all, and the next launch
+reopens each window where it stopped, saved or not; after a crash, it reopens them
+from their last copies. A reopened session's clock resumes where it was saved. When
+that was more than a minute ago, hachistep offers to catch the clock up as the
+retail firmware would have counted the time; **System → Catch Up Clock** does so
+later. Loading a slot or fast-forwarding never makes the clock owe time.
 
 **File → Reload Firmware** (`Cmd/Ctrl+R`) reads the firmware file again and cold-boots
-the walker with its current EEPROM. **File → Change Firmware…** and dropping a firmware
-file on a window load different firmware the same way. **File → Auto-Reload Firmware**
-or `--watch-firmware` reloads whenever the file changes.
+the walker with its current EEPROM, M95512 status and sensor calibration. **File →
+Change Firmware…** loads different firmware the same way. **File → Auto-Reload
+Firmware** or `--watch-firmware` reloads whenever the file changes.
+`hachistep --firmware FILE [--eeprom FILE]` starts a walker from those files.
 
-EEPROM changes stay in memory until Save EEPROM or Save EEPROM As. A new EEPROM
-starts untitled; closing a modified session offers Save, Don't Save, or Cancel.
-Saving writes only the 65,536-byte EEPROM. If firmware modifies on-chip flash, M95512
-status bits, or BMA150 calibration, hachistep saves that extra state in an adjacent
-`.hachistep` file. Swapping or rebuilding firmware replaces flash while keeping the
-EEPROM, status, and calibration.
-
-State slots 1–10 live in `<eeprom>.states/` as [save states](save-state.md) of one
-walker, which later versions and other emulators can load. A save waits for an
-instant with nothing in flight, usually milliseconds; a paused, linked walker has to
-resume first. The selected slot is remembered per EEPROM. Loading a state pauses
-emulation and can be undone. Untitled EEPROMs can use state files; numbered slots
-become available after the EEPROM is saved.
+State slots 1–10 belong to a session and live in hachistep's data folder; copies of
+a `.hachi` share them. A slot saves at once, finishing the instruction under way; a
+linked walker waits for an instruction to end. Loading a state pauses emulation and
+can be undone, and refuses a state from other firmware than the walker runs.
 
 The **System** menu controls playback, mute, walking, and save states (**Quick Save**,
 **Quick Load**, and the **Save States** submenu). F1–F10 load slots; Shift+F1 through
 Shift+F10 save them. **Settings → Hotkeys** changes emulator shortcuts and held controls.
 
-LCD contrast, status bar, speed, fast-forward rate, walking pace, and mute are remembered
-per EEPROM. **Settings → General** sets playback defaults for new windows. Hold W to walk,
+Palette, status bar, speed, fast-forward rate, walking pace, mute and the quick slot
+are kept in the session. **Settings → General** sets playback defaults for new windows. Hold W to walk,
 or enable **System → Walk**. hachistep checks for updates once a day and offers
 **Restart to Update** when one is ready. Turn this off in **Settings → General**.
 
 **View → Palettes…** opens the Palettes window. Selecting a palette applies it at once.
 The window edits palettes with manual or blended midtones, imports and exports `.txt`
-files and clipboard text, and sets whether this EEPROM follows the default palette or
+files and clipboard text, and sets whether this session follows the default palette or
 keeps its own. Import and export use one record per line, background to foreground:
 `Name|PANEL|INK` blends the midtones and `Name|PANEL|LIGHT|DARK|INK` sets them.
 stickwalker uses the same format.
@@ -101,7 +112,8 @@ hacks that retain the retail driver and the standard Pokéwalker protocol. It re
 unrecognized drivers. The connection installs a temporary adapter in game RAM.
 Reset the game to remove the adapter.
 
-Launch firmware and an EEPROM directly (add `--watch-firmware` to reload on rebuild):
+Start a walker from firmware and an EEPROM image (add `--watch-firmware` to reload on
+rebuild):
 
 ```sh
 cargo run --manifest-path desktop/Cargo.toml -p hs-desktop --release --locked -- --firmware firmware.bin --eeprom alice.bin

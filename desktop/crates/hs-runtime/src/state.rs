@@ -1,29 +1,6 @@
 use crate::{motion::Motion, optical::Link, Id, Worker};
 use anyhow::{ensure, Context, Result};
 use hs_core::Machine;
-use std::path::{Path, PathBuf};
-
-pub fn slot_path(eeprom: &Path, slot: u8) -> PathBuf {
-    let mut directory = eeprom.as_os_str().to_owned();
-    directory.push(".states");
-    PathBuf::from(directory).join(format!("slot-{slot}.pwstate"))
-}
-
-pub(crate) fn slots(eeprom: &Path) -> [Option<u64>; 10] {
-    std::array::from_fn(|index| {
-        let metadata = std::fs::metadata(slot_path(eeprom, index as u8 + 1)).ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
-        Some(
-            metadata
-                .modified()
-                .ok()
-                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |age| age.as_secs()),
-        )
-    })
-}
 
 /// A walker as it was, for undoing a load. It stays in memory.
 pub(crate) struct PendingSession {
@@ -75,12 +52,24 @@ impl Worker {
         })
     }
 
-    /// Load a save state into this walker. It runs from the state's own
-    /// flash when it has one; either way the state must name this walker's
-    /// firmware. The load can be undone.
+    /// Load a save state into this walker. The state must come from the
+    /// firmware this walker started from; one without its flash runs this
+    /// walker's. The load can be undone.
     pub(crate) fn restore(&mut self, id: Id, bytes: &[u8]) -> Result<()> {
         let session = self.sessions.get(&id).context("Open firmware first")?;
-        let machine = Machine::from_save_state(bytes, Some(&session.firmware))?;
+        let info = hs_core::SaveStateInfo::inspect(bytes)?;
+        ensure!(
+            info.firmware_sha256 == session.machine.firmware_origin(),
+            "This state comes from other firmware than this walker runs"
+        );
+        let machine = if info.flash {
+            Machine::from_save_state(bytes, None)?
+        } else {
+            let flash = session.machine.images().flash;
+            Machine::from_save_state(bytes, Some(&flash[..])).context(
+                "This state leaves out its firmware, and this walker's flash has changed",
+            )?
+        };
         let loaded = PendingSession {
             next_motion: machine.now(),
             machine,

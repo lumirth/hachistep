@@ -799,6 +799,27 @@ impl Settings {
             .child(
                 v_flex()
                     .gap_3()
+                    .child(crate::theme::settings_heading("Sessions", cx))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_4()
+                            .child("Save sessions automatically")
+                            .child(
+                                Switch::new("autosave")
+                                    .accessibility_label("Save sessions automatically")
+                                    .checked(p.autosave)
+                                    .on_change(cx.listener(|view, enabled: &bool, _, cx| {
+                                        view.update(|p| p.autosave = *enabled, cx);
+                                        cx.global::<Desktop>().runtime.autosave(*enabled);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(component::separator::Separator::horizontal())
+            .child(
+                v_flex()
+                    .gap_3()
                     .child(crate::theme::settings_heading("New windows", cx))
                     .child(self.speed_choice("default-speed", "Speed", p.speed, false, cx))
                     .child(self.speed_choice("turbo-speed", "Fast-forward rate", p.turbo, true, cx))

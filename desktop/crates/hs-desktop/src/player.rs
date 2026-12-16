@@ -2,7 +2,7 @@ use crate::{
     commands::{self, Intent},
     lcd,
     menu_bar::MenuBar,
-    settings::{self, Recent},
+    settings::{self, Metadata},
     theme, Desktop,
 };
 use gpui_kit::{
@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use hs_runtime::{Buttons, Command, Player, Presentation};
+use hs_runtime::{Buttons, Command, Player, Presentation, Source};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -25,8 +25,9 @@ use std::{
 pub(crate) enum FileCommand {
     Firmware,
     ChangeFirmware,
-    Eeprom,
-    SaveEepromAs,
+    Open,
+    SaveAs,
+    ExportEeprom,
     SaveState,
     LoadState,
     Screenshot,
@@ -35,20 +36,53 @@ pub(crate) enum FileCommand {
 #[derive(Clone, Copy)]
 enum Closing {
     Open,
-    Preparing(bool),
+    /// Asking whether to save; `true` resumes the walker on cancel.
     Prompt(bool),
+    /// Saving an untitled session under a new name before closing.
     Saving(bool),
     Committed,
 }
 impl Closing {
     fn resume(self) -> bool {
-        matches!(
-            self,
-            Self::Preparing(true) | Self::Prompt(true) | Self::Saving(true)
-        )
+        matches!(self, Self::Prompt(true) | Self::Saving(true))
     }
     fn pending(self) -> bool {
-        matches!(self, Self::Preparing(_) | Self::Prompt(_) | Self::Saving(_))
+        matches!(self, Self::Prompt(_) | Self::Saving(_))
+    }
+}
+
+/// What a file holds, by its extension or size.
+pub(crate) enum FileKind {
+    Document,
+    State,
+    Eeprom,
+    Firmware,
+}
+
+pub(crate) fn kind(path: &std::path::Path) -> Result<FileKind, String> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("hachi") => return Ok(FileKind::Document),
+        Some("pwstate") => return Ok(FileKind::State),
+        _ => (),
+    }
+    match std::fs::metadata(path).map(|m| m.len()) {
+        Ok(65_536) => Ok(FileKind::Eeprom),
+        Ok(49_152) => Ok(FileKind::Firmware),
+        Ok(_) => Err(format!(
+            "{} is not a session, save state, 64 KiB EEPROM image or 48 KiB firmware image",
+            settings::filename(path)
+        )),
+        Err(error) => Err(format!("{}: {error}", settings::filename(path))),
+    }
+}
+
+/// The name an imported walker goes by until it is saved.
+fn title(source: &Source) -> Option<String> {
+    match source {
+        Source::Eeprom(path) | Source::State(path) => path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned()),
+        _ => None,
     }
 }
 
@@ -62,12 +96,16 @@ pub(crate) struct PlayerView {
     watch_seen: Option<(std::time::SystemTime, u64, Instant)>,
     last_watch_check: Instant,
     wake_hold: bool,
-    new_after_firmware: bool,
-    requested: Option<Recent>,
-    options: settings::WalkerPreferences,
+    /// A walker to open once firmware is chosen: blank, or from an EEPROM.
+    after_firmware: Option<Option<PathBuf>>,
+    metadata: Metadata,
+    /// The name of the file an untitled walker was imported from.
+    title: Option<String>,
+    slots: [Option<u64>; 10],
     walk_held: Option<bool>,
     notice: Option<(String, Instant, bool)>,
-    pending: Option<(Player, PathBuf, Option<PathBuf>)>,
+    /// A walker being opened, with its firmware and title.
+    pending: Option<(Player, Option<PathBuf>, Option<String>)>,
     focus: FocusHandle,
     buttons: Buttons,
     scale: u8,
@@ -94,17 +132,15 @@ impl PlayerView {
         &self.player
     }
     pub fn filename(&self) -> String {
+        if !self.presentation.ready {
+            return "hachistep".into();
+        }
         self.presentation
-            .eeprom
+            .document
             .as_deref()
             .map(settings::filename)
-            .unwrap_or_else(|| {
-                if self.presentation.ready {
-                    "Untitled EEPROM".into()
-                } else {
-                    "hachistep".into()
-                }
-            })
+            .or_else(|| self.title.clone())
+            .unwrap_or_else(|| "Untitled".into())
     }
     pub(crate) fn presentation(&self) -> &Presentation {
         &self.presentation
@@ -164,7 +200,11 @@ impl PlayerView {
         let focused = cx.on_focus(&focus, window, |view, _, _| {
             view.player.send(Command::Focus(true))
         });
-        let release = cx.on_release(|view, _| view.begin_close());
+        let release = cx.on_release(|view, _| {
+            if matches!(view.closing, Closing::Open) {
+                view.close(false, true);
+            }
+        });
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |view, cx| {
@@ -194,10 +234,11 @@ impl PlayerView {
             watch_seen: None,
             last_watch_check: Instant::now(),
             wake_hold: false,
-            new_after_firmware: false,
+            after_firmware: None,
             firmware,
-            requested: None,
-            options: settings::WalkerPreferences::default(),
+            metadata: Metadata::default(),
+            title: None,
+            slots: [None; 10],
             walk_held: None,
             notice: None,
             pending: None,
@@ -228,29 +269,32 @@ impl PlayerView {
                 .map_or(self.status, |(status, _, _)| status);
             self.layout(status, margin, window);
         }
-        if let Some(pair) = self.requested.take() {
-            self.resolve_pair(pair, window, cx);
-        }
-
-        if let Some((player, firmware, eeprom)) = &self.pending {
+        if let Some((player, _, _)) = &self.pending {
             let view = player.presentation();
             if view.ready
                 && (!self.presentation.ready || !self.player.presentation().is_connection_active())
             {
-                let player = player.clone();
-                let firmware = firmware.clone();
-                let eeprom = eeprom.clone();
-                self.player.send(Command::Close);
+                let (player, firmware, title) = self.pending.take().unwrap();
+                self.player.send(Command::Close {
+                    save: false,
+                    keep: false,
+                });
                 self.player = player;
-                self.pending = None;
-                self.firmware = Some(firmware.clone());
-                self.firmware_stamp = crate::firmware::stamp(&firmware);
+                self.title = title;
+                self.metadata = Metadata::read(&view.metadata);
+                if firmware.is_some() {
+                    self.metadata.firmware = firmware;
+                }
+                self.firmware = self.metadata.firmware.clone();
+                self.firmware_stamp = self.firmware.as_deref().and_then(crate::firmware::stamp);
                 self.watch_seen = None;
-                if let Some(eeprom) = eeprom {
-                    cx.global_mut::<Desktop>()
-                        .preferences
-                        .remember(Recent { firmware, eeprom });
+                self.slots = self.metadata.slots();
+                if let Some(document) = view.document.clone() {
+                    cx.global_mut::<Desktop>().preferences.remember(document);
                     crate::save_preferences(cx);
+                }
+                if let Some(behind) = view.behind {
+                    self.offer_catch_up(behind, window, cx);
                 }
                 let mapping = cx
                     .global::<Desktop>()
@@ -267,7 +311,10 @@ impl PlayerView {
                 }
                 self.apply_options(window, cx);
             } else if let Some(error) = view.error {
-                player.send(Command::Close);
+                player.send(Command::Close {
+                    save: false,
+                    keep: false,
+                });
                 self.pending = None;
                 self.error = Some(error);
             }
@@ -320,8 +367,19 @@ impl PlayerView {
             if let Some((_, result)) = &presentation.completion {
                 use hs_runtime::Completion;
                 let message = match result {
-                    Completion::SavedEeprom(path) => format!("Saved {}", settings::filename(path)),
+                    Completion::Saved(path) => {
+                        if let Closing::Saving(_) = self.closing {
+                            self.close(false, false);
+                        }
+                        format!("Saved {}", settings::filename(path))
+                    }
+                    Completion::CaughtUp(result) => match result.hours {
+                        0 => "The clock is current".into(),
+                        1 => "Caught up 1 hour".into(),
+                        hours => format!("Caught up {hours} hours"),
+                    },
                     Completion::SavedState(path) => {
+                        self.slots = self.metadata.slots();
                         let name = settings::filename(path);
                         if let Some(slot) = name
                             .strip_prefix("slot-")
@@ -349,18 +407,12 @@ impl PlayerView {
                         self.firmware = Some(path.clone());
                         self.firmware_stamp = crate::firmware::stamp(path);
                         self.watch_seen = None;
-                        if let Some(eeprom) = presentation.eeprom.clone() {
-                            cx.global_mut::<Desktop>().preferences.remember(Recent {
-                                firmware: path.clone(),
-                                eeprom,
-                            });
-                            crate::save_preferences(cx);
-                        } else {
-                            cx.global_mut::<Desktop>()
-                                .preferences
-                                .remember_firmware(path.clone());
-                            crate::save_preferences(cx);
-                        }
+                        self.metadata.firmware = Some(path.clone());
+                        self.remember_options();
+                        cx.global_mut::<Desktop>()
+                            .preferences
+                            .remember_firmware(path.clone());
+                        crate::save_preferences(cx);
                         format!("Reloaded {}", settings::filename(path))
                     }
                     Completion::Written(path) => format!("Saved {}", settings::filename(path)),
@@ -406,71 +458,32 @@ impl PlayerView {
             || self.presentation.ready != presentation.ready
             || self.presentation.paused != presentation.paused
             || self.presentation.walking != presentation.walking
-            || self.presentation.eeprom != presentation.eeprom
+            || self.presentation.document != presentation.document
+            || self.presentation.behind != presentation.behind
             || self.presentation.peer != presentation.peer
             || self.presentation.connection != presentation.connection
             || self.presentation.melon_ds != presentation.melon_ds
-            || self.presentation.eeprom_error != presentation.eeprom_error
+            || self.presentation.save_error != presentation.save_error
             || self.presentation.contrast != presentation.contrast
             || self.presentation.speed_percent != presentation.speed_percent
             || self.presentation.turbo != presentation.turbo
             || self.presentation.muted != presentation.muted
             || self.presentation.can_undo != presentation.can_undo
-            || self.presentation.slots != presentation.slots
             || self.status
-            || self.presentation.saving != presentation.saving
             || self.presentation.modified != presentation.modified;
-        if self.presentation.eeprom != presentation.eeprom {
-            if let (Some(firmware), Some(eeprom)) = (&self.firmware, &presentation.eeprom) {
-                cx.global_mut::<Desktop>().preferences.remember(Recent {
-                    firmware: firmware.clone(),
-                    eeprom: eeprom.clone(),
-                });
-                crate::save_preferences(cx);
-            }
-            if let Some(path) = &presentation.eeprom {
+        if self.presentation.document != presentation.document {
+            if let Some(document) = &presentation.document {
                 cx.global_mut::<Desktop>()
                     .preferences
-                    .walkers
-                    .insert(path.clone(), self.options.clone());
+                    .remember(document.clone());
                 crate::save_preferences(cx);
             }
         }
         self.presentation = presentation;
-        window.set_window_edited(self.presentation.modified);
-        if self.closing.pending()
-            && self.presentation.closing
-            && self.presentation.paused
-            && !self.presentation.saving
-            && !self.presentation.is_connection_active()
-        {
-            if !self.presentation.modified {
-                self.finish_close();
-            } else if let Closing::Preparing(resume) = self.closing {
-                self.closing = Closing::Prompt(resume);
-                let receiver = window.prompt(
-                    PromptLevel::Warning,
-                    &format!("Save changes to \"{}\"?", self.filename()),
-                    None,
-                    &["Save", "Cancel", "Don't Save"],
-                    cx,
-                );
-                cx.spawn_in(window, async move |view, cx| {
-                    let answer = receiver.await.unwrap_or(1);
-                    let _ = cx.update(|window, cx| {
-                        view.update(cx, |view, cx| match answer {
-                            0 => {
-                                view.closing = Closing::Saving(view.closing.resume());
-                                view.save_eeprom(window, cx);
-                            }
-                            2 => view.finish_close(),
-                            _ => view.cancel_close(cx),
-                        })
-                    });
-                })
-                .detach();
-            }
-        }
+        // An autosaved document is never left with changes to lose.
+        let autosaved =
+            cx.global::<Desktop>().preferences.autosave && self.presentation.document.is_some();
+        window.set_window_edited(self.presentation.modified && !autosaved);
         let title = if self.presentation.ready {
             self.filename()
         } else {
@@ -479,18 +492,19 @@ impl PlayerView {
         window.set_window_title(&title);
         if let Some(error) = self
             .presentation
-            .eeprom_error
+            .save_error
             .clone()
             .or(self.presentation.error.clone())
             .or(self.error.clone())
         {
             if self.last_error.as_ref() != Some(&error) {
                 self.last_error = Some(error.clone());
-                if self.closing.pending() {
+                let saving = self.presentation.save_error.is_some();
+                if self.closing.pending() || saving && matches!(self.closing, Closing::Committed) {
                     self.cancel_close(cx);
                 }
                 self.release();
-                if self.presentation.eeprom_error.is_none() {
+                if !saving {
                     self.notify(error, true, cx);
                     if changed {
                         cx.notify();
@@ -499,7 +513,7 @@ impl PlayerView {
                 }
                 let owner = cx.weak_entity();
                 window.open_dialog(cx, move |dialog, _, _| {
-                    let dialog = dialog.title("Could not save EEPROM").child(error.clone());
+                    let dialog = dialog.title("Could not save").child(error.clone());
                     let save = owner.clone();
                     let state = owner.clone();
                     let retry = owner.clone();
@@ -508,24 +522,20 @@ impl PlayerView {
                             .flex()
                             .gap_2()
                             .flex_wrap()
-                            .child(Button::new("retry-eeprom").label("Retry").on_click(
+                            .child(Button::new("retry-save").label("Retry").on_click(
                                 move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let _ = retry.update(cx, |view, _| {
-                                        view.player.send(Command::SaveEeprom)
+                                    let _ = retry.update(cx, |view, cx| view.save(window, cx));
+                                },
+                            ))
+                            .child(Button::new("save-as").label("Save As…").on_click(
+                                move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = save.update(cx, |view, cx| {
+                                        view.choose(FileCommand::SaveAs, window, cx)
                                     });
                                 },
                             ))
-                            .child(
-                                Button::new("recover-eeprom")
-                                    .label("Save EEPROM As…")
-                                    .on_click(move |_, window, cx| {
-                                        window.close_dialog(cx);
-                                        let _ = save.update(cx, |view, cx| {
-                                            view.choose(FileCommand::SaveEepromAs, window, cx)
-                                        });
-                                    }),
-                            )
                             .child(Button::new("recover-state").label("Save State…").on_click(
                                 move |_, window, cx| {
                                     window.close_dialog(cx);
@@ -555,41 +565,26 @@ impl PlayerView {
             .filter(|id| preferences.palette_named(id).is_some());
         commands::MenuState::new(
             &self.presentation,
-            self.options.raw,
+            self.metadata.options.raw,
             self.status,
             self.scale,
             preferences,
-            self.selected_slot(cx),
+            self.metadata.slot,
+            self.slots,
         )
         .with_firmware(self.firmware.is_some(), self.auto_reload)
         .with_palette(override_id, &preferences.palette_id)
         .with_updates(crate::updates::menu(cx))
     }
 
-    fn selected_slot(&self, cx: &App) -> u8 {
-        self.presentation
-            .eeprom
-            .as_ref()
-            .and_then(|path| cx.global::<Desktop>().preferences.slots.get(path))
-            .copied()
-            .unwrap_or(1)
-    }
-
     fn select_slot(&mut self, slot: u8, cx: &mut App) {
-        if let Some(path) = &self.presentation.eeprom {
-            cx.global_mut::<Desktop>()
-                .preferences
-                .slots
-                .insert(path.clone(), slot.clamp(1, 10));
-            crate::save_preferences(cx);
-            self.install_menu(cx);
-        }
+        self.metadata.slot = slot.clamp(1, 10);
+        self.remember_options();
+        self.install_menu(cx);
     }
 
     fn slot(&mut self, slot: u8, load: bool) {
-        if let Some(eeprom) = &self.presentation.eeprom {
-            let path = hs_runtime::slot_path(eeprom, slot);
-
+        if let Some(path) = self.metadata.slot_path(slot) {
             self.player.send(if load {
                 Command::LoadState(path)
             } else {
@@ -612,12 +607,18 @@ impl PlayerView {
             self.menu_state = Some(menu);
         }
     }
-    pub fn begin_close(&mut self) {
+    /// Close the walker, saving its document first with `save`; with
+    /// `keep`, its recovery snapshot stays for the next launch.
+    fn close(&mut self, save: bool, keep: bool) {
+        let close = Command::Close {
+            save: false,
+            keep: false,
+        };
         if let Some((pending, _, _)) = self.pending.take() {
-            pending.send(Command::Close);
+            pending.send(close);
         }
         self.closing = Closing::Committed;
-        self.player.send(Command::Close);
+        self.player.send(Command::Close { save, keep });
     }
     pub fn release(&mut self) {
         if let Some(walking) = self.walk_held.take() {
@@ -630,13 +631,56 @@ impl PlayerView {
         }
     }
 
-    pub fn request_close(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+    /// Close the window. A titled session with autosave saves and closes;
+    /// another with changes asks first. Quitting keeps every session's
+    /// recovery snapshot instead of asking, to reopen at the next launch.
+    pub fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.closing, Closing::Open) {
             return;
         }
-        self.closing = Closing::Preparing(!self.presentation.paused);
         self.release();
-        self.player.send(Command::PrepareClose);
+        let desktop = cx.global::<Desktop>();
+        let titled = self.presentation.document.is_some();
+        let autosave = desktop.preferences.autosave && titled;
+        if !self.presentation.ready {
+            return self.close(false, false);
+        }
+        if desktop.quitting {
+            return self.close(autosave, true);
+        }
+        if autosave {
+            return self.close(true, false);
+        }
+        if !self.presentation.modified {
+            return self.close(false, false);
+        }
+        let resume = !self.presentation.paused;
+        if resume {
+            self.player.send(Command::Pause);
+        }
+        self.closing = Closing::Prompt(resume);
+        let receiver = window.prompt(
+            PromptLevel::Warning,
+            &format!("Save \"{}\"?", self.filename()),
+            Some("The walker stops where it is now."),
+            &["Save", "Cancel", "Don't Save"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            let answer = receiver.await.unwrap_or(1);
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |view, cx| match answer {
+                    0 if view.presentation.document.is_some() => view.close(true, false),
+                    0 => {
+                        view.closing = Closing::Saving(view.closing.resume());
+                        view.choose(FileCommand::SaveAs, window, cx);
+                    }
+                    2 => view.close(false, false),
+                    _ => view.cancel_close(cx),
+                })
+            });
+        })
+        .detach();
     }
     fn cancel_close(&mut self, cx: &mut App) {
         let resume = self.closing.resume() && self.presentation.paused;
@@ -644,27 +688,42 @@ impl PlayerView {
         cx.global_mut::<Desktop>().quitting = false;
         cx.global_mut::<Desktop>().restart_for_update = false;
         crate::macos::finish_quit(false);
-        self.player.send(Command::CancelClose);
         if resume {
             self.player.send(Command::Pause);
         }
     }
-    fn finish_close(&mut self) {
-        if self.closing.resume() {
-            self.player.send(Command::Pause);
-        }
-        self.begin_close();
-    }
-    fn save_eeprom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.presentation.eeprom.is_some() {
-            self.player.send(Command::SaveEeprom);
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.presentation.document.is_some() {
+            self.player.send(Command::Save(None));
         } else {
-            self.choose(FileCommand::SaveEepromAs, window, cx);
+            self.choose(FileCommand::SaveAs, window, cx);
         }
+    }
+    fn offer_catch_up(&mut self, behind: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let span = match behind {
+            s if s < 7200 => format!("{} minutes", s / 60),
+            s if s < 172_800 => format!("{} hours", s / 3600),
+            s => format!("{} days", s / 86_400),
+        };
+        let receiver = window.prompt(
+            PromptLevel::Info,
+            &format!("{} was saved {span} ago", self.filename()),
+            Some("Catch up the clock as the walker would have counted that time, or keep it where it was saved. System → Catch Up Clock catches up later."),
+            &["Catch Up", "Keep Time"],
+            cx,
+        );
+        let player = self.player.clone();
+        cx.spawn_in(window, async move |_, _| {
+            player.send(match receiver.await {
+                Ok(0) => Command::CatchUp,
+                _ => Command::KeepTime,
+            });
+        })
+        .detach();
     }
 
     pub fn accepts_file(&self) -> bool {
-        !self.presentation.ready && self.pending.is_none() && self.requested.is_none()
+        !self.presentation.ready && self.pending.is_none()
     }
     pub(crate) fn focus_window(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
@@ -679,49 +738,41 @@ impl PlayerView {
     }
     fn apply_options(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let preferences = &cx.global::<Desktop>().preferences;
-        let frame = self.player.presentation();
-        self.options = frame
-            .eeprom
-            .as_ref()
-            .and_then(|path| preferences.walkers.get(path))
-            .cloned()
-            .unwrap_or_default();
         let speed = self
+            .metadata
             .options
             .speed
             .filter(|value| (25..=800).contains(value))
             .unwrap_or(preferences.speed);
         let rate = self
+            .metadata
             .options
             .turbo
             .filter(|value| (100..=800).contains(value))
             .unwrap_or(preferences.turbo);
         let cadence = self
+            .metadata
             .options
             .cadence
             .filter(|value| (30..=240).contains(value))
             .unwrap_or(preferences.cadence);
-        let muted = self.options.muted.unwrap_or(preferences.mute);
-        self.options.speed = Some(speed);
-        self.options.turbo = Some(rate);
-        self.options.cadence = Some(cadence);
-        self.options.muted = Some(muted);
+        let muted = self.metadata.options.muted.unwrap_or(preferences.mute);
+        self.metadata.options.speed = Some(speed);
+        self.metadata.options.turbo = Some(rate);
+        self.metadata.options.cadence = Some(cadence);
+        self.metadata.options.muted = Some(muted);
         self.player.send(Command::Speed(speed));
         self.player.send(Command::TurboRate(rate));
         self.player.send(Command::Cadence(cadence));
         self.player.send(Command::Mute(muted));
-        if self.status != self.options.status {
-            self.layout(self.options.status, self.margin, window);
+        if self.status != self.metadata.options.status {
+            self.layout(self.metadata.options.status, self.margin, window);
         }
+        self.remember_options();
     }
-    fn remember_options(&self, cx: &mut App) {
-        if let Some(path) = &self.presentation.eeprom {
-            cx.global_mut::<Desktop>()
-                .preferences
-                .walkers
-                .insert(path.clone(), self.options.clone());
-            crate::save_preferences(cx);
-        }
+    /// Keep the walker's options in its session document.
+    fn remember_options(&self) {
+        self.player.send(Command::Metadata(self.metadata.bytes()));
     }
     pub fn palette(&self, cx: &App) -> lcd::Palette {
         self.palette_for(self.entity_id, cx)
@@ -730,28 +781,29 @@ impl PlayerView {
         if let Some(preview) = cx.global::<Desktop>().palette_preview {
             let applies = match preview.target {
                 Some(id) => id == entity_id,
-                None => self.options.palette.is_none(),
+                None => self.metadata.options.palette.is_none(),
             };
             if applies {
                 return preview.colors;
             }
         }
         let preferences = &cx.global::<Desktop>().preferences;
-        self.options
+        self.metadata
+            .options
             .palette
             .as_deref()
             .and_then(|id| preferences.palette_named(id))
             .unwrap_or(preferences.palette)
     }
     pub(crate) fn raw_display(&self) -> bool {
-        self.options.raw
+        self.metadata.options.raw
     }
     pub(crate) fn palette_override(&self) -> Option<&str> {
-        self.options.palette.as_deref()
+        self.metadata.options.palette.as_deref()
     }
     pub(crate) fn set_palette_override(&mut self, id: Option<String>, cx: &mut Context<Self>) {
-        self.options.palette = id;
-        self.remember_options(cx);
+        self.metadata.options.palette = id;
+        self.remember_options();
         self.wake_if_asleep(cx);
         self.install_menu(cx);
         cx.notify();
@@ -817,168 +869,103 @@ impl PlayerView {
         })
         .detach();
     }
-    pub fn open_pair(&mut self, pair: Recent, cx: &mut Context<Self>) {
-        self.requested = Some(pair);
-        cx.notify();
-    }
-    fn resolve_pair(&mut self, mut pair: Recent, window: &mut Window, cx: &mut Context<Self>) {
-        let old_firmware = pair.firmware.clone();
-        let old_eeprom = pair.eeprom.clone();
-        cx.spawn_in(window, async move |view, cx| {
-            for firmware in [false, true] {
-                let path = if firmware {
-                    &pair.firmware
-                } else {
-                    &pair.eeprom
-                };
-                if firmware {
-                    if crate::firmware::validate(path).is_ok() {
-                        continue;
-                    }
-                } else if path.is_file() {
-                    continue;
-                }
-                let filename = settings::filename(path);
-                let title = if firmware {
-                    "Firmware not found"
-                } else {
-                    "EEPROM not found"
-                };
-                let action = if firmware {
-                    "Locate Firmware…"
-                } else {
-                    "Locate EEPROM…"
-                };
-                let Ok(answer) = cx.update(|window, cx| {
-                    window.prompt(
-                        PromptLevel::Info,
-                        title,
-                        Some(&filename),
-                        &[action, "Cancel"],
-                        cx,
-                    )
-                }) else {
-                    return;
-                };
-                if answer.await.ok() != Some(0) {
-                    return;
-                }
-                let Ok(receiver) = cx.update(|_, cx| {
-                    cx.prompt_for_paths(PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: false,
-                        prompt: Some(action.into()),
-                    })
-                }) else {
-                    return;
-                };
-                let Ok(Ok(Some(paths))) = receiver.await else {
-                    return;
-                };
-                let Some(path) = paths.into_iter().next() else {
-                    return;
-                };
-                if firmware {
-                    if let Err(error) = crate::firmware::validate(&path) {
-                        let _ = view.update(cx, |view, cx| {
-                            view.error = Some(error.to_string());
-                            cx.notify();
-                        });
-                        return;
-                    }
-                    pair.firmware = path;
-                } else {
-                    pair.eeprom = path;
-                }
-            }
-            let _ = cx.update(|_, cx| {
-                view.update(cx, |view, cx| {
-                    for recent in &mut cx.global_mut::<Desktop>().preferences.recent {
-                        if recent.firmware == old_firmware {
-                            recent.firmware = pair.firmware.clone();
-                        }
-                        if recent.eeprom == old_eeprom {
-                            recent.eeprom = pair.eeprom.clone();
-                        }
-                    }
-                    crate::save_preferences(cx);
-                    view.open_image(pair.firmware, Some(pair.eeprom), cx);
-                })
-            });
+    fn default_firmware(&self, cx: &App) -> Option<PathBuf> {
+        self.firmware.clone().or_else(|| {
+            cx.global::<Desktop>()
+                .preferences
+                .default_firmware
+                .as_ref()
+                .and_then(crate::firmware::Firmware::path)
         })
-        .detach();
+    }
+    /// Open a session document, save state, EEPROM image or firmware.
+    pub(crate) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match kind(&path) {
+            Ok(FileKind::Document) => self.open(Source::Document(path), None, cx),
+            Ok(FileKind::State) => {
+                let firmware = self.default_firmware(cx);
+                self.open(Source::State(path), firmware, cx)
+            }
+            Ok(FileKind::Eeprom) => match self.default_firmware(cx) {
+                Some(firmware) => self.open(Source::Eeprom(path), Some(firmware), cx),
+                None => {
+                    self.after_firmware = Some(Some(path));
+                    self.choose(FileCommand::Firmware, window, cx);
+                }
+            },
+            Ok(FileKind::Firmware) => self.selected(FileCommand::Firmware, path, window, cx),
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+            }
+        }
     }
 
-    pub fn open_image(
-        &mut self,
-        firmware: PathBuf,
-        eeprom: Option<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Open a walker in this window, or in a new one when this window
+    /// already has one. A document open elsewhere comes to the front.
+    pub fn open(&mut self, source: Source, firmware: Option<PathBuf>, cx: &mut Context<Self>) {
         self.release();
-        if let Err(error) = crate::firmware::validate(&firmware) {
-            self.error = Some(error.to_string());
-            cx.notify();
-            return;
-        }
-        if cx
-            .global::<Desktop>()
-            .preferences
-            .default_firmware
-            .is_none()
-        {
-            if let Ok(default) = crate::firmware::Firmware::from_path(firmware.clone()) {
-                cx.global_mut::<Desktop>().preferences.default_firmware = Some(default);
-                crate::save_preferences(cx);
+        if let Some(firmware) = &firmware {
+            if let Err(error) = crate::firmware::validate(firmware) {
+                self.error = Some(error.to_string());
+                cx.notify();
+                return;
             }
-        }
-        let canonical = eeprom.as_ref().and_then(|path| path.canonicalize().ok());
-        let existing: Vec<_> = cx
-            .global::<Desktop>()
-            .windows
-            .iter()
-            .map(|w| (w.handle, w.view.clone()))
-            .collect();
-        for (handle, view) in existing {
-            if let Some(view) = view.upgrade() {
-                if view.entity_id() != cx.entity_id()
-                    && canonical.is_some()
-                    && view.read(cx).presentation.eeprom.as_ref() == canonical.as_ref()
-                {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
-                    return;
+            if cx
+                .global::<Desktop>()
+                .preferences
+                .default_firmware
+                .is_none()
+            {
+                if let Ok(default) = crate::firmware::Firmware::from_path(firmware.clone()) {
+                    cx.global_mut::<Desktop>().preferences.default_firmware = Some(default);
+                    crate::save_preferences(cx);
                 }
             }
         }
-        if self.presentation.eeprom.as_ref() == canonical.as_ref() && canonical.is_some() {
-            return;
+        if let Source::Document(path) = &source {
+            let canonical = path.canonicalize().ok();
+            let existing: Vec<_> = cx
+                .global::<Desktop>()
+                .windows
+                .iter()
+                .map(|w| (w.handle, w.view.clone()))
+                .collect();
+            for (handle, view) in existing {
+                if let Some(view) = view.upgrade() {
+                    let open = view.read(cx).presentation.document.as_ref();
+                    if canonical.is_some() && open.and_then(|p| p.canonicalize().ok()) == canonical
+                    {
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                        return;
+                    }
+                }
+            }
         }
         if self.presentation.ready {
             crate::new_window(
                 cx,
-                Some(match eeprom {
-                    Some(eeprom) => crate::Launch::Files {
-                        pair: Recent { firmware, eeprom },
-                        watch_firmware: false,
-                    },
-                    None => crate::Launch::Blank {
-                        firmware,
-                        watch_firmware: false,
-                    },
+                Some(crate::Launch::Open {
+                    source,
+                    firmware,
+                    watch_firmware: false,
                 }),
             );
             return;
         }
         if let Some((pending, _, _)) = self.pending.take() {
-            pending.send(Command::Close);
+            pending.send(Command::Close {
+                save: false,
+                keep: false,
+            });
         }
         let candidate = cx.global::<Desktop>().runtime.player();
+        let name = title(&source);
         candidate.send(Command::Open {
+            source,
             firmware: firmware.clone(),
-            eeprom: eeprom.clone(),
         });
-        self.pending = Some((candidate, firmware, eeprom));
+        self.pending = Some((candidate, firmware, name));
         self.error = None;
         cx.notify();
     }
@@ -1008,7 +995,7 @@ impl PlayerView {
                 self.set_auto_reload(next);
                 self.install_menu(cx);
             }
-            Intent::OpenEeprom => self.choose(FileCommand::Eeprom, window, cx),
+            Intent::Open => self.choose(FileCommand::Open, window, cx),
             Intent::Hide
             | Intent::HideOthers
             | Intent::ShowAll
@@ -1018,12 +1005,12 @@ impl PlayerView {
             Intent::Palette(ref id) => {
                 match id {
                     None => {
-                        self.options.palette = None;
-                        self.remember_options(cx);
+                        self.metadata.options.palette = None;
+                        self.remember_options();
                     }
-                    Some(id) if self.options.palette.is_some() => {
-                        self.options.palette = Some(id.clone());
-                        self.remember_options(cx);
+                    Some(id) if self.metadata.options.palette.is_some() => {
+                        self.metadata.options.palette = Some(id.clone());
+                        self.remember_options();
                     }
                     Some(id) => {
                         cx.global_mut::<Desktop>().preferences.select_palette(id);
@@ -1047,26 +1034,27 @@ impl PlayerView {
             Intent::Palettes => crate::palettes::open(cx),
             Intent::ClearRecents => {
                 let preferences = &mut cx.global_mut::<Desktop>().preferences;
-                preferences.recent.clear();
+                preferences.recent_documents.clear();
                 preferences.recent_firmware.clear();
                 crate::save_preferences(cx);
                 self.install_menu(cx);
             }
-            Intent::RevertEeprom => self.revert(window, cx),
-            Intent::NewEeprom => {
-                if let Some(firmware) = self.firmware.clone() {
-                    self.open_image(firmware, None, cx);
-                } else {
-                    self.new_after_firmware = true;
+            Intent::Revert => self.revert(window, cx),
+            Intent::NewWalker => match self.default_firmware(cx) {
+                Some(firmware) => self.open(Source::Blank, Some(firmware), cx),
+                None => {
+                    self.after_firmware = Some(None);
                     self.choose(FileCommand::Firmware, window, cx);
                 }
-            }
-            Intent::SaveEeprom => self.save_eeprom(window, cx),
-            Intent::SaveEepromAs => self.choose(FileCommand::SaveEepromAs, window, cx),
+            },
+            Intent::Save => self.save(window, cx),
+            Intent::SaveAs => self.choose(FileCommand::SaveAs, window, cx),
+            Intent::ExportEeprom => self.choose(FileCommand::ExportEeprom, window, cx),
+            Intent::CatchUp => self.player.send(Command::CatchUp),
             Intent::SaveState => self.choose(FileCommand::SaveState, window, cx),
             Intent::LoadState => self.choose(FileCommand::LoadState, window, cx),
-            Intent::SaveSelectedState => self.slot(self.selected_slot(cx), false),
-            Intent::LoadSelectedState => self.slot(self.selected_slot(cx), true),
+            Intent::SaveSelectedState => self.slot(self.metadata.slot, false),
+            Intent::LoadSelectedState => self.slot(self.metadata.slot, true),
             Intent::SaveSlot(slot) => self.slot(slot, false),
             Intent::LoadSlot(slot) => self.slot(slot, true),
             Intent::SelectSlot(slot) => self.select_slot(slot, cx),
@@ -1079,24 +1067,24 @@ impl PlayerView {
             Intent::Mute => {
                 let muted = !self.presentation.muted;
                 self.player.send(Command::Mute(muted));
-                self.options.muted = Some(muted);
-                self.remember_options(cx);
+                self.metadata.options.muted = Some(muted);
+                self.remember_options();
             }
             Intent::Speed(percent) => {
                 self.player.send(Command::Speed(percent));
-                self.options.speed = Some(percent);
-                self.remember_options(cx);
+                self.metadata.options.speed = Some(percent);
+                self.remember_options();
                 self.notify(format!("Speed {percent}%"), false, cx);
             }
             Intent::TurboRate(percent) => {
                 self.player.send(Command::TurboRate(percent));
-                self.options.turbo = Some(percent);
-                self.remember_options(cx);
+                self.metadata.options.turbo = Some(percent);
+                self.remember_options();
             }
             Intent::Cadence(cadence) => {
                 self.player.send(Command::Cadence(cadence));
-                self.options.cadence = Some(cadence);
-                self.remember_options(cx);
+                self.metadata.options.cadence = Some(cadence);
+                self.remember_options();
             }
             Intent::Disconnect => self.player.send(Command::Disconnect),
             Intent::CopyScreen => self.copy_screen(cx),
@@ -1124,14 +1112,29 @@ impl PlayerView {
                     window.viewport_size(),
                 ));
                 self.layout(!status, margin, window);
-                self.options.status = !status;
-                self.remember_options(cx);
+                self.metadata.options.status = !status;
+                self.remember_options();
             }
             Intent::Raw => {
-                self.options.raw = !self.options.raw;
-                self.remember_options(cx);
+                self.metadata.options.raw = !self.metadata.options.raw;
+                self.remember_options();
             }
-            Intent::RecentEeprom(pair) => self.open_pair(pair, cx),
+            Intent::RecentDocument(path) => {
+                if path.is_file() {
+                    self.open(Source::Document(path), None, cx);
+                } else {
+                    let preferences = &mut cx.global_mut::<Desktop>().preferences;
+                    preferences
+                        .recent_documents
+                        .retain(|recent| recent != &path);
+                    crate::save_preferences(cx);
+                    self.error = Some(format!(
+                        "{} was moved or deleted",
+                        settings::filename(&path)
+                    ));
+                    self.install_menu(cx);
+                }
+            }
             Intent::RecentFirmware(path) => self.selected(FileCommand::Firmware, path, window, cx),
             Intent::Info => (),
             Intent::Tool(kind) => {
@@ -1153,7 +1156,7 @@ impl PlayerView {
         match lcd::screenshot(
             &self.presentation.pixels,
             self.presentation.contrast,
-            self.options.raw,
+            self.metadata.options.raw,
             self.palette(cx),
         ) {
             Ok(bytes) => {
@@ -1167,14 +1170,13 @@ impl PlayerView {
         }
     }
     fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((firmware, eeprom)) = self.firmware.clone().zip(self.presentation.eeprom.clone())
-        else {
+        let Some(document) = self.presentation.document.clone() else {
             return;
         };
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("Revert \"{}\" to the saved EEPROM?", self.filename()),
-            Some("Changes since the last save will be lost and the walker will restart."),
+            &format!("Revert \"{}\" to the saved session?", self.filename()),
+            Some("The walker returns to where it was last saved."),
             &["Revert", "Cancel"],
             cx,
         );
@@ -1189,10 +1191,10 @@ impl PlayerView {
                 }
                 let candidate = cx.global::<Desktop>().runtime.player();
                 candidate.send(Command::Open {
-                    firmware: firmware.clone(),
-                    eeprom: Some(eeprom.clone()),
+                    source: Source::Document(document),
+                    firmware: None,
                 });
-                view.pending = Some((candidate, firmware, Some(eeprom)));
+                view.pending = Some((candidate, None, None));
                 view.error = None;
                 cx.notify();
             });
@@ -1244,12 +1246,12 @@ impl PlayerView {
             operation,
             FileCommand::Firmware
                 | FileCommand::ChangeFirmware
-                | FileCommand::Eeprom
+                | FileCommand::Open
                 | FileCommand::LoadState
         );
         let directory = self
             .presentation
-            .eeprom
+            .document
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf())
@@ -1259,7 +1261,7 @@ impl PlayerView {
                 let prompt = match operation {
                     FileCommand::Firmware => "Open Firmware",
                     FileCommand::ChangeFirmware => "Change Firmware",
-                    FileCommand::Eeprom => "Open EEPROM",
+                    FileCommand::Open => "Open",
                     _ => "Load State",
                 };
                 let receiver = cx.update(|_, cx| {
@@ -1278,7 +1280,8 @@ impl PlayerView {
                 }
             } else {
                 let name = match operation {
-                    FileCommand::SaveEepromAs => "walker.bin",
+                    FileCommand::SaveAs => "walker.hachi",
+                    FileCommand::ExportEeprom => "walker.bin",
                     FileCommand::SaveState => "walker.pwstate",
                     FileCommand::Screenshot => "screen.png",
                     _ => unreachable!(),
@@ -1357,39 +1360,24 @@ impl PlayerView {
                 if self.presentation.ready {
                     crate::new_window(cx, Some(crate::Launch::Firmware(path)));
                 } else {
-                    if let Some((pending, _, _)) = self.pending.take() {
-                        pending.send(Command::Close);
-                    }
                     self.firmware = Some(path.clone());
                     self.firmware_stamp = crate::firmware::stamp(&path);
-                    if std::mem::take(&mut self.new_after_firmware) {
-                        self.open_image(path, None, cx);
+                    match self.after_firmware.take() {
+                        Some(None) => self.open(Source::Blank, Some(path), cx),
+                        Some(Some(eeprom)) => self.open(Source::Eeprom(eeprom), Some(path), cx),
+                        None => (),
                     }
                 }
             }
-            FileCommand::Eeprom => {
-                if let Some(firmware) = self.firmware.clone() {
-                    self.open_pair(
-                        Recent {
-                            firmware,
-                            eeprom: path,
-                        },
-                        cx,
-                    );
-                } else {
-                    self.requested = Some(Recent {
-                        firmware: PathBuf::from("firmware.bin"),
-                        eeprom: path,
-                    });
-                }
-            }
-            FileCommand::SaveEepromAs => self.player.send(Command::SaveEepromAs(path)),
+            FileCommand::Open => self.open_file(path, _window, cx),
+            FileCommand::SaveAs => self.player.send(Command::Save(Some(path))),
+            FileCommand::ExportEeprom => self.player.send(Command::ExportEeprom(path)),
             FileCommand::SaveState => self.player.send(Command::SaveState(path)),
             FileCommand::LoadState => self.player.send(Command::LoadState(path)),
             FileCommand::Screenshot => match lcd::screenshot(
                 &self.presentation.pixels,
                 self.presentation.contrast,
-                self.options.raw,
+                self.metadata.options.raw,
                 self.palette(cx),
             ) {
                 Ok(bytes) => self.player.send(Command::WriteFile { path, bytes }),
@@ -1432,7 +1420,7 @@ impl PlayerView {
     fn empty(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let preferences = &cx.global::<Desktop>().preferences;
         let firmware_name = self.firmware.as_deref().map(settings::filename);
-        let recent = preferences.recent.clone();
+        let recent = preferences.recent_documents.clone();
         let compact = window.viewport_size().height < window.rem_size() * 18.;
         let short = self.pending.is_some() || recent.is_empty() || compact;
         v_flex()
@@ -1488,26 +1476,21 @@ impl PlayerView {
                                 }),
                             ))
                         })
-                        .when(self.firmware.is_some(), |root| {
-                            root.child(
-                                h_flex()
-                                    .gap_2()
-                                    .w_full()
-                                    .child(
-                                        Button::new("open")
-                                            .flex_1()
-                                            .label("Open EEPROM…")
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.execute(Intent::OpenEeprom, window, cx)
-                                            })),
-                                    )
-                                    .child(Button::new("new").label("New EEPROM").on_click(
-                                        cx.listener(|view, _, window, cx| {
-                                            view.execute(Intent::NewEeprom, window, cx)
-                                        }),
-                                    )),
-                            )
-                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .w_full()
+                                .child(Button::new("open").flex_1().label("Open…").on_click(
+                                    cx.listener(|view, _, window, cx| {
+                                        view.execute(Intent::Open, window, cx)
+                                    }),
+                                ))
+                                .child(Button::new("new").label("New Walker").on_click(
+                                    cx.listener(|view, _, window, cx| {
+                                        view.execute(Intent::NewWalker, window, cx)
+                                    }),
+                                )),
+                        )
                         .when(!recent.is_empty() && !compact, |root| {
                             root.child(
                                 v_flex()
@@ -1518,19 +1501,18 @@ impl PlayerView {
                                         div()
                                             .text_sm()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child("Recent EEPROMs"),
+                                            .child("Recent sessions"),
                                     )
                                     .children(recent.into_iter().take(5).enumerate().map(
-                                        |(ix, pair)| {
-                                            let name = settings::filename(&pair.eeprom);
-                                            let folder = pair
-                                                .eeprom
+                                        |(ix, path)| {
+                                            let name = settings::filename(&path);
+                                            let folder = path
                                                 .parent()
                                                 .map(|path| path.display().to_string())
                                                 .unwrap_or_default();
                                             Button::new(("recent", ix))
                                                 .accessibility_label(format!("Open {name}"))
-                                                .tooltip(pair.eeprom.display().to_string())
+                                                .tooltip(path.display().to_string())
                                                 .ghost()
                                                 .w_full()
                                                 .h_auto()
@@ -1558,9 +1540,15 @@ impl PlayerView {
                                                                 .child(folder),
                                                         ),
                                                 )
-                                                .on_click(cx.listener(move |view, _, _, cx| {
-                                                    view.open_pair(pair.clone(), cx)
-                                                }))
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.execute(
+                                                            Intent::RecentDocument(path.clone()),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                ))
                                         },
                                     )),
                             )
@@ -1583,7 +1571,7 @@ impl Render for PlayerView {
                 .child(lcd::display(
                     self.presentation.pixels.clone(),
                     self.presentation.contrast,
-                    self.options.raw,
+                    self.metadata.options.raw,
                     self.palette(cx),
                 ))
                 .when(self.presentation.paused, |root| {
