@@ -9,5 +9,3 @@ license.workspace = true
 [dependencies]
 hs-core = { path = "../hs-core" }
 
-[dev-dependencies]
-sha2.workspace = true

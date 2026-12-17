@@ -345,6 +345,7 @@ impl PlayerView {
                     self.offer_catch_up(behind, cx);
                 }
                 self.apply_options(window, cx);
+                cx.notify();
             } else if let Some(error) = view.error {
                 player.send(Command::Close {
                     save: false,
@@ -412,28 +413,21 @@ impl PlayerView {
                 use hs_runtime::Completion;
                 let message = match result {
                     Completion::Saved(path) => {
-                        if let Closing::Saving(_) = self.closing {
+                        let document = presentation.document.as_ref() == Some(path);
+                        if document && matches!(self.closing, Closing::Saving(_)) {
                             self.close(false, false);
                         }
-                        format!("Saved {}", settings::filename(path))
+                        self.slots = self.slot_key.times();
+                        match (1..=10).find(|&slot| self.slot_key.path(slot) == *path) {
+                            Some(slot) => format!("Saved slot {slot}"),
+                            None => format!("Saved {}", settings::filename(path)),
+                        }
                     }
                     Completion::CaughtUp(result) => match result.hours {
                         0 => "The clock is current".into(),
                         1 => "Caught up 1 hour".into(),
                         hours => format!("Caught up {hours} hours"),
                     },
-                    Completion::SavedState(path) => {
-                        self.slots = self.slot_key.times();
-                        let name = settings::filename(path);
-                        if let Some(slot) = name
-                            .strip_prefix("slot-")
-                            .and_then(|s| s.strip_suffix(".pwstate"))
-                        {
-                            format!("Saved slot {slot}")
-                        } else {
-                            format!("Saved {name}")
-                        }
-                    }
                     Completion::LoadedState => {
                         let undo = commands::shortcuts()
                             .into_iter()
@@ -457,7 +451,6 @@ impl PlayerView {
                         self.remember_firmware(cx);
                         format!("Reloaded {}", settings::filename(path))
                     }
-                    Completion::Written(path) => format!("Saved {}", settings::filename(path)),
                 };
                 self.notify(message, false, cx);
             }
@@ -495,24 +488,14 @@ impl PlayerView {
             self.notice = None;
             cx.notify();
         }
-        let changed = self.presentation.pixels != presentation.pixels
-            || self.presentation.display_enabled != presentation.display_enabled
+        // Redraw for what render shows outside the status bar, which shows
+        // live figures and so redraws every frame.
+        let changed = self.status
             || self.presentation.ready != presentation.ready
-            || self.presentation.paused != presentation.paused
-            || self.presentation.walking != presentation.walking
-            || self.presentation.document != presentation.document
-            || self.presentation.behind != presentation.behind
-            || self.presentation.peer != presentation.peer
-            || self.presentation.connection != presentation.connection
-            || self.presentation.melon_ds != presentation.melon_ds
-            || self.presentation.save_error != presentation.save_error
+            || self.presentation.pixels != presentation.pixels
             || self.presentation.contrast != presentation.contrast
-            || self.presentation.speed_percent != presentation.speed_percent
-            || self.presentation.turbo != presentation.turbo
-            || self.presentation.muted != presentation.muted
-            || self.presentation.can_undo != presentation.can_undo
-            || self.status
-            || self.presentation.modified != presentation.modified;
+            || self.presentation.paused != presentation.paused
+            || self.presentation.document != presentation.document;
         if self.presentation.document != presentation.document {
             if let Some(document) = presentation.document.clone() {
                 let untitled = self.presentation.document.is_none();

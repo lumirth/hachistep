@@ -85,14 +85,7 @@ cargo run --release -p hs-core --example save_state_check -- firmware.bin save.b
 The second form does the same through a retail session with menus and a walk.
 `--strip hosc,hbma,hlcd,hfla` first removes those [model refinements](save-state.md#model-refinements),
 as a reader without them sees the state, and reports how continuations diverge
-instead of failing. `refinement_check` measures the same on retail firmware
-through a walk of a given length, comparing steps, watts, RAM, EEPROM and display
-memory at the end:
-
-```sh
-cargo run --release -p hs-retail --example refinement_check -- firmware.bin save.bin \
-  ../hachiware/sessions/retail/walking.csv 65
-```
+instead of failing.
 
 A capture may be refused only while a guest holds a test fixture or for the work
 version 1 cannot hold (a power change, an IIC2 transfer, flash programming); any

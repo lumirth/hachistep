@@ -194,7 +194,6 @@ pub struct Presentation {
     /// The document a kept snapshot continued, which changed since, so the
     /// snapshot opened untitled.
     pub detached: Option<PathBuf>,
-    pub firmware: String,
     pub peer: Option<Id>,
     pub connection: Connection,
     pub connection_address: Option<String>,
@@ -220,13 +219,12 @@ pub struct InfraredActivity {
 
 #[derive(Clone)]
 pub enum Completion {
+    /// A file written: the document, a save state or an export.
     Saved(PathBuf),
-    SavedState(PathBuf),
     CaughtUp(hs_retail::CatchUp),
     LoadedState,
     UndidLoad,
     ReloadedFirmware(PathBuf),
-    Written(PathBuf),
 }
 
 impl Default for Presentation {
@@ -249,7 +247,6 @@ impl Default for Presentation {
             metadata: Arc::from([]),
             behind: None,
             detached: None,
-            firmware: String::new(),
             peer: None,
             connection: Connection::Disconnected,
             connection_address: None,
@@ -1286,7 +1283,6 @@ impl Worker {
                     detached,
                     scratch,
                 } = *opened;
-                let identity = hex(&machine.firmware_origin());
                 let kept = recovery.is_some();
                 let recovery = recovery.unwrap_or_else(|| self.recovery.join(token(id)));
                 match Session::new(machine, recovery, self.sound.add(id), self.sound.rate) {
@@ -1306,14 +1302,13 @@ impl Worker {
                             view.metadata = metadata.into();
                             view.behind = behind;
                             view.detached = detached;
-                            view.firmware = identity;
                         });
                     }
                     Err(error) => self.view(id, |view| view.error = Some(error.to_string())),
                 }
             }
             Reply::FirmwareLoaded { id, firmware, path } => {
-                let result = (|| -> Result<String> {
+                let result = (|| -> Result<()> {
                     let session = self.sessions.get_mut(&id).context("Player closed")?;
                     let current = session.machine.images();
                     let mut images = hs_core::Images::new(&firmware, &current.eeprom[..])?;
@@ -1333,13 +1328,12 @@ impl Worker {
                     session.next_motion = Time::ZERO;
                     session.reanchor();
                     session.clear_audio(self.sound.rate)?;
-                    Ok(hex(&session.machine.firmware_origin()))
+                    Ok(())
                 })();
                 match result {
-                    Ok(identity) => {
+                    Ok(()) => {
                         self.publish();
                         self.view(id, |view| {
-                            view.firmware = identity;
                             view.behind = None;
                             view.error = None;
                             view.completed(Completion::ReloadedFirmware(path));
@@ -1349,7 +1343,7 @@ impl Worker {
                 }
             }
             Reply::Written { id, path } => {
-                self.view(id, |view| view.completed(Completion::Written(path)));
+                self.view(id, |view| view.completed(Completion::Saved(path)));
             }
             Reply::Failed { id, error } => self.view(id, |view| view.error = Some(error)),
             Reply::Committed(committed) => self.committed(*committed),
@@ -1643,7 +1637,7 @@ impl Worker {
             }
             for (path, result) in exports {
                 match result {
-                    Ok(()) => view.completed(Completion::SavedState(path)),
+                    Ok(()) => view.completed(Completion::Saved(path)),
                     Err(error) => view.error = Some(format!("Save state: {error}")),
                 }
             }

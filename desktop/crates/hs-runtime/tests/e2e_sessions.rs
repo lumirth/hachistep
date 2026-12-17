@@ -159,7 +159,7 @@ fn launch(
 
 fn export_eeprom(player: &Player, path: &Path) -> Vec<u8> {
     complete(player, Command::ExportEeprom(path.into()), |c| {
-        matches!(c, Completion::Written(_))
+        matches!(c, Completion::Saved(_))
     });
     fs::read(path).unwrap()
 }
@@ -213,7 +213,6 @@ fn an_imported_eeprom_stays_untouched_and_the_session_carries_the_work() {
     let (player, opened) = open(&runtime, Source::Eeprom(eep_path.clone()), Some(&fw_path));
     assert!(opened.document.is_none() && opened.modified);
     wait_for(&player, Duration::from_secs(5), |p| p.display_enabled);
-    let hash_v1 = opened.firmware.clone();
 
     let document = root.join("walker.hachi");
     let saved = complete(&player, Command::Save(Some(document.clone())), |c| {
@@ -229,10 +228,9 @@ fn an_imported_eeprom_stays_untouched_and_the_session_carries_the_work() {
     g2.write_eeprom(0x0012, &[0x33]);
     g2.enable_lcd();
     fs::write(&fw_path, g2.finish(2)).unwrap();
-    let reloaded = complete(&player, Command::ReloadFirmware(fw_path.clone()), |c| {
+    complete(&player, Command::ReloadFirmware(fw_path.clone()), |c| {
         matches!(c, Completion::ReloadedFirmware(_))
     });
-    assert_ne!(reloaded.firmware, hash_v1);
     let deadline = Instant::now() + Duration::from_secs(5);
     while export_eeprom(&player, &root.join("export.bin"))[0x10..0x13] != [0x11, 0x22, 0x33] {
         assert!(
@@ -250,7 +248,6 @@ fn an_imported_eeprom_stays_untouched_and_the_session_carries_the_work() {
     fs::remove_file(&fw_path).unwrap();
     let (reopened, view) = open(&runtime, Source::Document(document.clone()), None);
     assert!(view.error.is_none());
-    assert_eq!(view.firmware, reloaded.firmware);
     let exported = export_eeprom(&reopened, &root.join("export.bin"));
     assert_eq!(&exported[0x10..0x13], &[0x11, 0x22, 0x33]);
     close(&reopened, false, false);
@@ -290,7 +287,7 @@ fn an_earlier_versions_companion_applies_on_import_and_is_left_alone() {
     let (player, _) = open(&runtime, Source::Eeprom(eep_path.clone()), Some(&fw_path));
     let state = root.join("nv.pwstate");
     complete(&player, Command::SaveState(state.clone()), |c| {
-        matches!(c, Completion::SavedState(_))
+        matches!(c, Completion::Saved(_))
     });
     assert_eq!(eeprom_status(&fs::read(&state).unwrap()), 0x04);
     close(&player, false, false);
@@ -508,7 +505,7 @@ fn a_walker_opens_with_nothing_held() {
     wait_for(&player, Duration::from_secs(5), |p| p.time > opened.time);
     let exported = root.join("exported.pwstate");
     complete(&player, Command::SaveState(exported.clone()), |c| {
-        matches!(c, Completion::SavedState(_))
+        matches!(c, Completion::Saved(_))
     });
     let inputs = hs_core::Machine::from_save_state(&fs::read(&exported).unwrap(), None)
         .unwrap()
@@ -574,7 +571,7 @@ fn slots_load_undo_and_refuse_other_firmware() {
     // Save slot 1 while the display is off.
     let slot1 = root.join("slots").join("slot-1.pwstate");
     complete(&player, Command::SaveState(slot1.clone()), |c| {
-        matches!(c, Completion::SavedState(_))
+        matches!(c, Completion::Saved(_))
     });
 
     // Press Center so the guest turns the LCD on.
