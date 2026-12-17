@@ -300,8 +300,8 @@ impl Preferences {
             .expect("create preferences worker");
         (settings, send)
     }
-    pub fn palette_named(&self, id: &str) -> Option<crate::lcd::Palette> {
-        self.palettes.iter().find(|p| p.id == id).map(|p| p.colors)
+    pub fn palette_named(&self, id: &str) -> Option<&SavedPalette> {
+        self.palettes.iter().find(|p| p.id == id)
     }
     pub fn find_exact_palette(&self, name: &str, colors: crate::lcd::Palette) -> Option<&str> {
         let shades = colors.shades();
@@ -371,9 +371,7 @@ impl Preferences {
     }
     pub fn default_palettes_changed(&self) -> bool {
         crate::lcd::PRESETS.iter().any(|(id, colors)| {
-            self.palettes
-                .iter()
-                .find(|palette| palette.id == *id)
+            self.palette_named(id)
                 .is_none_or(|palette| palette.name != *id || palette.colors != *colors)
         })
     }
@@ -386,9 +384,7 @@ impl Preferences {
         else {
             return false;
         };
-        self.palettes
-            .iter()
-            .find(|palette| palette.id == id)
+        self.palette_named(id)
             .is_some_and(|palette| palette.name != preset_name || palette.colors != preset_colors)
     }
     pub fn reset_builtin_palette(&mut self, id: &str) -> bool {
@@ -509,7 +505,7 @@ impl Preferences {
         }
     }
     pub fn select_palette(&mut self, id: &str) {
-        if let Some(colors) = self.palette_named(id) {
+        if let Some(colors) = self.palette_named(id).map(|p| p.colors) {
             self.palette = colors;
             self.palette_id = id.to_owned();
         }

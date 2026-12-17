@@ -877,7 +877,7 @@ impl PlayerView {
             .options
             .palette
             .as_deref()
-            .and_then(|id| preferences.palette_named(id))
+            .and_then(|id| preferences.palette_named(id).map(|p| p.colors))
             .unwrap_or(preferences.palette)
     }
     pub(crate) fn raw_display(&self) -> bool {

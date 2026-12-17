@@ -349,9 +349,7 @@ impl PalettesWindow {
         let (initial_name, initial_palette) = {
             let prefs = &cx.global::<Desktop>().preferences;
             prefs
-                .palettes
-                .iter()
-                .find(|p| p.id == initial_id)
+                .palette_named(&initial_id)
                 .map(|p| (p.name.clone(), p.colors))
                 .unwrap_or_else(|| ("Custom".into(), prefs.palette))
         };
@@ -570,9 +568,7 @@ impl PalettesWindow {
         let Some(saved) = cx
             .global::<Desktop>()
             .preferences
-            .palettes
-            .iter()
-            .find(|p| p.id == id)
+            .palette_named(id)
             .cloned()
         else {
             return;
@@ -657,9 +653,7 @@ impl PalettesWindow {
         let Some((name, colors)) = cx
             .global::<Desktop>()
             .preferences
-            .palettes
-            .iter()
-            .find(|p| p.id == id)
+            .palette_named(id)
             .map(|p| (p.name.clone(), p.colors))
         else {
             return;
@@ -1071,35 +1065,27 @@ impl PalettesWindow {
                 })
                 .unwrap_or((0, false));
             let new_count = named.len() - existing_dupes;
+            let saved = if named.len() == 1 {
+                format!("\"{}\" is already saved.", named[0].0)
+            } else {
+                format!(
+                    "All {} palettes in \"{filename}\" are already saved.",
+                    named.len()
+                )
+            };
             if same_library {
-                let title = if named.len() == 1 {
-                    format!("\"{}\" is already saved.", named[0].0)
-                } else {
-                    format!(
-                        "All {} palettes in \"{filename}\" are already saved.",
-                        named.len()
-                    )
-                };
                 if let Ok(answer) = cx.update(|window, cx| {
-                    window.prompt(PromptLevel::Info, &title, None, &["OK"], cx)
+                    window.prompt(PromptLevel::Info, &saved, None, &["OK"], cx)
                 }) {
                     let _ = answer.await;
                 }
                 return;
             }
             if new_count == 0 {
-                let title = if named.len() == 1 {
-                    format!("\"{}\" is already saved.", named[0].0)
-                } else {
-                    format!(
-                        "All {} palettes in \"{filename}\" are already saved.",
-                        named.len()
-                    )
-                };
                 let Ok(answer) = cx.update(|window, cx| {
                     window.prompt(
                         PromptLevel::Info,
-                        &title,
+                        &saved,
                         None,
                         &["Cancel", "Replace All"],
                         cx,
@@ -1282,9 +1268,7 @@ impl PalettesWindow {
         let Some(saved) = cx
             .global::<Desktop>()
             .preferences
-            .palettes
-            .iter()
-            .find(|p| p.id == id)
+            .palette_named(id)
             .cloned()
         else {
             return;
@@ -1333,7 +1317,7 @@ impl PalettesWindow {
         if prefs.palettes.len() <= 1 {
             return;
         }
-        let Some(saved) = prefs.palettes.iter().find(|p| p.id == target_id).cloned() else {
+        let Some(saved) = prefs.palette_named(target_id).cloned() else {
             return;
         };
         let owner = cx.weak_entity();
