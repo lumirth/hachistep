@@ -333,10 +333,8 @@ fn open(source: Source, candidates: Vec<PathBuf>) -> Result<Opened> {
             opened.detached = Some(document);
         }
     }
-    // Only retail firmware has a clock to catch up, and only a session
-    // resumes: a save state or slot is a moment, not a walker left running.
-    let resumes = opened.document.is_some() || opened.recovery.is_some();
-    if resumes && crate::runs_retail(&opened.machine) {
+    // Only retail firmware has a clock to catch up.
+    if crate::runs_retail(&opened.machine) {
         opened.behind = info.wall.and_then(|wall| {
             let seconds = (chrono::Utc::now().timestamp_millis() - wall.unix_millis) / 1000;
             u64::try_from(seconds).ok().filter(|&s| s >= 60)

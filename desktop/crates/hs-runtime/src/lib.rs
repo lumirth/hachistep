@@ -225,6 +225,14 @@ pub struct Presentation {
     pub completion: Option<(u64, Completion)>,
 }
 
+impl Presentation {
+    /// Whether the walker runs the Pokéwalker's original firmware, which
+    /// alone can catch up.
+    pub fn retail(&self) -> bool {
+        self.firmware_sha256 == hs_retail::FIRMWARE_SHA256 && !self.rewritten
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Undoable {
     LoadState,
@@ -242,7 +250,10 @@ pub struct InfraredActivity {
 pub enum Completion {
     /// A file written: the document, a save state or an export.
     Saved(PathBuf),
-    CaughtUp(hs_retail::CatchUp),
+    /// Caught the clock up by this many seconds.
+    CaughtUp(u64),
+    /// Catch Up waits until the Pokéwalker rests.
+    CatchUpWaits,
     LoadedState,
     Undid(Undoable),
     ReloadedFirmware(PathBuf),
@@ -358,6 +369,8 @@ struct Session {
     base: Option<[u8; 32]>,
     /// The document leaves out the firmware.
     document_bare: bool,
+    /// Catch up once the walker rests.
+    catch_up: bool,
     /// When the flash was last compared with the starting firmware.
     flash_checked: Option<Instant>,
     rewritten: bool,
@@ -409,6 +422,7 @@ impl Session {
             document_bare: false,
             flash_checked: None,
             rewritten: false,
+            catch_up: false,
             saved: None,
             kept: None,
             base: None,
@@ -702,9 +716,6 @@ fn token(id: Id) -> String {
 fn retail(error: hs_retail::Error) -> anyhow::Error {
     match error {
         hs_retail::Error::Firmware => anyhow::anyhow!("Catching up needs the retail firmware"),
-        hs_retail::Error::Busy(_) => {
-            anyhow::anyhow!("The walker is busy. Leave it alone for a minute, then catch up")
-        }
         error => anyhow::anyhow!("{error}"),
     }
 }
@@ -806,6 +817,35 @@ impl Worker {
             update(&mut view.lock().unwrap());
         }
     }
+    /// Catch a session up that wants it, once its walker rests. Returns
+    /// whether it is done.
+    fn catch_up(&mut self, id: Id) -> Result<bool> {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return Ok(true);
+        };
+        let Some(behind) = session.behind.filter(|_| session.catch_up) else {
+            session.catch_up = false;
+            return Ok(true);
+        };
+        let clock = hs_retail::walk(&session.machine)
+            .map_err(retail)?
+            .clock
+            .saturating_add(u32::try_from(behind).unwrap_or(u32::MAX));
+        match hs_retail::catch_up(&mut session.machine, clock, &[]) {
+            Err(hs_retail::Error::Busy(_)) => return Ok(false),
+            result => result.map_err(|error| {
+                session.catch_up = false;
+                retail(error)
+            })?,
+        };
+        session.behind = None;
+        session.catch_up = false;
+        session.revision += 1;
+        self.publish();
+        self.view(id, |view| view.completed(Completion::CaughtUp(behind)));
+        Ok(true)
+    }
+
     fn run(&mut self) {
         let mut last = Instant::now();
         let mut publish = Instant::now();
@@ -855,6 +895,18 @@ impl Worker {
             self.advance();
             self.persist();
             if publish.elapsed() >= Duration::from_millis(16) {
+                let waiting: Vec<Id> = self
+                    .sessions
+                    .iter()
+                    .filter(|(_, session)| session.catch_up)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in waiting {
+                    if let Err(error) = self.catch_up(id) {
+                        let message = format!("{error:#}");
+                        self.view(id, |view| view.error = Some(message));
+                    }
+                }
                 self.publish();
                 publish = Instant::now();
             }
@@ -1182,21 +1234,15 @@ impl Worker {
                 }
             }
             Command::CatchUp => {
-                let behind = session.behind.context("The clock is current")?;
+                session.behind.context("The clock is current")?;
                 ensure!(
                     runs_retail(&session.machine),
                     "Catch Up works only with the Pokéwalker's original firmware"
                 );
-                let clock = hs_retail::walk(&session.machine)
-                    .map_err(retail)?
-                    .clock
-                    .saturating_add(u32::try_from(behind).unwrap_or(u32::MAX));
-                let result =
-                    hs_retail::catch_up(&mut session.machine, clock, &[]).map_err(retail)?;
-                session.behind = None;
-                session.revision += 1;
-                self.publish();
-                self.view(id, |view| view.completed(Completion::CaughtUp(result)));
+                session.catch_up = true;
+                if !self.catch_up(id)? {
+                    self.view(id, |view| view.completed(Completion::CatchUpWaits));
+                }
             }
             Command::Tcp {
                 address,

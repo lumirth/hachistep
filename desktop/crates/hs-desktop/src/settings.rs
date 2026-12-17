@@ -20,6 +20,8 @@ pub(crate) struct SavedPalette {
 #[serde(default)]
 pub(crate) struct WalkerPreferences {
     pub palette: Option<String>,
+    /// Catch the clock up whenever the walker opens.
+    pub catch_up: bool,
     pub speed: Option<u16>,
     pub turbo: Option<u16>,
     pub cadence: Option<u16>,
@@ -536,6 +538,16 @@ impl Preferences {
         self.recent_firmware.insert(0, path);
         self.recent_firmware.truncate(12);
     }
+}
+
+/// A span of time in words: "1 minute", "5 hours", "3 days".
+pub(crate) fn span(seconds: u64) -> String {
+    let (count, unit) = match seconds {
+        s if s < 7200 => (s / 60, "minute"),
+        s if s < 172_800 => (s / 3600, "hour"),
+        s => (s / 86_400, "day"),
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 pub(crate) fn filename(path: &Path) -> String {

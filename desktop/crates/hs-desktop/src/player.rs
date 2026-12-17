@@ -379,7 +379,11 @@ impl PlayerView {
                         cx,
                     );
                 } else if let Some(behind) = view.behind {
-                    self.offer_catch_up(behind, cx);
+                    if self.metadata.options.catch_up && view.retail() {
+                        self.player.send(Command::CatchUp);
+                    } else {
+                        self.offer_catch_up(behind, cx);
+                    }
                 } else if let Some(path) = self.firmware.clone() {
                     self.firmware_changed(&path, &view, cx);
                 }
@@ -469,11 +473,10 @@ impl PlayerView {
                             None => format!("Saved {}", settings::filename(path)),
                         }
                     }
-                    Completion::CaughtUp(result) => match result.hours {
-                        0 => "The clock is current".into(),
-                        1 => "Caught up 1 hour".into(),
-                        hours => format!("Caught up {hours} hours"),
-                    },
+                    Completion::CaughtUp(seconds) => {
+                        format!("Caught up {}.", settings::span(*seconds))
+                    }
+                    Completion::CatchUpWaits => "Catching up when the Pokéwalker is idle.".into(),
                     Completion::LoadedState => {
                         let undo = commands::shortcuts()
                             .into_iter()
@@ -659,6 +662,7 @@ impl PlayerView {
             self.slots,
         )
         .with_firmware(self.firmware.is_some(), self.auto_reload)
+        .with_catch_up(self.metadata.options.catch_up)
         .with_palette(override_id, &preferences.palette_id)
         .with_updates(crate::updates::menu(cx))
     }
@@ -858,13 +862,11 @@ impl PlayerView {
     /// A retail walker's clock stopped while it was closed. Catching up is
     /// the user's choice, left in the System menu.
     fn offer_catch_up(&mut self, behind: u64, cx: &mut Context<Self>) {
-        let span = match behind {
-            s if s < 7200 => format!("{} minutes", s / 60),
-            s if s < 172_800 => format!("{} hours", s / 3600),
-            s => format!("{} days", s / 86_400),
-        };
         self.notice = Some((
-            format!("Saved {span} ago. System → Catch Up Clock brings the clock to now."),
+            format!(
+                "Saved {} ago. System → Catch Up Clock brings the clock to now.",
+                settings::span(behind)
+            ),
             Instant::now() + Duration::from_secs(8),
             false,
         ));
@@ -1367,6 +1369,11 @@ impl PlayerView {
             Intent::SaveAs => self.choose(FileCommand::SaveAs, window, cx),
             Intent::ExportEeprom => self.choose(FileCommand::ExportEeprom, window, cx),
             Intent::CatchUp => self.player.send(Command::CatchUp),
+            Intent::CatchUpWhenOpened => {
+                self.metadata.options.catch_up ^= true;
+                self.remember_options();
+                self.install_menu(cx);
+            }
             Intent::SaveState => self.choose(FileCommand::SaveState, window, cx),
             Intent::LoadState => self.choose(FileCommand::LoadState, window, cx),
             Intent::SaveSelectedState => self.slot(self.metadata.slot, false),

@@ -26,6 +26,7 @@ pub(crate) enum Intent {
     SaveAs,
     ExportEeprom,
     CatchUp,
+    CatchUpWhenOpened,
     SaveState,
     LoadState,
     SaveSelectedState,
@@ -324,6 +325,8 @@ pub(crate) struct MenuState {
     autosave: bool,
     behind: bool,
     undo: Option<hs_runtime::Undoable>,
+    retail: bool,
+    catch_up: bool,
     slots: [Option<u64>; 10],
     raw: bool,
     status: bool,
@@ -365,6 +368,8 @@ impl MenuState {
             autosave: preferences.autosave,
             behind: frame.behind.is_some(),
             undo: frame.undo,
+            retail: frame.retail(),
+            catch_up: false,
             slots,
             raw,
             status,
@@ -389,6 +394,10 @@ impl MenuState {
     pub fn with_firmware(mut self, has_firmware: bool, auto_reload: bool) -> Self {
         self.has_firmware = has_firmware;
         self.auto_reload = auto_reload;
+        self
+    }
+    pub fn with_catch_up(mut self, catch_up: bool) -> Self {
+        self.catch_up = catch_up;
         self
     }
     pub fn with_palette(mut self, override_id: Option<&str>, default_id: &str) -> Self {
@@ -684,7 +693,12 @@ impl MenuState {
         system.push(MenuItem::separator());
         system.push(
             self.active("Catch Up Clock", Intent::CatchUp)
-                .disabled(!self.behind),
+                .disabled(!self.behind || !self.retail),
+        );
+        system.push(
+            self.active("Catch Up When Opened", Intent::CatchUpWhenOpened)
+                .checked(self.catch_up)
+                .disabled(!self.retail),
         );
         system.push(MenuItem::separator());
         system.extend(self.quick_states());
