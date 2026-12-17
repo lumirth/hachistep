@@ -53,8 +53,7 @@ A reader refuses a corrupt or unsupported file. It loads any other, starting
 each refinement it lacks, or whose revision it doesn't know, as
 [Model refinements](#model-refinements) says. Missing refinements leave the
 firmware a walker the hardware could have been, with timing that can differ
-from the original; hachistep reports them in `SaveStateInfo` (see
-[API](api.md#save-states)).
+from the original.
 
 From a file that passes step 1 with a whole `EEPR` and `SENS`, a reader may
 offer recovery, as an explicit user choice: it takes the EEPROM, its status

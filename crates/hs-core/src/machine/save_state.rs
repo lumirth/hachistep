@@ -61,19 +61,6 @@ pub struct SaveStateInfo {
     pub clocks: Frequencies,
     /// The board's battery-sensing drop, as [`Conditions`] names it.
     pub battery_sense_drop_millivolts: u16,
-    /// Which of hachistep's model refinements the state carries in a form
-    /// this version applies. Without one, that part starts as
-    /// docs/save-state.md describes.
-    pub refinements: Refinements,
-}
-/// hachistep's model refinements: oscillator phases (`hosc`), the sensor's
-/// conversion timing, analog response and filter history (`hbma`), and the
-/// display scan (`hlcd`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Refinements {
-    pub oscillators: bool,
-    pub sensor: bool,
-    pub display: bool,
 }
 
 /// Critical chunks this version reads, with their least sizes: those before
@@ -299,11 +286,6 @@ impl<'a> Chunks<'a> {
                 .map(|t| Time::from_raw(u128::from_le_bytes(t[..16].try_into().expect("sized")))),
             clocks,
             battery_sense_drop_millivolts,
-            refinements: Refinements {
-                oscillators: self.refinement(HOSC).is_some(),
-                sensor: self.refinement(HBMA).is_some(),
-                display: self.refinement(HLCD).is_some(),
-            },
         })
     }
 }
@@ -312,9 +294,6 @@ const HBMA: usize = 1;
 const HLCD: usize = 2;
 const HFLA: usize = 3;
 
-fn mode_byte(mode: crate::mcu::control::Mode) -> u8 {
-    mode as u8
-}
 fn mode_from(byte: u8) -> Result<crate::mcu::control::Mode, Error> {
     use crate::mcu::control::Mode;
     Ok(match byte {
@@ -335,7 +314,9 @@ impl Images {
     /// save, so a frontend offers this only as the user's choice. Without
     /// `FLSH`, `firmware` supplies the flash and must match the state's hash.
     pub fn recover(bytes: &[u8], firmware: Option<&[u8]>) -> Result<Self, Error> {
-        let file = StateFile::parse(bytes)?;
+        Self::from_state(&StateFile::parse(bytes)?, firmware)
+    }
+    fn from_state(file: &StateFile, firmware: Option<&[u8]>) -> Result<Self, Error> {
         let info = file.get(b"INFO").filter(|i| i.len() >= 33);
         let eepr = file.get(b"EEPR").filter(|e| e.len() >= 0x10001);
         let sens = file.get(b"SENS").filter(|s| s.len() >= 0x3e + 0x13);
@@ -376,9 +357,9 @@ impl SaveStateInfo {
 }
 
 impl Machine {
-    /// Capture a save state: the walker as its chips define it, portable
-    /// across hachistep versions and other emulators, with any transfer or
-    /// write under way. Fails with [`Error::Busy`] partway through an
+    /// Capture a save state: the walker as its chips define it, with any
+    /// transfer or write under way, in the format docs/save-state.md
+    /// specifies. Fails with [`Error::Busy`] partway through an
     /// instruction, which [`Machine::capture`] finishes first. This neither
     /// advances the machine nor changes it.
     pub fn save_state(&self, options: &SaveOptions) -> Result<Vec<u8>, Error> {
@@ -396,7 +377,7 @@ impl Machine {
         b.mcu.save_state(now, &mut io, &mut hidden)?;
         let mut activities = b.mcu.save_activity(now)?;
         let cpu = view.cpu.save_state(
-            mode_byte(view.board.mcu.control.mode),
+            view.board.mcu.control.mode as u8,
             view.code_at(view.cpu.registers.pc),
             view.board.mcu.control.sleeping(),
         )?;
@@ -488,8 +469,6 @@ impl Machine {
         Ok(out.finish())
     }
 
-    /// What [`Machine::save_state`] can check without copying the machine:
-    /// test fixtures, faults, and work in flight on the board or in the CPU.
     /// The word memory holds at `pc`, which a loaded CPU holds as fetched
     /// ahead of the next instruction.
     fn code_at(&self, pc: u16) -> Option<u16> {
@@ -508,6 +487,8 @@ impl Machine {
         let code = self.code_at(self.cpu.registers.pc);
         self.cpu.capturable(code, self.board.mcu.control.sleeping())
     }
+    /// What [`Machine::save_state`] can check without copying the machine:
+    /// test fixtures, faults, and work in flight on the board or in the CPU.
     fn board_capturable(&self) -> Result<(), Error> {
         let inputs = self.inputs();
         if inputs.reset_pin == Some(false)
@@ -588,28 +569,8 @@ impl Machine {
     pub fn from_save_state(bytes: &[u8], firmware: Option<&[u8]>) -> Result<Self, Error> {
         let chunks = Chunks::parse(bytes)?;
         let info = chunks.info()?;
-        if let Some(firmware) = firmware {
-            require(
-                Sha256::digest(firmware)[..] == info.firmware_sha256[..],
-                "the firmware is not the one this save state started from",
-            )?;
-        }
-        let flash = match (chunks.optional(b"FLSH"), firmware) {
-            (Some(flash), _) => &flash[..crate::mcu::FLASH_SIZE],
-            (None, Some(firmware)) => firmware,
-            (None, None) => {
-                return Err(Error::BadInput(
-                    "this save state needs the firmware it started from",
-                ))
-            }
-        };
-        let eepr = chunks.required(b"EEPR");
-        let sens = chunks.required(b"SENS");
-        let mut images = Images::new(flash, &eepr[..0x10000])?;
-        images.eeprom_status = eepr[0x10000] & 0x8c;
-        images
-            .sensor_nonvolatile
-            .copy_from_slice(&sens[0x3e..0x3e + 0x13]);
+        let images = Images::from_state(&chunks.0, firmware)?;
+        let (eepr, sens) = (chunks.required(b"EEPR"), chunks.required(b"SENS"));
         let pins = chunks.required(b"PINS");
         let i32_at = |i: usize| i32::from_le_bytes(pins[i..i + 4].try_into().expect("sized"));
         let acceleration = Acceleration {

@@ -103,9 +103,7 @@ captured, so schedule inputs from `machine.now()`, and apply the frontend's live
 inputs as it resumes.
 
 `SaveStateInfo::inspect` reads a state's firmware hash, whether it holds the
-flash, its capture time, and which [model
-refinements](save-state.md#model-refinements) it carries, without loading it. A
-frontend decides whether a missing refinement matters to its user. Inspecting or
+flash, and its capture time, without loading it. Inspecting or
 loading fails with `Error::Corrupt` for a damaged file and
 `Error::UnsupportedState` for an intact one this version cannot load.
 `StateFile::parse` checks only the container and lists its chunks, and
