@@ -8,6 +8,7 @@ use crate::{
 use gpui_kit::{
     component::{
         button::{Button, ButtonRounded, ButtonVariants},
+        checkbox::Checkbox,
         h_flex,
         status_bar::StatusBar,
         v_flex, ActiveTheme, Sizable, WindowExt,
@@ -29,6 +30,7 @@ pub(crate) enum FileCommand {
     SaveAs,
     ExportEeprom,
     SaveState,
+    ExportWithoutFirmware,
     LoadState,
     Screenshot,
 }
@@ -124,6 +126,8 @@ pub(crate) struct PlayerView {
     wake_hold: bool,
     /// A walker to open once firmware is chosen.
     after_firmware: Option<Source>,
+    /// Whether the save state being chosen includes the firmware.
+    state_flash: bool,
     metadata: Metadata,
     /// The name of the file an untitled walker was imported from.
     title: Option<String>,
@@ -265,6 +269,7 @@ impl PlayerView {
             last_watch_check: Instant::now(),
             wake_hold: false,
             after_firmware: None,
+            state_flash: true,
             firmware,
             metadata: Metadata::default(),
             title: None,
@@ -290,6 +295,9 @@ impl PlayerView {
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.presentation.ready {
+            self.record_palette(cx);
+        }
         let margin = cx.global::<Desktop>().preferences.lcd_margin;
         if self
             .pending_layout
@@ -328,6 +336,7 @@ impl PlayerView {
                     self.metadata.renew_id();
                     self.remember_options();
                 }
+                self.resolve_palette(cx);
                 let preferences = &cx.global::<Desktop>().preferences;
                 let reloads = preferences
                     .walker_firmware
@@ -974,19 +983,75 @@ impl PlayerView {
         if let Some(preview) = cx.global::<Desktop>().palette_preview {
             let applies = match preview.target {
                 Some(id) => id == entity_id,
-                None => self.metadata.options.palette.is_none(),
+                None => {
+                    self.metadata.options.palette.is_none()
+                        && self.metadata.options.palette_colors.is_none()
+                }
             };
             if applies {
                 return preview.colors;
             }
         }
         let preferences = &cx.global::<Desktop>().preferences;
-        self.metadata
-            .options
+        let options = &self.metadata.options;
+        options
             .palette
             .as_deref()
             .and_then(|id| preferences.palette_named(id).map(|p| p.colors))
+            .or(options.palette_colors)
             .unwrap_or(preferences.palette)
+    }
+    /// The palette this window's file brought that the library lacks.
+    pub(crate) fn file_palette(&self, cx: &App) -> Option<(String, lcd::Palette)> {
+        let options = &self.metadata.options;
+        let preferences = &cx.global::<Desktop>().preferences;
+        let saved = options
+            .palette
+            .as_deref()
+            .and_then(|id| preferences.palette_named(id));
+        if saved.is_some() {
+            return None;
+        }
+        Some((options.palette_name.clone()?, options.palette_colors?))
+    }
+    fn resolve_palette(&mut self, cx: &App) {
+        self.metadata
+            .options
+            .resolve_palette(&cx.global::<Desktop>().preferences);
+    }
+    /// Keep the recorded name and colors in step with the library palette
+    /// the window uses, so a saved file carries them as they are.
+    fn record_palette(&mut self, cx: &App) {
+        let preferences = &cx.global::<Desktop>().preferences;
+        let Some(saved) = self
+            .metadata
+            .options
+            .palette
+            .as_deref()
+            .and_then(|id| preferences.palette_named(id))
+        else {
+            return;
+        };
+        let options = &mut self.metadata.options;
+        if options.palette_name.as_ref() != Some(&saved.name)
+            || options.palette_colors.map(lcd::Palette::shades) != Some(saved.colors.shades())
+        {
+            options.palette_name = Some(saved.name.clone());
+            options.palette_colors = Some(saved.colors);
+            self.remember_options();
+        }
+    }
+    /// Add the palette this window's file brought to the library.
+    pub(crate) fn add_file_palette(&mut self, cx: &mut Context<Self>) {
+        let Some((name, colors)) = self.file_palette(cx) else {
+            return;
+        };
+        let id = cx
+            .global_mut::<Desktop>()
+            .preferences
+            .add_palette(name, colors);
+        crate::save_preferences(cx);
+        self.set_palette_override(Some(id), cx);
     }
     pub(crate) fn raw_display(&self) -> bool {
         self.metadata.options.raw
@@ -995,7 +1060,11 @@ impl PlayerView {
         self.metadata.options.palette.as_deref()
     }
     pub(crate) fn set_palette_override(&mut self, id: Option<String>, cx: &mut Context<Self>) {
-        self.metadata.options.palette = id;
+        let options = &mut self.metadata.options;
+        options.palette = id;
+        options.palette_name = None;
+        options.palette_colors = None;
+        self.record_palette(cx);
         self.remember_options();
         self.wake_if_asleep(cx);
         self.install_menu(cx);
@@ -1141,7 +1210,11 @@ impl PlayerView {
                 window.prompt(
                     PromptLevel::Info,
                     "No firmware chosen",
-                    missing.as_deref(),
+                    Some(
+                        missing
+                            .as_deref()
+                            .unwrap_or("Choose the 48 KiB firmware dumped from a Pokéwalker."),
+                    ),
                     &["Choose Firmware…", "Cancel"],
                     cx,
                 )
@@ -1164,6 +1237,76 @@ impl PlayerView {
         })
         .detach();
     }
+    /// Save to File…: include the firmware as the setting says, asking when
+    /// it says to. Flash the firmware rewrote always goes in.
+    fn save_state_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use settings::FirmwareInStates;
+        let choice = cx.global::<Desktop>().preferences.firmware_in_states;
+        if self.presentation.rewritten || choice != FirmwareInStates::Ask {
+            self.state_flash = self.presentation.rewritten || choice == FirmwareInStates::Include;
+            return self.choose(FileCommand::SaveState, window, cx);
+        }
+        let retail = self.presentation.retail();
+        let remember = std::rc::Rc::new(std::cell::Cell::new(false));
+        let owner = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, window, _| {
+            let answer = |id: &'static str, label: &'static str, flash: Option<bool>| {
+                let owner = owner.clone();
+                let remember = remember.clone();
+                Button::new(id).label(label).on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let Some(flash) = flash else { return };
+                    let _ = owner.update(cx, |view, cx| {
+                        if remember.get() {
+                            cx.global_mut::<Desktop>().preferences.firmware_in_states = if flash {
+                                FirmwareInStates::Include
+                            } else {
+                                FirmwareInStates::LeaveOut
+                            };
+                            crate::save_preferences(cx);
+                        }
+                        view.state_flash = flash;
+                        view.choose(FileCommand::SaveState, window, cx);
+                    });
+                })
+            };
+            let remembered = remember.clone();
+            dialog
+                .title("Include firmware?")
+                .width(window.rem_size() * 26.)
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .text_sm()
+                        .child("Without firmware, whoever opens the file needs their own copy.")
+                        .when(retail, |body| {
+                            body.child(
+                                "The Pokéwalker's original firmware is Nintendo's copyrighted \
+                                 code, so it's best left out of files you post publicly.",
+                            )
+                        })
+                        .child(
+                            Checkbox::new("remember-firmware-choice")
+                                .label("Remember my choice")
+                                .checked(remember.get())
+                                .on_change(move |checked: &bool, window, _| {
+                                    remembered.set(*checked);
+                                    window.refresh();
+                                }),
+                        ),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .w_full()
+                        .justify_end()
+                        .child(answer("firmware-cancel", "Cancel", None))
+                        .child(answer("firmware-leave-out", "Leave Out", Some(false)))
+                        .child(answer("firmware-include", "Include", Some(true)).primary()),
+                )
+        });
+    }
+
     /// Open a session document, save state, EEPROM image or firmware.
     pub(crate) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         match kind(&path) {
@@ -1374,7 +1517,10 @@ impl PlayerView {
                 self.remember_options();
                 self.install_menu(cx);
             }
-            Intent::SaveState => self.choose(FileCommand::SaveState, window, cx),
+            Intent::SaveState => self.save_state_file(window, cx),
+            Intent::ExportWithoutFirmware => {
+                self.choose(FileCommand::ExportWithoutFirmware, window, cx)
+            }
             Intent::LoadState => self.choose(FileCommand::LoadState, window, cx),
             Intent::SaveSelectedState => self.slot(self.metadata.slot, false),
             Intent::LoadSelectedState => self.slot(self.metadata.slot, true),
@@ -1605,6 +1751,7 @@ impl PlayerView {
                     FileCommand::SaveAs => "walker.hachi",
                     FileCommand::ExportEeprom => "walker.bin",
                     FileCommand::SaveState => "walker.pwstate",
+                    FileCommand::ExportWithoutFirmware => "walker without firmware.hachi",
                     FileCommand::Screenshot => "screen.png",
                     _ => unreachable!(),
                 };
@@ -1694,9 +1841,18 @@ impl PlayerView {
             FileCommand::ExportEeprom => self.player.send(Command::ExportEeprom(path)),
             FileCommand::SaveState => self.player.send(Command::Export(Export {
                 path,
-                flash: true,
+                flash: self.state_flash,
                 metadata: None,
             })),
+            FileCommand::ExportWithoutFirmware => {
+                let mut metadata = self.metadata.clone();
+                metadata.renew_id();
+                self.player.send(Command::Export(Export {
+                    path,
+                    flash: false,
+                    metadata: Some(metadata.bytes()),
+                }))
+            }
             FileCommand::LoadState => self.player.send(Command::LoadState(path)),
             FileCommand::Screenshot => match lcd::screenshot(
                 &self.presentation.pixels,
@@ -1747,9 +1903,40 @@ impl PlayerView {
         let recent = preferences.recent_documents.clone();
         let compact = window.viewport_size().height < window.rem_size() * 18.;
         let short = self.pending.is_some() || recent.is_empty() || compact;
-        v_flex()
+        let footer = firmware_name
+            .clone()
+            .filter(|_| self.pending.is_none())
+            .map(|name| {
+                h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .justify_center()
+                    .items_center()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("Firmware: {name}")),
+                    )
+                    .child(
+                        Button::new("firmware")
+                            .ghost()
+                            .xsmall()
+                            .label("Change…")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.execute(Intent::OpenFirmware, window, cx)
+                            })),
+                    )
+            });
+        let launcher = v_flex()
             .id("launcher")
-            .size_full()
+            .flex_1()
+            .w_full()
             .items_center()
             .when(short, |launcher| launcher.justify_center())
             .min_h_0()
@@ -1769,53 +1956,61 @@ impl PlayerView {
                             .text_color(cx.theme().primary),
                     )
                     .when(self.pending.is_some(), |root| root.child("Opening…"))
-                    .when(self.pending.is_none(), |root| {
+                    // Without firmware, choosing it is the one thing to do;
+                    // a file that carries its own firmware still opens.
+                    .when(self.pending.is_none() && firmware_name.is_none(), |root| {
                         root.child(
-                            h_flex()
-                                .w_full()
+                            v_flex()
+                                .mt_5()
                                 .gap_3()
+                                .items_center()
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .truncate()
                                         .text_sm()
+                                        .text_center()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(
-                                            firmware_name
-                                                .unwrap_or_else(|| "No firmware chosen".into()),
+                                            "Choose the 48 KiB firmware dumped from a Pokéwalker.",
                                         ),
                                 )
                                 .child(
                                     Button::new("firmware")
-                                        .small()
-                                        .when(self.firmware.is_none(), |button| button.primary())
-                                        .label(if self.firmware.is_some() {
-                                            "Change…"
-                                        } else {
-                                            "Choose Firmware…"
-                                        })
+                                        .primary()
+                                        .px_6()
+                                        .label("Choose Firmware…")
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             view.execute(Intent::OpenFirmware, window, cx)
                                         })),
+                                )
+                                .child(
+                                    Button::new("open").ghost().small().label("Open…").on_click(
+                                        cx.listener(|view, _, window, cx| {
+                                            view.execute(Intent::Open, window, cx)
+                                        }),
+                                    ),
                                 ),
                         )
-                        .child(
+                    })
+                    .when(self.pending.is_none() && firmware_name.is_some(), |root| {
+                        root.child(
                             h_flex()
-                                .gap_2()
-                                .w_full()
-                                .child(Button::new("open").flex_1().label("Open…").on_click(
-                                    cx.listener(|view, _, window, cx| {
-                                        view.execute(Intent::Open, window, cx)
-                                    }),
-                                ))
+                                .mt_5()
+                                .gap_3()
+                                .justify_center()
                                 .child(
                                     Button::new("new")
-                                        .flex_1()
+                                        .primary()
+                                        .w_40()
                                         .label("New Pokéwalker")
                                         .on_click(cx.listener(|view, _, window, cx| {
                                             view.execute(Intent::NewWalker, window, cx)
                                         })),
-                                ),
+                                )
+                                .child(Button::new("open").w_40().label("Open…").on_click(
+                                    cx.listener(|view, _, window, cx| {
+                                        view.execute(Intent::Open, window, cx)
+                                    }),
+                                )),
                         )
                         .when(!recent.is_empty() && !compact, |root| {
                             root.child(
@@ -1880,7 +2075,11 @@ impl PlayerView {
                             )
                         })
                     }),
-            )
+            );
+        v_flex()
+            .size_full()
+            .child(launcher)
+            .children(footer)
             .into_any_element()
     }
 }

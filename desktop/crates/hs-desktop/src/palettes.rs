@@ -340,8 +340,13 @@ impl PalettesWindow {
                 .and_then(|v| v.read(cx).palette_override().map(str::to_owned));
             let raw = active.as_ref().is_some_and(|v| v.read(cx).raw_display());
             let prefs = &cx.global::<Desktop>().preferences;
+            let file_palette = active
+                .as_ref()
+                .is_some_and(|v| v.read(cx).file_palette(cx).is_some());
             if let Some(id) = override_id.filter(|id| prefs.palette_named(id).is_some()) {
                 (Scope::Walker, id, raw)
+            } else if file_palette {
+                (Scope::Walker, prefs.palette_id.clone(), raw)
             } else {
                 (Scope::Default, prefs.palette_id.clone(), raw)
             }
@@ -505,6 +510,9 @@ impl PalettesWindow {
         let prefs = &cx.global::<Desktop>().preferences;
         if self.scope == Scope::Walker {
             if let Some(player) = self.active_player(cx) {
+                if player.read(cx).file_palette(cx).is_some() {
+                    return String::new();
+                }
                 if let Some(id) = player.read(cx).palette_override() {
                     if prefs.palette_named(id).is_some() {
                         return id.to_owned();
@@ -1675,6 +1683,10 @@ impl PalettesWindow {
         let can_restore = prefs.default_palettes_changed();
         let can_reset_all = prefs.any_palettes_customized();
         let owner = cx.weak_entity();
+        let file_palette = (self.scope == Scope::Walker)
+            .then(|| self.active_player(cx))
+            .flatten()
+            .and_then(|player| player.read(cx).file_palette(cx));
 
         v_flex()
             .w(px(210.))
@@ -1690,6 +1702,47 @@ impl PalettesWindow {
                     .overflow_y_scroll()
                     .p_2()
                     .gap_0p5()
+                    .children(file_palette.map(|(name, colors)| {
+                        let add = owner.clone();
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .items_center()
+                            .child(swatches(colors).w_12().flex_shrink_0())
+                            .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                            .child(component::Icon::new(gpui_kit::assets::IconName::Check).xsmall())
+                            .child(
+                                Button::new("file-palette-menu")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("⋯")
+                                    .accessibility_label(format!("{name} actions"))
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::TopRight,
+                                        move |menu, _, _| {
+                                            let add = add.clone();
+                                            menu.item(
+                                                PopupMenuItem::new("Add to Palettes").on_click(
+                                                    move |_, _, cx| {
+                                                        let _ = add.update(cx, |view, cx| {
+                                                            if let Some(player) =
+                                                                view.active_player(cx)
+                                                            {
+                                                                player.update(cx, |player, cx| {
+                                                                    player.add_file_palette(cx)
+                                                                });
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                ),
+                                            )
+                                        },
+                                    ),
+                            )
+                    }))
                     .children(palettes.into_iter().map(|palette| {
                         let SavedPalette { id, name, colors } = palette;
                         let selected =
@@ -2256,6 +2309,7 @@ impl Render for PalettesWindow {
             p.read(cx)
                 .palette_override()
                 .is_some_and(|id| prefs.palette_named(id).is_some())
+                || p.read(cx).file_palette(cx).is_some()
         });
         let active_id = self.active_scope_palette_id(cx);
         let (preview_pixels, preview_contrast) = player

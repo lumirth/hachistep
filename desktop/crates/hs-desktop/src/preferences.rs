@@ -787,21 +787,41 @@ impl Settings {
             )
             .child(component::separator::Separator::horizontal())
             .child(
-                v_flex().gap_3().child(
-                    h_flex()
-                        .justify_between()
-                        .gap_4()
-                        .child("Save changes automatically")
-                        .child(
-                            Switch::new("autosave")
-                                .accessibility_label("Save changes automatically")
-                                .checked(p.autosave)
-                                .on_change(cx.listener(|view, enabled: &bool, _, cx| {
-                                    view.update(|p| p.autosave = *enabled, cx);
-                                    cx.global::<Desktop>().runtime.autosave(*enabled);
-                                })),
-                        ),
-                ),
+                v_flex()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_4()
+                            .child("Save changes automatically")
+                            .child(
+                                Switch::new("autosave")
+                                    .accessibility_label("Save changes automatically")
+                                    .checked(p.autosave)
+                                    .on_change(cx.listener(|view, enabled: &bool, _, cx| {
+                                        view.update(|p| p.autosave = *enabled, cx);
+                                        cx.global::<Desktop>().runtime.autosave(*enabled);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_4()
+                            .child("Firmware in save states")
+                            .child({
+                                use crate::settings::FirmwareInStates::*;
+                                let choices = [Ask, Include, LeaveOut];
+                                RadioGroup::horizontal("firmware-in-states")
+                                    .children(["Ask", "Include", "Leave Out"])
+                                    .selected_index(
+                                        choices.iter().position(|&c| c == p.firmware_in_states),
+                                    )
+                                    .on_change(cx.listener(move |view, value: &usize, _, cx| {
+                                        view.update(|p| p.firmware_in_states = choices[*value], cx);
+                                    }))
+                            }),
+                    ),
             )
             .child(component::separator::Separator::horizontal())
             .child(

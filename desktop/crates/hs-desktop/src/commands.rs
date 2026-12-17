@@ -27,6 +27,7 @@ pub(crate) enum Intent {
     ExportEeprom,
     CatchUp,
     CatchUpWhenOpened,
+    ExportWithoutFirmware,
     SaveState,
     LoadState,
     SaveSelectedState,
@@ -326,6 +327,7 @@ pub(crate) struct MenuState {
     behind: bool,
     undo: Option<hs_runtime::Undoable>,
     retail: bool,
+    rewritten: bool,
     catch_up: bool,
     slots: [Option<u64>; 10],
     raw: bool,
@@ -369,6 +371,7 @@ impl MenuState {
             behind: frame.behind.is_some(),
             undo: frame.undo,
             retail: frame.retail(),
+            rewritten: frame.rewritten,
             catch_up: false,
             slots,
             raw,
@@ -665,6 +668,8 @@ impl MenuState {
             self.active("Revert to Saved…", Intent::Revert)
                 .disabled(!self.ready || !self.has_document || !self.modified || self.autosave),
             self.active("Export EEPROM…", Intent::ExportEeprom),
+            self.active("Export Without Firmware…", Intent::ExportWithoutFirmware)
+                .disabled(!self.ready || self.rewritten),
             MenuItem::separator(),
             self.active("Save Screenshot…", Intent::Screenshot),
             item("Close Window", Intent::Close),

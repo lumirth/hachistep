@@ -19,7 +19,14 @@ pub(crate) struct SavedPalette {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct WalkerPreferences {
+    /// The window's own palette, by its id in this computer's library.
     pub palette: Option<String>,
+    /// That palette's name and colors, so the file shows it on a computer
+    /// whose library lacks it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub palette_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub palette_colors: Option<crate::lcd::Palette>,
     /// Catch the clock up whenever the walker opens.
     pub catch_up: bool,
     pub speed: Option<u16>,
@@ -28,6 +35,30 @@ pub(crate) struct WalkerPreferences {
     pub muted: Option<bool>,
     pub raw: bool,
     pub status: bool,
+}
+
+impl WalkerPreferences {
+    /// Find the palette a file names in the library: by id when the id still
+    /// holds the same palette here, otherwise by name and colors. A palette
+    /// found nowhere stays with the window as the file's own.
+    pub fn resolve_palette(&mut self, preferences: &Preferences) {
+        let (Some(name), Some(colors)) = (&self.palette_name, self.palette_colors) else {
+            return;
+        };
+        let same =
+            |saved: &SavedPalette| saved.name == *name && saved.colors.shades() == colors.shades();
+        if self
+            .palette
+            .as_deref()
+            .and_then(|id| preferences.palette_named(id))
+            .is_some_and(same)
+        {
+            return;
+        }
+        self.palette = preferences
+            .find_exact_palette(name, colors)
+            .map(str::to_owned);
+    }
 }
 
 /// What a session document keeps for the desktop, in its `desk` chunk.
@@ -155,6 +186,16 @@ pub(crate) struct Preferences {
     pub walker_firmware: Vec<(String, PathBuf)>,
     /// Firmware files that reload whenever they change.
     pub auto_reload_firmware: Vec<PathBuf>,
+    /// Whether Save to File… includes the firmware.
+    pub firmware_in_states: FirmwareInStates,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum FirmwareInStates {
+    #[default]
+    Ask,
+    Include,
+    LeaveOut,
 }
 
 impl Default for Preferences {
@@ -187,6 +228,7 @@ impl Default for Preferences {
             document_firmware: BTreeMap::new(),
             walker_firmware: Vec::new(),
             auto_reload_firmware: Vec::new(),
+            firmware_in_states: FirmwareInStates::Ask,
         }
     }
 }
@@ -616,3 +658,67 @@ pub(crate) const GAMEPAD: [(hs_runtime::GamepadButton, &str); 10] = [
     (hs_runtime::GamepadButton::DPadUp, "D-pad up"),
     (hs_runtime::GamepadButton::DPadDown, "D-pad down"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lcd::Palette;
+
+    fn palette(panel: u32, ink: u32) -> Palette {
+        Palette {
+            panel,
+            ink,
+            middle: None,
+        }
+    }
+
+    /// A walker whose window used `colors` under `name`, saved where that
+    /// palette had the id `id`.
+    fn saved_with(id: &str, name: &str, colors: Palette) -> WalkerPreferences {
+        let metadata = Metadata {
+            options: WalkerPreferences {
+                palette: Some(id.into()),
+                palette_name: Some(name.into()),
+                palette_colors: Some(colors),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Metadata::read(&metadata.bytes()).options
+    }
+
+    #[test]
+    fn a_file_finds_its_palette_by_name_and_colors_wherever_the_library_keeps_it() {
+        let mut library = Preferences::default();
+        let teal = palette(0x00_80_80, 0x00_20_20);
+        let other = library.add_palette("Sand".into(), palette(0xe0_d0_a0, 0x40_30_10));
+        let here = library.add_palette("Teal".into(), teal);
+
+        // Same id, same palette.
+        let mut kept = saved_with(&here, "Teal", teal);
+        kept.resolve_palette(&library);
+        assert_eq!(kept.palette.as_deref(), Some(here.as_str()));
+
+        // Its id names another palette on this computer.
+        let mut moved = saved_with(&other, "Teal", teal);
+        moved.resolve_palette(&library);
+        assert_eq!(moved.palette.as_deref(), Some(here.as_str()));
+
+        // Nowhere in the library: the window keeps the file's colors.
+        let rose = palette(0xf0_c0_c0, 0x60_10_20);
+        let mut foreign = saved_with(&other, "Rose", rose);
+        foreign.resolve_palette(&library);
+        assert_eq!(foreign.palette, None);
+        assert_eq!(
+            foreign.palette_colors.map(Palette::shades),
+            Some(rose.shades())
+        );
+
+        // Adding it to the library under a taken name numbers it.
+        library.add_palette("Teal".into(), rose);
+        assert!(library
+            .palettes
+            .iter()
+            .any(|p| p.name != "Teal" && p.name.starts_with("Teal")));
+    }
+}
