@@ -128,6 +128,8 @@ pub(crate) struct PlayerView {
     after_firmware: Option<Source>,
     /// Whether the save state being chosen includes the firmware.
     state_flash: bool,
+    /// The LCD's scale as last drawn, in whole logical pixels.
+    shown_scale: std::rc::Rc<std::cell::Cell<u32>>,
     metadata: Metadata,
     /// The name of the file an untitled walker was imported from.
     title: Option<String>,
@@ -270,6 +272,7 @@ impl PlayerView {
             wake_hold: false,
             after_firmware: None,
             state_flash: true,
+            shown_scale: Default::default(),
             firmware,
             metadata: Metadata::default(),
             title: None,
@@ -396,6 +399,7 @@ impl PlayerView {
                 } else if let Some(path) = self.firmware.clone() {
                     self.firmware_changed(&path, &view, cx);
                 }
+                self.restore_size(window, cx);
                 self.apply_options(window, cx);
                 cx.notify();
             } else if view.needs_firmware {
@@ -426,7 +430,7 @@ impl PlayerView {
         let presentation = self.player.presentation();
         if presentation.closed && !matches!(self.closing, Closing::Open) {
             if let WindowBounds::Windowed(bounds) = window.window_bounds() {
-                cx.global_mut::<Desktop>().preferences.player_bounds = Some([
+                let saved = [
                     bounds.origin.x.into(),
                     bounds.origin.y.into(),
                     bounds.size.width.into(),
@@ -437,7 +441,15 @@ impl PlayerView {
                             px(0.)
                         })
                     .into(),
-                ]);
+                ];
+                let preferences = &mut cx.global_mut::<Desktop>().preferences;
+                preferences.player_bounds = Some(saved);
+                if self.presentation.ready {
+                    let known = &mut preferences.walker_bounds;
+                    known.retain(|(id, _)| *id != self.metadata.id);
+                    known.insert(0, (self.metadata.id.clone(), saved));
+                    known.truncate(100);
+                }
                 crate::save_preferences(cx);
             }
             let entity_id = cx.entity_id();
@@ -1618,16 +1630,26 @@ impl PlayerView {
         cx.notify();
     }
 
-    fn copy_screen(&mut self, cx: &mut Context<Self>) {
-        if !self.presentation.ready {
-            return;
-        }
-        match lcd::screenshot(
+    /// A PNG of the screen at the size Settings asks for.
+    fn screenshot(&self, cx: &App) -> anyhow::Result<Vec<u8>> {
+        let scale = if cx.global::<Desktop>().preferences.screenshot_native {
+            1
+        } else {
+            self.shown_scale.get()
+        };
+        lcd::screenshot(
             &self.presentation.pixels,
             self.presentation.contrast,
             self.metadata.options.raw,
             self.palette(cx),
-        ) {
+            scale,
+        )
+    }
+    fn copy_screen(&mut self, cx: &mut Context<Self>) {
+        if !self.presentation.ready {
+            return;
+        }
+        match self.screenshot(cx) {
             Ok(bytes) => {
                 cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
                     ImageFormat::Png,
@@ -1668,6 +1690,36 @@ impl PlayerView {
             });
         })
         .detach();
+    }
+
+    /// Give the window the size this walker's window last had. Its
+    /// position stays: a window takes a walker's place only when it opens
+    /// for that walker.
+    fn restore_size(&mut self, window: &mut Window, cx: &App) {
+        let Some([_, _, width, height]) = cx
+            .global::<Desktop>()
+            .preferences
+            .walker_bounds(&self.metadata.id)
+        else {
+            return;
+        };
+        let WindowBounds::Windowed(bounds) = window.window_bounds() else {
+            return;
+        };
+        let viewport = window.viewport_size();
+        let status = if self.status {
+            theme::status_height(window.rem_size())
+        } else {
+            px(0.)
+        };
+        let target = size(
+            px(width) - (bounds.size.width - viewport.width),
+            px(height) + status - (bounds.size.height - viewport.height),
+        );
+        if target != viewport {
+            self.pending_layout = Some((self.status, self.margin, target));
+            window.resize(target);
+        }
     }
 
     fn layout(&mut self, status: bool, margin: u16, window: &mut Window) {
@@ -1854,12 +1906,7 @@ impl PlayerView {
                 }))
             }
             FileCommand::LoadState => self.player.send(Command::LoadState(path)),
-            FileCommand::Screenshot => match lcd::screenshot(
-                &self.presentation.pixels,
-                self.presentation.contrast,
-                self.metadata.options.raw,
-                self.palette(cx),
-            ) {
+            FileCommand::Screenshot => match self.screenshot(cx) {
                 Ok(bytes) => self.player.send(Command::WriteFile { path, bytes }),
                 Err(error) => self.error = Some(error.to_string()),
             },
@@ -2098,6 +2145,7 @@ impl Render for PlayerView {
                     self.presentation.contrast,
                     self.metadata.options.raw,
                     self.palette(cx),
+                    Some(self.shown_scale.clone()),
                 ))
                 .when(self.presentation.paused, |root| {
                     let compact = window.viewport_size().width < window.rem_size() * 12.;

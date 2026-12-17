@@ -683,7 +683,13 @@ impl Tool {
                             .w(lcd::dimensions(0.75, 1.).width)
                             .h(lcd::dimensions(0.75, 1.).height)
                             .flex_shrink_0()
-                            .child(lcd::display(other.pixels, other.contrast, raw, palette)),
+                            .child(lcd::display(
+                                other.pixels,
+                                other.contrast,
+                                raw,
+                                palette,
+                                None,
+                            )),
                     )
                     .child(
                         v_flex()

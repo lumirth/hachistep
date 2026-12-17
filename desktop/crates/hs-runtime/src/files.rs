@@ -53,6 +53,21 @@ const LINK: &str = "link";
 /// snapshot reopens as that document only while the file is unchanged.
 const FROM: &[u8; 4] = b"from";
 
+/// The desktop's metadata a source carries, read without opening it, for
+/// placing its window before it opens.
+pub fn metadata(source: &Source) -> Option<Vec<u8>> {
+    let path = match source {
+        Source::Document(path) | Source::State(path) => path.clone(),
+        Source::Recovered(path) if path.extension().is_some_and(|e| e == "link") => {
+            PathBuf::from(std::fs::read_to_string(path).ok()?)
+        }
+        Source::Recovered(path) => path.clone(),
+        _ => return None,
+    };
+    let bytes = document::read(&path).ok()?;
+    Some(document::chunk(&bytes, document::METADATA)).filter(|chunk| !chunk.is_empty())
+}
+
 /// The document a recovery snapshot was kept from, if any.
 pub fn recovered_document(snapshot: &[u8]) -> Option<PathBuf> {
     let chunk = document::chunk(snapshot, FROM);

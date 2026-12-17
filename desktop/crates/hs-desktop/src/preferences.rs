@@ -951,6 +951,20 @@ impl Settings {
                 h_flex()
                     .justify_between()
                     .gap_4()
+                    .child("Screenshot size")
+                    .child(
+                        RadioGroup::horizontal("screenshot-size")
+                            .children(["As Shown", "96 × 64"])
+                            .selected_index(Some(usize::from(p.screenshot_native)))
+                            .on_change(cx.listener(|view, value: &usize, _, cx| {
+                                view.update(|p| p.screenshot_native = *value == 1, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_4()
                     .child("LCD margin")
                     .child(
                         h_flex()

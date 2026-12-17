@@ -188,6 +188,11 @@ pub(crate) struct Preferences {
     pub auto_reload_firmware: Vec<PathBuf>,
     /// Whether Save to File… includes the firmware.
     pub firmware_in_states: FirmwareInStates,
+    /// Screenshots at the LCD's 96 × 64 rather than its size on screen.
+    pub screenshot_native: bool,
+    /// Where each walker's window was last closed, by its metadata id: x,
+    /// y, width and height without the status bar. Most recent first.
+    pub walker_bounds: Vec<(String, [f32; 4])>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +234,8 @@ impl Default for Preferences {
             walker_firmware: Vec::new(),
             auto_reload_firmware: Vec::new(),
             firmware_in_states: FirmwareInStates::Ask,
+            screenshot_native: false,
+            walker_bounds: Vec::new(),
         }
     }
 }
@@ -355,6 +362,12 @@ impl Preferences {
             })
             .expect("create preferences worker");
         (settings, send)
+    }
+    pub fn walker_bounds(&self, id: &str) -> Option<[f32; 4]> {
+        self.walker_bounds
+            .iter()
+            .find(|(walker, _)| walker == id)
+            .map(|(_, bounds)| *bounds)
     }
     pub fn palette_named(&self, id: &str) -> Option<&SavedPalette> {
         self.palettes.iter().find(|p| p.id == id)

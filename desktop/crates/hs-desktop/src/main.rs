@@ -157,11 +157,18 @@ fn create_window(cx: &mut App, launch: Option<Launch>) {
             px(192. + margin) + chrome,
         ))
     };
-    if cx.global::<Desktop>().windows.is_empty() {
-        if let Some([x, y, width, height]) = cx
-            .global::<Desktop>()
-            .preferences
-            .player_bounds
+    // A walker's window goes where it was last closed; the first window
+    // otherwise goes where the last one was.
+    let own = open
+        .as_ref()
+        .and_then(|(source, _)| hs_runtime::metadata(source))
+        .and_then(|bytes| {
+            let id = settings::Metadata::read(&bytes).id;
+            cx.global::<Desktop>().preferences.walker_bounds(&id)
+        });
+    if cx.global::<Desktop>().windows.is_empty() || own.is_some() {
+        if let Some([x, y, width, height]) = own
+            .or(cx.global::<Desktop>().preferences.player_bounds)
             .filter(|values| values.iter().all(|v| v.is_finite()))
         {
             let origin = point(px(x), px(y));
@@ -193,6 +200,7 @@ fn create_window(cx: &mut App, launch: Option<Launch>) {
         .global::<Desktop>()
         .active_player
         .as_ref()
+        .filter(|_| own.is_none())
         .and_then(|active| {
             cx.global::<Desktop>()
                 .windows

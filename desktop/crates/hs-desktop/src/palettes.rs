@@ -1972,6 +1972,7 @@ impl PalettesWindow {
                                 preview_contrast,
                                 self.preview_raw,
                                 self.draft,
+                                None,
                             )),
                     )
                     .child(

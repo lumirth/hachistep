@@ -8,7 +8,7 @@ mod state;
 mod tcp;
 
 use anyhow::{ensure, Context, Result};
-pub use files::{recovered, recovered_document, Export, Source};
+pub use files::{metadata, recovered, recovered_document, Export, Source};
 use files::{Job, Keep, Reply, Save};
 pub use gilrs::Button as GamepadButton;
 pub use hs_core::Buttons;

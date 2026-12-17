@@ -1,6 +1,7 @@
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
+use std::{cell::Cell, rc::Rc};
 
 fn linear_table() -> &'static [f32; 256] {
     static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
@@ -138,11 +139,14 @@ pub(crate) fn dimensions(scale: f32, dpi: f32) -> Size<Pixels> {
     size(px(96. * scale / dpi), px(64. * scale / dpi))
 }
 
+/// Draw the LCD at the largest whole number of device pixels per LCD pixel
+/// that fits. `shown` receives that scale in logical pixels, rounded down.
 pub(crate) fn display(
     pixels: Arc<[u8; 6144]>,
     contrast: u8,
     raw: bool,
     palette: Palette,
+    shown: Option<Rc<Cell<u32>>>,
 ) -> impl IntoElement {
     let shades = palette.shades();
     canvas(
@@ -152,6 +156,9 @@ pub(crate) fn display(
             let width = f32::from(bounds.size.width) * dpi;
             let height = f32::from(bounds.size.height) * dpi;
             let scale = scale(bounds.size, dpi);
+            if let Some(shown) = &shown {
+                shown.set(((scale / dpi).floor() as u32).max(1));
+            }
             if scale < 1. {
                 return;
             }
@@ -194,26 +201,64 @@ pub(crate) fn display(
     .size_full()
 }
 
+/// A PNG of the screen with each LCD pixel `scale` pixels square.
 pub(crate) fn screenshot(
     pixels: &[u8; 6144],
     contrast: u8,
     raw: bool,
     palette: Palette,
+    scale: u32,
 ) -> anyhow::Result<Vec<u8>> {
     let colors = palette.colors(contrast, raw);
+    let scale = scale.max(1) as usize;
     let image: Vec<_> = pixels
-        .iter()
-        .flat_map(|&p| {
+        .chunks(96)
+        .flat_map(|row| std::iter::repeat_n(row, scale))
+        .flat_map(|row| row.iter().flat_map(move |&p| std::iter::repeat_n(p, scale)))
+        .flat_map(|p| {
             let color = colors[usize::from(p)];
             [(color >> 16) as u8, (color >> 8) as u8, color as u8]
         })
         .collect();
     let mut bytes = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut bytes, 96, 64);
+        let mut encoder = png::Encoder::new(&mut bytes, 96 * scale as u32, 64 * scale as u32);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.write_header()?.write_image_data(&image)?;
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn a_screenshot_repeats_each_lcd_pixel_in_a_square_block() {
+        let mut pixels = [0u8; 6144];
+        for (i, pixel) in pixels.iter_mut().enumerate() {
+            *pixel = (i % 4 + i / 96 % 3) as u8 % 4;
+        }
+        let palette = Palette::default();
+        let png = screenshot(&pixels, 32, false, palette, 3).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut image = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut image).unwrap();
+        assert_eq!((info.width, info.height), (288, 192));
+        let colors = palette.colors(32, false);
+        for y in 0..192 {
+            for x in 0..288 {
+                let color = colors[usize::from(pixels[y / 3 * 96 + x / 3])];
+                let at = (y * 288 + x) * 3;
+                assert_eq!(
+                    image[at..at + 3],
+                    [(color >> 16) as u8, (color >> 8) as u8, color as u8],
+                    "pixel {x},{y}"
+                );
+            }
+        }
+    }
 }
