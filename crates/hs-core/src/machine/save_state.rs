@@ -19,8 +19,8 @@ const EEPROM_CHUNK: usize = 0x10000 + 2;
 /// leaves room for each oscillator's last edge before capture.
 const LOADED_START: Time = Time::from_raw(1 << 64);
 const SUM_SIZE: usize = 32;
-/// How long [`Machine::capture`] waits for work a save state cannot hold.
-const CAPTURE_LIMIT: Duration = Duration::from_millis(50);
+/// How far [`Machine::capture`] runs to finish an instruction.
+const INSTRUCTION_LIMIT: Duration = Duration::from_millis(10);
 
 /// What a save state includes besides the hardware.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,47 +61,24 @@ pub struct SaveStateInfo {
     pub clocks: Frequencies,
     /// The board's battery-sensing drop, as [`Conditions`] names it.
     pub battery_sense_drop_millivolts: u16,
-    /// Which of hachistep's model refinements this version can apply. A load
-    /// continues exactly only with all three; without one, that part starts
-    /// as docs/save-state.md describes.
+    /// Which of hachistep's model refinements the state carries in a form
+    /// this version applies. Without one, that part starts as
+    /// docs/save-state.md describes.
     pub refinements: Refinements,
 }
-/// hachistep's model refinements a save state carries in a form this version
-/// reads: oscillator phases (`hosc`), the sensor's conversion timing, analog
-/// response and filter history (`hbma`), and the display scan (`hlcd`).
+/// hachistep's model refinements: oscillator phases (`hosc`), the sensor's
+/// conversion timing, analog response and filter history (`hbma`), and the
+/// display scan (`hlcd`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refinements {
     pub oscillators: bool,
     pub sensor: bool,
     pub display: bool,
 }
-impl Refinements {
-    pub fn all(&self) -> bool {
-        self.oscillators && self.sensor && self.display
-    }
-}
-/// The revision of each refinement's layout this version reads and writes.
-/// A refinement changes revision only when its contents change meaning.
-const REFINEMENTS: [(&[u8; 4], u16, usize); 3] = [
-    (b"hosc", 1, Phase::OSCILLATORS),
-    (b"hbma", 1, Bma150::MODEL_SIZE),
-    (b"hlcd", 1, Nt7508::SCAN_SIZE),
-];
-const HOSC: usize = 0;
-const HBMA: usize = 1;
-const HLCD: usize = 2;
 
-struct Chunks<'a> {
-    critical: [Option<&'a [u8]>; TAGS.len()],
-    activities: [Option<&'a [u8]>; ACTIVITIES.len()],
-    /// Refinements in a revision this version reads, without their revision.
-    refinements: [Option<&'a [u8]>; 3],
-    wall: Option<&'a [u8]>,
-    cond: Option<&'a [u8]>,
-    time: Option<&'a [u8]>,
-}
-/// Critical chunks and their least sizes.
-const TAGS: [(&[u8; 4], usize); 10] = [
+/// Critical chunks this version reads, with their least sizes: those before
+/// `FLSH` are required, the rest present only when they apply.
+const CRITICAL: [(&[u8; 4], usize); 15] = [
     (b"INFO", 33),
     (b"CPU ", Cpu::SAVE_STATE_SIZE),
     (b"RAM ", RAM_SIZE),
@@ -112,109 +89,187 @@ const TAGS: [(&[u8; 4], usize); 10] = [
     (b"LCD ", Nt7508::SAVE_STATE_SIZE),
     (b"PINS", PINS_SIZE),
     (b"FLSH", crate::mcu::FLASH_SIZE),
-];
-/// Critical chunks present only while what they describe is under way, and
-/// their least sizes.
-const ACTIVITIES: [(&[u8; 4], usize); 5] = [
     (b"EEPA", m95512::ACTIVITY_SIZE),
     (b"SENA", Bma150::ACTIVITY_SIZE),
     (b"LCDA", Nt7508::ACTIVITY_SIZE),
     (b"SSUA", crate::mcu::ssu::Ssu::ACTIVITY_SIZE),
     (b"SCIA", crate::mcu::sci::Sci::ACTIVITY_SIZE),
 ];
-const INFO: usize = 0;
-const CPU: usize = 1;
-const RAM: usize = 2;
-const IO: usize = 3;
-const HIDN: usize = 4;
-const EEPR: usize = 5;
-const SENS: usize = 6;
-const LCD: usize = 7;
-const PINS: usize = 8;
-const FLSH: usize = 9;
+const REQUIRED: usize = 9;
+/// Each refinement with the revision this version reads and writes, which
+/// changes only when its contents change meaning, and its size.
+const REFINEMENTS: [(&[u8; 4], u16, usize); 3] = [
+    (b"hosc", 1, Phase::OSCILLATORS),
+    (b"hbma", 1, Bma150::MODEL_SIZE),
+    (b"hlcd", 1, Nt7508::SCAN_SIZE),
+];
+/// Ancillary chunks this version reads, with their least sizes; a shorter
+/// one is skipped.
+const ANCILLARY: [(&[u8; 4], usize); 3] = [(b"wall", 10), (b"cond", 26), (b"time", 16)];
 
-impl<'a> Chunks<'a> {
-    fn activity(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
-        let i = ACTIVITIES.iter().position(|(t, _)| *t == tag)?;
-        self.activities[i]
+/// A save-state container whose header, framing and checksum check out
+/// (docs/save-state.md#container): the chunks in file order, `SUM ` aside.
+/// Frontends use it to add or read chunks of their own.
+pub struct StateFile<'a> {
+    pub version: u16,
+    pub flags: u16,
+    chunks: Vec<([u8; 4], &'a [u8])>,
+}
+impl<'a> StateFile<'a> {
+    /// Fails with [`Error::Corrupt`] when the container is damaged.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        require(
+            bytes.len() >= 12 && &bytes[..8] == MAGIC,
+            "not a Pokéwalker save state",
+        )?;
+        let mut chunks = Vec::new();
+        let mut rest = &bytes[12..];
+        loop {
+            require(rest.len() >= 8, "save state lacks its checksum")?;
+            let tag: [u8; 4] = rest[..4].try_into().expect("sized");
+            let size = u32::from_le_bytes(rest[4..8].try_into().expect("sized")) as usize;
+            require(
+                tag.iter().all(|b| b.is_ascii_graphic() || *b == b' '),
+                "save-state chunk tag is not ASCII",
+            )?;
+            require(rest.len() - 8 >= size, "truncated save-state chunk")?;
+            let payload = &rest[8..8 + size];
+            if &tag == b"SUM " {
+                let before = bytes.len() - rest.len();
+                require(
+                    size == SUM_SIZE && rest.len() == 8 + SUM_SIZE,
+                    "save state continues past its checksum",
+                )?;
+                require(
+                    Sha256::digest(&bytes[..before])[..] == payload[..],
+                    "save state is corrupt: its checksum does not match",
+                )?;
+                return Ok(Self {
+                    version: u16::from_le_bytes([bytes[8], bytes[9]]),
+                    flags: u16::from_le_bytes([bytes[10], bytes[11]]),
+                    chunks,
+                });
+            }
+            chunks.push((tag, payload));
+            rest = &rest[8 + size..];
+        }
     }
+    pub fn chunks(&self) -> &[([u8; 4], &'a [u8])] {
+        &self.chunks
+    }
+    /// The first chunk tagged `tag`.
+    pub fn get(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
+        self.chunks.iter().find(|(t, _)| t == tag).map(|c| c.1)
+    }
+}
+
+/// Writes a save-state container of this format version: chunks in order,
+/// then the checksum.
+pub struct StateWriter(Vec<u8>);
+impl Default for StateWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl StateWriter {
+    pub fn new() -> Self {
+        let mut out = Vec::with_capacity(128 << 10);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        Self(out)
+    }
+    pub fn chunk(&mut self, tag: [u8; 4], payload: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(&tag);
+        self.0
+            .extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.0.extend_from_slice(payload);
+        self
+    }
+    pub fn finish(mut self) -> Vec<u8> {
+        let sum = Sha256::digest(&self.0);
+        self.chunk(*b"SUM ", &sum);
+        self.0
+    }
+}
+
+/// A save state this version can load, its contents checked for size.
+struct Chunks<'a>(StateFile<'a>);
+impl<'a> Chunks<'a> {
+    /// Judge a file as docs/save-state.md#compatibility orders it.
     fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
-        let framed = frame(bytes)?;
-        if u16::from_le_bytes([bytes[8], bytes[9]]) != VERSION {
+        let file = StateFile::parse(bytes)?;
+        if file.version != VERSION {
             return Err(Error::UnsupportedState(
                 "save state from an unknown format version",
             ));
         }
-        if bytes[10] != 0 || bytes[11] != 0 {
+        if file.flags != 0 {
             return Err(Error::UnsupportedState(
                 "save state uses header flags this version does not know",
             ));
         }
-        if framed.iter().any(|(tag, _)| {
-            tag[0].is_ascii_uppercase()
-                && !TAGS.iter().any(|(t, _)| *t == tag)
-                && !ACTIVITIES.iter().any(|(t, _)| *t == tag)
-        }) {
+        let critical = |tag: &[u8; 4]| CRITICAL.iter().find(|(t, _)| *t == tag);
+        if file
+            .chunks()
+            .iter()
+            .any(|(tag, _)| tag[0].is_ascii_uppercase() && critical(tag).is_none())
+        {
             return Err(Error::UnsupportedState(
                 "save state needs a chunk this version does not know",
             ));
         }
-        if let Some((_, info)) = framed.iter().find(|(tag, _)| tag == b"INFO") {
-            if info.get(32).is_some_and(|&hardware| hardware != POKEWALKER) {
-                return Err(Error::UnsupportedState("save state is from other hardware"));
-            }
+        if file
+            .get(b"INFO")
+            .and_then(|info| info.get(32))
+            .is_some_and(|&hardware| hardware != POKEWALKER)
+        {
+            return Err(Error::UnsupportedState("save state is from other hardware"));
         }
-        let mut chunks = Self {
-            critical: [None; TAGS.len()],
-            activities: [None; ACTIVITIES.len()],
-            refinements: [None; 3],
-            wall: None,
-            cond: None,
-            time: None,
-        };
-        let mut seen = std::collections::BTreeSet::new();
-        for (tag, payload) in framed {
-            require(seen.insert(tag), "repeated save-state chunk")?;
-            let (slot, size) = if let Some(i) = TAGS.iter().position(|(t, _)| **t == tag) {
-                (&mut chunks.critical[i], TAGS[i].1)
-            } else if let Some(i) = ACTIVITIES.iter().position(|(t, _)| **t == tag) {
-                (&mut chunks.activities[i], ACTIVITIES[i].1)
-            } else if let Some(i) = REFINEMENTS.iter().position(|(t, _, _)| **t == tag) {
-                // Another revision is another model's state: skip it.
-                let (_, revision, size) = REFINEMENTS[i];
-                if payload.len() >= 2 && u16::from_le_bytes([payload[0], payload[1]]) == revision {
-                    require(payload.len() >= 2 + size, "short save-state chunk")?;
-                    chunks.refinements[i] = Some(&payload[2..]);
+        for (i, (tag, payload)) in file.chunks().iter().enumerate() {
+            require(
+                file.chunks()[..i].iter().all(|(t, _)| t != tag),
+                "repeated save-state chunk",
+            )?;
+            let least = match (critical(tag), REFINEMENTS.iter().find(|r| r.0 == tag)) {
+                (Some((_, size)), _) => *size,
+                // A refinement in another revision is another model's state.
+                (_, Some((_, revision, size)))
+                    if revision.to_le_bytes() == payload[..2.min(payload.len())] =>
+                {
+                    2 + size
                 }
-                continue;
-            } else {
-                // A shorter ancillary chunk than this version knows is skipped.
-                let (slot, size) = match &tag {
-                    b"wall" => (&mut chunks.wall, 10),
-                    b"cond" => (&mut chunks.cond, 26),
-                    b"time" => (&mut chunks.time, 16),
-                    _ => continue,
-                };
-                if payload.len() >= size {
-                    *slot = Some(payload);
-                }
-                continue;
+                _ => 0,
             };
-            require(payload.len() >= size, "short save-state chunk")?;
-            *slot = Some(payload);
+            require(payload.len() >= least, "short save-state chunk")?;
         }
         require(
-            chunks.critical[..FLSH].iter().all(Option::is_some),
+            CRITICAL[..REQUIRED]
+                .iter()
+                .all(|(tag, _)| file.get(tag).is_some()),
             "save state lacks a required chunk",
         )?;
-        Ok(chunks)
+        Ok(Self(file))
     }
-    fn get(&self, i: usize) -> &'a [u8] {
-        self.critical[i].expect("required chunks are checked")
+    fn required(&self, tag: &[u8; 4]) -> &'a [u8] {
+        self.0.get(tag).expect("required chunks are checked")
+    }
+    fn optional(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
+        self.0.get(tag)
+    }
+    /// A refinement in the revision this version reads, without its revision.
+    fn refinement(&self, i: usize) -> Option<&'a [u8]> {
+        let (tag, revision, _) = REFINEMENTS[i];
+        let payload = self.0.get(tag)?;
+        (payload.len() >= 2 && payload[..2] == revision.to_le_bytes()).then(|| &payload[2..])
+    }
+    fn ancillary(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
+        let (_, size) = ANCILLARY.iter().find(|(t, _)| *t == tag)?;
+        self.0.get(tag).filter(|p| p.len() >= *size)
     }
     fn info(&self) -> Result<SaveStateInfo, Error> {
         let defaults = Conditions::default();
-        let (clocks, battery_sense_drop_millivolts) = match self.cond {
+        let (clocks, battery_sense_drop_millivolts) = match self.ancillary(b"cond") {
             Some(c) => {
                 let hz =
                     |i: usize| u64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().expect("sized"));
@@ -232,33 +287,31 @@ impl<'a> Chunks<'a> {
             None => (defaults.clocks, defaults.battery_sense_drop_millivolts),
         };
         Ok(SaveStateInfo {
-            firmware_sha256: self.get(INFO)[..32].try_into().expect("sized"),
-            flash: self.critical[FLSH].is_some(),
-            wall: self.wall.map(|w| WallClock {
+            firmware_sha256: self.required(b"INFO")[..32].try_into().expect("sized"),
+            flash: self.optional(b"FLSH").is_some(),
+            wall: self.ancillary(b"wall").map(|w| WallClock {
                 unix_millis: i64::from_le_bytes(w[..8].try_into().expect("sized")),
                 utc_offset_minutes: i16::from_le_bytes([w[8], w[9]]),
             }),
             time: self
-                .time
+                .ancillary(b"time")
                 .map(|t| Time::from_raw(u128::from_le_bytes(t[..16].try_into().expect("sized")))),
             clocks,
             battery_sense_drop_millivolts,
             refinements: Refinements {
-                oscillators: self.refinements[HOSC].is_some(),
-                sensor: self.refinements[HBMA].is_some(),
-                display: self.refinements[HLCD].is_some(),
+                oscillators: self.refinement(HOSC).is_some(),
+                sensor: self.refinement(HBMA).is_some(),
+                display: self.refinement(HLCD).is_some(),
             },
         })
     }
 }
+const HOSC: usize = 0;
+const HBMA: usize = 1;
+const HLCD: usize = 2;
 
 fn require(condition: bool, reason: &'static str) -> Result<(), Error> {
     crate::state::require(condition, reason)
-}
-fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
-    out.extend_from_slice(tag);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(payload);
 }
 fn mode_byte(mode: crate::mcu::control::Mode) -> u8 {
     mode as u8
@@ -276,45 +329,6 @@ fn mode_from(byte: u8) -> Result<crate::mcu::control::Mode, Error> {
     })
 }
 
-/// A chunk's tag and payload.
-type Chunk<'a> = ([u8; 4], &'a [u8]);
-
-/// A save state's chunks, after checking what every format version shares:
-/// the header's magic, the chunks' framing and the checksum.
-fn frame(bytes: &[u8]) -> Result<Vec<Chunk<'_>>, Error> {
-    require(
-        bytes.len() >= 12 && &bytes[..8] == MAGIC,
-        "not a Pokéwalker save state",
-    )?;
-    let mut chunks = Vec::new();
-    let mut rest = &bytes[12..];
-    loop {
-        require(rest.len() >= 8, "save state lacks its checksum")?;
-        let tag: [u8; 4] = rest[..4].try_into().expect("sized");
-        let size = u32::from_le_bytes(rest[4..8].try_into().expect("sized")) as usize;
-        require(
-            tag.iter().all(|b| b.is_ascii_graphic() || *b == b' '),
-            "save-state chunk tag is not ASCII",
-        )?;
-        require(rest.len() - 8 >= size, "truncated save-state chunk")?;
-        let payload = &rest[8..8 + size];
-        if &tag == b"SUM " {
-            let before = bytes.len() - rest.len();
-            require(
-                size == SUM_SIZE && rest.len() == 8 + SUM_SIZE,
-                "save state continues past its checksum",
-            )?;
-            require(
-                Sha256::digest(&bytes[..before])[..] == payload[..],
-                "save state is corrupt: its checksum does not match",
-            )?;
-            return Ok(chunks);
-        }
-        chunks.push((tag, payload));
-        rest = &rest[8 + size..];
-    }
-}
-
 impl Images {
     /// Recovery: the persistent images of an intact save state, read even
     /// when this version cannot load it. A walker started from them powers
@@ -322,19 +336,10 @@ impl Images {
     /// save, so a frontend offers this only as the user's choice. Without
     /// `FLSH`, `firmware` supplies the flash and must match the state's hash.
     pub fn recover(bytes: &[u8], firmware: Option<&[u8]>) -> Result<Self, Error> {
-        let (mut info, mut eepr, mut sens, mut flsh) = (None, None, None, None);
-        for (tag, payload) in frame(bytes)? {
-            match &tag {
-                b"INFO" => info = Some(payload),
-                b"EEPR" => eepr = Some(payload),
-                b"SENS" => sens = Some(payload),
-                b"FLSH" => flsh = Some(payload),
-                _ => {}
-            }
-        }
-        let info = info.filter(|i| i.len() >= 33);
-        let eepr = eepr.filter(|e| e.len() >= 0x10001);
-        let sens = sens.filter(|s| s.len() >= 0x3e + 0x13);
+        let file = StateFile::parse(bytes)?;
+        let info = file.get(b"INFO").filter(|i| i.len() >= 33);
+        let eepr = file.get(b"EEPR").filter(|e| e.len() >= 0x10001);
+        let sens = file.get(b"SENS").filter(|s| s.len() >= 0x3e + 0x13);
         let (Some(info), Some(eepr), Some(sens)) = (info, eepr, sens) else {
             return Err(Error::Corrupt("save state lacks its persistent images"));
         };
@@ -344,7 +349,7 @@ impl Images {
                 "the firmware is not the one this save state started from",
             )?;
         }
-        let flash = match (flsh, firmware) {
+        let flash = match (file.get(b"FLSH"), firmware) {
             (Some(f), _) if f.len() >= crate::mcu::FLASH_SIZE => &f[..crate::mcu::FLASH_SIZE],
             (_, Some(firmware)) => firmware,
             _ => {
@@ -363,12 +368,6 @@ impl Images {
 }
 
 impl SaveStateInfo {
-    /// Whether loading continues exactly: this version reads every
-    /// refinement the state carries. Otherwise it continues compatibly
-    /// (docs/save-state.md#compatibility).
-    pub fn exact(&self) -> bool {
-        self.refinements.all()
-    }
     /// Read a save state's identity without loading it. Fails with
     /// [`Error::Corrupt`] for a damaged file and [`Error::UnsupportedState`]
     /// for one this version cannot load.
@@ -414,35 +413,19 @@ impl Machine {
             ));
         }
 
-        let chunks: usize = TAGS.iter().map(|(_, size)| 8 + size).sum();
-        let flash_chunk = 8 + crate::mcu::FLASH_SIZE;
-        let mut out = Vec::with_capacity(
-            12 + chunks - usize::from(!options.flash) * flash_chunk
-                + 8 * 7
-                + 6
-                + Phase::OSCILLATORS
-                + Bma150::MODEL_SIZE
-                + Nt7508::SCAN_SIZE
-                + 10
-                + 26
-                + 16
-                + SUM_SIZE,
-        );
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
+        let mut out = StateWriter::new();
         let mut info = b.firmware_origin.to_vec();
         info.push(POKEWALKER);
-        chunk(&mut out, b"INFO", &info);
-        chunk(&mut out, b"CPU ", &cpu);
-        chunk(&mut out, b"RAM ", &b.mcu.ram[..]);
-        chunk(&mut out, b"IO  ", &io.0);
-        chunk(&mut out, b"HIDN", &hidden.encode());
+        out.chunk(*b"INFO", &info);
+        out.chunk(*b"CPU ", &cpu);
+        out.chunk(*b"RAM ", &b.mcu.ram[..]);
+        out.chunk(*b"IO  ", &io.0);
+        out.chunk(*b"HIDN", &hidden.encode());
         let mut eepr = eeprom.to_vec();
         eepr.extend_from_slice(&[status, u8::from(wel)]);
-        chunk(&mut out, b"EEPR", &eepr);
-        chunk(&mut out, b"SENS", &sensor);
-        chunk(&mut out, b"LCD ", &lcd);
+        out.chunk(*b"EEPR", &eepr);
+        out.chunk(*b"SENS", &sensor);
+        out.chunk(*b"LCD ", &lcd);
         let mut pins = Vec::with_capacity(PINS_SIZE);
         let buttons = inputs.buttons;
         pins.push(
@@ -458,17 +441,17 @@ impl Machine {
         }
         pins.extend_from_slice(&inputs.supply_millivolts.to_le_bytes());
         pins.extend_from_slice(&inputs.temperature_millicelsius.to_le_bytes());
-        chunk(&mut out, b"PINS", &pins);
+        out.chunk(*b"PINS", &pins);
         for (tag, payload) in &activities {
-            chunk(&mut out, tag, payload);
+            out.chunk(*tag, payload);
         }
         if options.flash {
-            chunk(&mut out, b"FLSH", &flash[..]);
+            out.chunk(*b"FLSH", &flash[..]);
         }
         if let Some(wall) = options.wall {
             let mut w = wall.unix_millis.to_le_bytes().to_vec();
             w.extend_from_slice(&wall.utc_offset_minutes.to_le_bytes());
-            chunk(&mut out, b"wall", &w);
+            out.chunk(*b"wall", &w);
         }
         let (conditions, defaults) = (b.conditions, Conditions::default());
         if conditions.clocks != defaults.clocks
@@ -480,7 +463,7 @@ impl Machine {
                 c.extend_from_slice(&hz.to_le_bytes());
             }
             c.extend_from_slice(&conditions.battery_sense_drop_millivolts.to_le_bytes());
-            chunk(&mut out, b"cond", &c);
+            out.chunk(*b"cond", &c);
         }
         for (i, model) in [Phase::encode_all(&hidden.phases), sensor_model, scan]
             .iter()
@@ -489,12 +472,10 @@ impl Machine {
             let (tag, revision, _) = REFINEMENTS[i];
             let mut payload = revision.to_le_bytes().to_vec();
             payload.extend_from_slice(model);
-            chunk(&mut out, tag, &payload);
+            out.chunk(*tag, &payload);
         }
-        chunk(&mut out, b"time", &now.raw().to_le_bytes());
-        let sum = Sha256::digest(&out);
-        chunk(&mut out, b"SUM ", &sum);
-        Ok(out)
+        out.chunk(*b"time", &now.raw().to_le_bytes());
+        Ok(out.finish())
     }
 
     /// What [`Machine::save_state`] can check without copying the machine:
@@ -532,12 +513,12 @@ impl Machine {
     }
 
     /// Finish the instruction under way and capture a save state at its end.
-    /// The run is [`Machine::run_until`] for at most an instruction, with the
-    /// same effects and applying `inputs` due meanwhile; a sleeping CPU runs
-    /// in 10 µs steps until the work it waits on ends. A frontend calls this
-    /// when the user saves, since a run usually ends partway through an
-    /// access. Fails with [`Error::Busy`] if what is under way after
-    /// `CAPTURE_LIMIT` is something a save state cannot hold.
+    /// The run is [`Machine::run_until`] up to the next instruction boundary,
+    /// with the same effects and applying `inputs` due meanwhile. A frontend
+    /// calls this when the user saves, since a run usually ends partway
+    /// through an access. Fails with [`Error::Busy`] while something a save
+    /// state cannot hold is under way; a frontend that wants to wait for it
+    /// runs on and tries again.
     pub fn capture(
         &mut self,
         inputs: &[TimedInput],
@@ -549,50 +530,25 @@ impl Machine {
             inputs_consumed: 0,
             reason: StopReason::Horizon,
         };
-        let limit = self
-            .board
-            .now
-            .checked_add(CAPTURE_LIMIT)
-            .ok_or(TimeError::Overflow)?;
         // As in run_until, a debugger's watch hit carried to its next run
         // does not survive a plain run.
         *self.board.stops = None;
-        let mut device = None;
-        loop {
-            // The board check is cheap; a full capture copies the machine.
-            let why = match self.board_capturable() {
-                Ok(()) => match self.save_state(options) {
-                    Ok(state) => return Ok((result, state)),
-                    Err(Error::Busy(why)) => {
-                        device = Some(why);
-                        why
-                    }
-                    Err(e) => return Err(e),
-                },
-                Err(Error::Busy(why)) => why,
-                Err(e) => return Err(e),
-            };
-            if self.board.now >= limit {
-                return Err(Error::Busy(device.unwrap_or(why)));
-            }
-            let step = self
+        if self.board.pending.is_some()
+            || self.board.resume_after.is_some()
+            || !self.cpu.capturable()
+        {
+            // An instruction at the slowest system clock ends well within this.
+            let horizon = self
                 .board
                 .now
-                .checked_add(Duration::from_micros(10))
-                .map_or(limit, |t| t.min(limit));
+                .checked_add(INSTRUCTION_LIMIT)
+                .ok_or(TimeError::Overflow)?;
             *self.board.stops = Some(access::StopSet::every_instruction());
-            let run = self.run(step, &inputs[result.inputs_consumed..], out);
+            let run = self.run(horizon, inputs, out);
             *self.board.stops = None;
-            let run = run?;
-            result = RunResult {
-                now: run.now,
-                inputs_consumed: result.inputs_consumed + run.inputs_consumed,
-                reason: match (result.reason, run.reason) {
-                    (StopReason::Output, _) | (_, StopReason::Output) => StopReason::Output,
-                    _ => StopReason::Horizon,
-                },
-            };
+            result = run?;
         }
+        Ok((result, self.save_state(options)?))
     }
 
     /// Load a save state into a new machine. `firmware` is the 48 KiB flash
@@ -610,7 +566,7 @@ impl Machine {
                 "the firmware is not the one this save state started from",
             )?;
         }
-        let flash = match (chunks.critical[FLSH], firmware) {
+        let flash = match (chunks.optional(b"FLSH"), firmware) {
             (Some(flash), _) => &flash[..crate::mcu::FLASH_SIZE],
             (None, Some(firmware)) => firmware,
             (None, None) => {
@@ -619,15 +575,15 @@ impl Machine {
                 ))
             }
         };
-        let eepr = chunks.get(EEPR);
-        let sens = chunks.get(SENS);
+        let eepr = chunks.required(b"EEPR");
+        let sens = chunks.required(b"SENS");
         require(eepr[0x10000] & !0x8c == 0, "invalid EEPROM status")?;
         let mut images = Images::new(flash, &eepr[..0x10000])?;
         images.eeprom_status = eepr[0x10000];
         images
             .sensor_nonvolatile
             .copy_from_slice(&sens[0x3e..0x3e + 0x13]);
-        let pins = chunks.get(PINS);
+        let pins = chunks.required(b"PINS");
         let i32_at = |i: usize| i32::from_le_bytes(pins[i..i + 4].try_into().expect("sized"));
         require(
             pins[0] < 8 && pins[1] < 2,
@@ -651,12 +607,14 @@ impl Machine {
         )?;
         // The oscillators' last edges before capture need room before it.
         let mut m = Self::starting(&images, conditions, info.time.unwrap_or(LOADED_START))?;
-        let io = Io(chunks.get(IO)[..IO_SIZE].try_into().expect("sized"));
-        let mut hidden = Hidden::decode(chunks.get(HIDN))?;
-        if let Some(phases) = chunks.refinements[HOSC] {
+        let io = Io(chunks.required(b"IO  ")[..IO_SIZE]
+            .try_into()
+            .expect("sized"));
+        let mut hidden = Hidden::decode(chunks.required(b"HIDN"))?;
+        if let Some(phases) = chunks.refinement(HOSC) {
             hidden.phases = Phase::decode_all(phases);
         }
-        let cpu = chunks.get(CPU);
+        let cpu = chunks.required(b"CPU ");
         let mode = mode_from(cpu[35])?;
         let b = &mut m.board;
         let now = b.now;
@@ -667,27 +625,32 @@ impl Machine {
             right: pins[0] & 4 != 0,
         });
         b.incident_light = pins[1] != 0;
-        b.mcu
-            .load_state(&io, &hidden, &chunks.get(RAM)[..RAM_SIZE], mode, now)?;
-        b.mcu.load_activity(|tag| chunks.activity(tag), now)?;
+        b.mcu.load_state(
+            &io,
+            &hidden,
+            &chunks.required(b"RAM ")[..RAM_SIZE],
+            mode,
+            now,
+        )?;
+        b.mcu.load_activity(|tag| chunks.optional(tag), now)?;
         let wel = match eepr[0x10001] {
             0 => false,
             1 => true,
             _ => return Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
         };
-        b.eeprom.load_state(wel, chunks.activity(b"EEPA"), now)?;
+        b.eeprom.load_state(wel, chunks.optional(b"EEPA"), now)?;
         b.sensor = Bma150::load_state(
             sens,
-            chunks.activity(b"SENA"),
-            chunks.refinements[HBMA],
+            chunks.optional(b"SENA"),
+            chunks.refinement(HBMA),
             acceleration,
             conditions.temperature_millicelsius,
             now,
         )?;
         b.lcd.load_state(
-            chunks.get(LCD),
-            chunks.activity(b"LCDA"),
-            chunks.refinements[HLCD],
+            chunks.required(b"LCD "),
+            chunks.optional(b"LCDA"),
+            chunks.refinement(HLCD),
             now,
         )?;
         m.cpu = Cpu::load_state(

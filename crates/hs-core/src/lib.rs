@@ -35,7 +35,7 @@ pub use time::{Duration, Time, TimeError};
 mod machine;
 pub use machine::{
     Conditions, Debugger, Images, Machine, Refinements, RunResult, SaveOptions, SaveStateInfo,
-    StopReason, Stops, WallClock, Watch,
+    StateFile, StateWriter, StopReason, Stops, WallClock, Watch,
 };
 pub use mcu::rtc::Calendar;
 

@@ -75,8 +75,7 @@ before passing the remaining inputs again.
 ## Save states
 
 A save state keeps a walker in the format [save-state.md](save-state.md)
-specifies, transfers and writes under way included, so any hachistep version or
-another emulator can load it:
+specifies, transfers and writes under way included:
 
 ```rust
 use hs_core::SaveOptions;
@@ -91,8 +90,9 @@ first, as `run_until` would, and says how many inputs it consumed: on the main
 clock it runs microseconds, on the subclock up to a few hundred.
 `machine.save_state(&options)` captures without running and fails with
 `Error::Busy` part-way through an instruction. Version 1 cannot yet hold a
-supply or reset transition, flash programming or an IIC2 transfer; `capture`
-waits up to 50 ms for one to end and then fails with `Busy`.
+supply or reset transition, flash programming or an IIC2 transfer: both fail
+with `Busy` while one is under way. A frontend that wants to save anyway runs on
+and tries again.
 
 The flash is included by default; `SaveOptions { flash: false, .. }` leaves it
 out, for sharing a state without the firmware, when the firmware hasn't
@@ -103,12 +103,14 @@ captured, so schedule inputs from `machine.now()`, and apply the frontend's live
 inputs as it resumes.
 
 `SaveStateInfo::inspect` reads a state's firmware hash, whether it holds the
-flash, and its capture time without loading it. Its `exact()` says whether
-loading continues exactly; otherwise hachistep lacks one of the state's [model
-refinements](save-state.md#model-refinements) and continues compatibly, which a
-frontend tells the user. Inspecting or loading fails with `Error::Corrupt` for a
-damaged file and `Error::UnsupportedState` for an intact one this version cannot
-load. For either intact case, `Images::recover(bytes, firmware)` returns the
+flash, its capture time, and which [model
+refinements](save-state.md#model-refinements) it carries, without loading it. A
+frontend decides whether a missing refinement matters to its user. Inspecting or
+loading fails with `Error::Corrupt` for a damaged file and
+`Error::UnsupportedState` for an intact one this version cannot load.
+`StateFile::parse` checks only the container and lists its chunks, and
+`StateWriter` writes one, so a frontend can keep chunks of its own beside the
+walker's. For either intact case, `Images::recover(bytes, firmware)` returns the
 state's flash, EEPROM and sensor calibration, from which `Machine::new` powers on
 a walker afresh. That loses RAM, the clock and the steps since the firmware's
 last save, so offer it only as the user's choice.

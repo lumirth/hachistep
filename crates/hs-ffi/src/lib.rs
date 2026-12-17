@@ -522,7 +522,6 @@ pub struct HsSaveStateInfo {
     pub has_wall: bool,
     pub unix_millis: i64,
     pub utc_offset_minutes: i16,
-    pub exact: bool,
 }
 
 #[no_mangle]
@@ -539,7 +538,6 @@ pub unsafe extern "C" fn hs_save_state_inspect(
             has_wall: info.wall.is_some(),
             unix_millis: info.wall.map_or(0, |w| w.unix_millis),
             utc_offset_minutes: info.wall.map_or(0, |w| w.utc_offset_minutes),
-            exact: info.exact(),
         };
         unsafe { store(out, info) }
     })

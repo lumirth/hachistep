@@ -27,26 +27,18 @@ struct ChargePage {
     cells: [u64; PAGE * 8],
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// Cell exposure of the pages the firmware has programmed or erased; other
+/// pages hold the nominal charge of their bytes. A page is allocated the
+/// first time a pulse reaches it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Charges {
     pages: Vec<ChargePage>,
     indices: [u16; PAGES],
 }
-impl Clone for Charges {
-    fn clone(&self) -> Self {
-        // A clone must retain the no-allocation contract for later writes.
-        let mut pages = Vec::with_capacity(PAGES);
-        pages.extend_from_slice(&self.pages);
-        Self {
-            pages,
-            indices: self.indices,
-        }
-    }
-}
 impl Charges {
     fn new() -> Self {
         Self {
-            pages: Vec::with_capacity(PAGES),
+            pages: Vec::new(),
             indices: [u16::MAX; PAGES],
         }
     }
@@ -64,7 +56,7 @@ impl Charges {
                     *q = FULL;
                 }
             }
-            self.pages.push(page); // One reserved slot for every physical page.
+            self.pages.push(page);
             self.indices[n] = index as u16;
             index
         } else {
@@ -567,6 +559,9 @@ impl Flash {
     /// Physical nonvolatile image, including unfinished exposure, without a
     /// guest read, error-protection event, or completion of the active pulse.
     pub fn image(&self, now: Time) -> Box<[u8; FLASH_SIZE]> {
+        if self.control & (P | E | PV | EV) == 0 {
+            return self.bytes.clone();
+        }
         let mut view = self.clone();
         view.settle(now, &mut ());
         view.bytes

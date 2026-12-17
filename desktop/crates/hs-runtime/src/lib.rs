@@ -194,9 +194,6 @@ pub struct Presentation {
     pub metadata: Arc<[u8]>,
     /// Seconds the clock fell behind while the session was closed.
     pub behind: Option<u64>,
-    /// The walker opened without some of its state's model refinements, so
-    /// its timing can differ from where it was saved.
-    pub compatible: bool,
     pub firmware: String,
     pub peer: Option<Id>,
     pub connection: Connection,
@@ -230,10 +227,7 @@ pub enum Completion {
     Saved(PathBuf),
     SavedState(PathBuf),
     CaughtUp(hs_retail::CatchUp),
-    /// A slot loaded; `exact` without missing model refinements.
-    LoadedState {
-        exact: bool,
-    },
+    LoadedState,
     UndidLoad,
     ReloadedFirmware(PathBuf),
     Written(PathBuf),
@@ -259,7 +253,6 @@ impl Default for Presentation {
             document: None,
             metadata: Arc::from([]),
             behind: None,
-            compatible: false,
             firmware: String::new(),
             peer: None,
             connection: Connection::Disconnected,
@@ -1287,7 +1280,6 @@ impl Worker {
                     recovery,
                     metadata,
                     behind,
-                    exact,
                 } = *opened;
                 let identity = hex(&machine.firmware_origin());
                 let fresh = recovery.is_none();
@@ -1308,7 +1300,6 @@ impl Worker {
                             view.document = document;
                             view.metadata = metadata.into();
                             view.behind = behind;
-                            view.compatible = !exact;
                             view.firmware = identity;
                         });
                     }
@@ -1423,9 +1414,9 @@ impl Worker {
                     self.publish();
                 }
                 self.view(id, |view| match result {
-                    Ok(exact) => {
+                    Ok(()) => {
                         view.error = None;
-                        view.completed(Completion::LoadedState { exact });
+                        view.completed(Completion::LoadedState);
                     }
                     Err(error) => view.error = Some(format!("{error:#}")),
                 });

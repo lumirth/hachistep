@@ -54,8 +54,8 @@ impl core::ops::DerefMut for Stopping {
 /// for its instruction to finish.
 #[derive(Clone, Debug)]
 pub(super) struct StopSet {
-    /// One bit per even address.
-    breakpoints: Box<[u64; 512]>,
+    /// One bit per even address, or `None` to stop at every instruction.
+    breakpoints: Option<Box<[u64; 512]>>,
     watches: Vec<Watch>,
     pub hit: Option<StopReason>,
 }
@@ -70,7 +70,7 @@ impl StopSet {
             breakpoints[bit / 64] |= 1 << (bit % 64);
         }
         Ok(Box::new(Self {
-            breakpoints,
+            breakpoints: Some(breakpoints),
             watches: stops.watches.clone(),
             hit: None,
         }))
@@ -78,7 +78,7 @@ impl StopSet {
     /// Stops at every instruction.
     pub fn every_instruction() -> Box<Self> {
         Box::new(Self {
-            breakpoints: Box::new([u64::MAX; 512]),
+            breakpoints: None,
             watches: Vec::new(),
             hit: None,
         })
@@ -86,7 +86,10 @@ impl StopSet {
     /// Whether an instruction beginning at `pc` stops, recording the stop.
     pub fn breakpoint(&mut self, pc: u16) -> bool {
         let bit = usize::from(pc >> 1);
-        let hit = self.breakpoints[bit / 64] & 1 << (bit % 64) != 0;
+        let hit = self
+            .breakpoints
+            .as_ref()
+            .is_none_or(|b| b[bit / 64] & 1 << (bit % 64) != 0);
         if hit {
             self.hit = Some(StopReason::Breakpoint { address: pc });
         }

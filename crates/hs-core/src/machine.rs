@@ -21,7 +21,7 @@ use crate::{
     signals::{Drive, Event, Input, Output, Piezo, TimedInput},
     time::{Time, TimeError},
 };
-pub use save_state::{Refinements, SaveOptions, SaveStateInfo, WallClock};
+pub use save_state::{Refinements, SaveOptions, SaveStateInfo, StateFile, StateWriter, WallClock};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]

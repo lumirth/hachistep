@@ -111,8 +111,6 @@ typedef struct {
   bool has_wall;
   int64_t unix_millis;
   int16_t utc_offset_minutes;
-  /* Loading continues exactly; otherwise compatibly (docs/save-state.md). */
-  bool exact;
 } HsSaveStateInfo;
 
 typedef struct {

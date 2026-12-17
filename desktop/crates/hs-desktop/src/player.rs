@@ -86,10 +86,6 @@ fn title(source: &Source) -> Option<String> {
     }
 }
 
-/// A state without some of its model refinements continues compatibly.
-const COMPATIBLE: &str =
-    "Loaded without some of its timing detail; the walker may run slightly differently from where it was saved";
-
 struct Pending {
     player: Player,
     firmware: Option<PathBuf>,
@@ -316,9 +312,6 @@ impl PlayerView {
                 if let Some(behind) = view.behind {
                     self.offer_catch_up(behind, window, cx);
                 }
-                if view.compatible {
-                    self.notify(COMPATIBLE.into(), false, cx);
-                }
                 let mapping = cx
                     .global::<Desktop>()
                     .preferences
@@ -416,8 +409,7 @@ impl PlayerView {
                             format!("Saved {name}")
                         }
                     }
-                    Completion::LoadedState { exact: false } => COMPATIBLE.into(),
-                    Completion::LoadedState { exact: true } => {
+                    Completion::LoadedState => {
                         let undo = commands::shortcuts()
                             .into_iter()
                             .find(|shortcut| shortcut.intent == Intent::UndoLoadState)

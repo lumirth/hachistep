@@ -412,7 +412,7 @@ fn slots_load_undo_and_refuse_other_firmware() {
 
     // Loading slot 1 turns the LCD off again and pauses, with undo.
     let loaded = complete(&player, Command::LoadState(slot1.clone()), |c| {
-        matches!(c, Completion::LoadedState { exact: true })
+        matches!(c, Completion::LoadedState)
     });
     assert!(!loaded.display_enabled && loaded.paused && loaded.can_undo);
     let undone = complete(&player, Command::UndoLoadState, |c| {

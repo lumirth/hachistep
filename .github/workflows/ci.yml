@@ -79,6 +79,14 @@ jobs:
         run: |
           python3 out/hachiware/build.py out/guests
           python3 out/hachiware/run.py --fixtures out/guests --adapter tools/hachiware_adapter.py --runner target/release/hachistep --out out/diagnostics
+      - name: Continue guests from save states
+        run: cargo run --release --locked -p hs-core --example save_state_check -- out/guests
+      - name: Read fixtures with the independent reader
+        run: |
+          for f in tools/pwstate-fixtures/*.pwstate; do
+            python3 tools/pwstate.py check "$f"
+            python3 tools/pwstate.py rewrite "$f" out/rewritten.pwstate
+          done
       - uses: actions/upload-artifact@v7
         if: always()
         with:

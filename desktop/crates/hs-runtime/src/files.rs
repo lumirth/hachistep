@@ -133,8 +133,6 @@ pub(crate) struct Opened {
     pub metadata: Vec<u8>,
     /// Seconds the clock fell behind since the state was captured.
     pub behind: Option<u64>,
-    /// Whether the state continues exactly (docs/save-state.md#compatibility).
-    pub exact: bool,
 }
 
 pub(crate) enum Reply {
@@ -188,7 +186,6 @@ fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
         recovery: None,
         metadata: Vec::new(),
         behind: None,
-        exact: true,
     };
     let (path, document, recovery) = match source {
         Source::Blank => {
@@ -213,7 +210,6 @@ fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
                 document,
                 recovery: Some(path),
                 behind: None,
-                exact: true,
             });
         }
     };
@@ -232,7 +228,6 @@ fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
         document,
         recovery,
         behind,
-        exact: info.exact(),
     })
 }
 

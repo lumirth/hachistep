@@ -68,9 +68,10 @@ behavioral result stays beside each speed. Every command needs a new output dire
 
 ## Check save states
 
-`save_state_check` captures save states through each hachiware guest, loads them
-and runs both walkers on with the same inputs; RAM, EEPROM, display, registers and
-event timing must match, and capturing the loaded walker must give the same bytes.
+`save_state_check` captures save states at twelve points through each hachiware
+guest, loads them and runs both walkers on with the same inputs; RAM, display,
+registers, flash, EEPROM, sensor calibration and every event must match, and
+capturing the loaded walker must give the same bytes. CI runs it.
 Build the fixtures with `python3 build.py out/fixtures` in hachiware, then:
 
 ```sh
@@ -90,8 +91,9 @@ cargo run --release -p hs-retail --example refinement_check -- firmware.bin save
   ../hachiware/sessions/retail/walking.csv 65
 ```
 
-Guests that hold a test fixture, or keep a peripheral busy to their end, are
-counted as refused rather than checked.
+A capture may be refused only while a guest holds a test fixture or for the work
+version 1 cannot hold (a power change, an IIC2 transfer, flash programming); any
+other refusal fails the check.
 
 `tools/pwstate.py`, written from [save-state.md](save-state.md) alone, checks that
 the specification describes the format: after changing the format, regenerate
