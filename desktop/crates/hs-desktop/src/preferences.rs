@@ -17,6 +17,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+use std::{cell::Cell, rc::Rc};
 
 pub(crate) fn open(cx: &mut App) {
     cx.defer(|cx| open_section(None, cx));
@@ -31,11 +32,6 @@ fn open_section(section: Option<Section>, cx: &mut App) {
                 let _ = view.update(cx, |view, cx| {
                     if let Some(section) = section {
                         view.section = section;
-                        view._resize = crate::macos::resize_settings(
-                            window,
-                            px(section.height(cx.global::<Desktop>().updater.is_some())),
-                            cx,
-                        );
                     }
                     view.cancel_binding(cx);
                 });
@@ -54,11 +50,8 @@ fn open_section(section: Option<Section>, cx: &mut App) {
             Section::Hotkeys,
         ][cx.global::<Desktop>().preferences.settings_page.min(3)],
     );
-    let mut options = crate::options(
-        "Settings",
-        520.,
-        section.height(cx.global::<Desktop>().updater.is_some()),
-    );
+    // The window fits each page's content once it is laid out.
+    let mut options = crate::options("Settings", 520., 400.);
     options.window_min_size = Some(size(px(500.), px(280.)));
     match gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Settings::new(section, window, cx))
@@ -77,15 +70,6 @@ enum Section {
     Hotkeys,
 }
 impl Section {
-    fn height(self, updates: bool) -> f32 {
-        match self {
-            Self::General if updates => 477.,
-            Self::General => 380.,
-            Self::Display => 300.,
-            Self::Controls => 260.,
-            Self::Hotkeys => 630.,
-        }
-    }
     fn name(self) -> &'static str {
         match self {
             Self::Display => "Display",
@@ -165,6 +149,10 @@ pub(crate) struct Settings {
     target: Option<WeakEntity<crate::player::PlayerView>>,
     pad_sequence: u64,
     _subscriptions: Vec<Subscription>,
+    /// The page content's height as last laid out, and the content height
+    /// the window was last fitted to.
+    content: Rc<Cell<Pixels>>,
+    fitted: Rc<Cell<Pixels>>,
     _resize: Option<Task<()>>,
 }
 impl Settings {
@@ -255,6 +243,8 @@ impl Settings {
             target,
             pad_sequence: 0,
             _subscriptions: subscriptions,
+            content: Rc::default(),
+            fitted: Rc::default(),
             _resize: None,
         }
     }
@@ -512,7 +502,7 @@ impl Settings {
         if !feedback {
             return popup;
         }
-        let trigger_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let trigger_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let conflict_message = self.conflict.as_ref().map(|conflict| {
             format!(
                 "{} is already used by {}.",
@@ -1113,8 +1103,36 @@ impl Render for Settings {
             Section::Controls,
             Section::Hotkeys,
         ];
+        let (measured, fitted, settings) =
+            (self.content.clone(), self.fitted.clone(), cx.weak_entity());
+        let content = div()
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(page) = bounds.first() {
+                    measured.set(page.size.height);
+                }
+            })
+            .child(v_flex().px_5().pt_3().pb_5().gap_3().child(content));
+        let measured = self.content.clone();
         v_flex()
             .size_full()
+            // Fit the window to the page whenever the page's height changes,
+            // leaving a size the user chose alone otherwise.
+            .on_children_prepainted(move |bounds, window, cx| {
+                let (Some(pane), height) = (bounds.last(), measured.get()) else {
+                    return;
+                };
+                if height == fitted.get() {
+                    return;
+                }
+                fitted.set(height);
+                let target = pane.top() - bounds[0].top() + height;
+                let settings = settings.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = settings.update(cx, |view, cx| {
+                        view._resize = crate::macos::resize_settings(window, target, cx);
+                    });
+                });
+            })
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .text_sm()
@@ -1216,14 +1234,8 @@ impl Render for Settings {
                                         .child(section.name()),
                                 )
                                 .on_click(cx.listener(
-                                    move |view, _, window, cx| {
+                                    move |view, _, _, cx| {
                                         view.section = section;
-                                        view._resize = crate::macos::resize_settings(
-                                            window,
-                                            px(section
-                                                .height(cx.global::<Desktop>().updater.is_some())),
-                                            cx,
-                                        );
                                         view.cancel_binding(cx);
                                         view.update(
                                             |p| p.settings_page = view_section_index(section),
@@ -1240,7 +1252,7 @@ impl Render for Settings {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(v_flex().px_5().py_3().gap_3().child(content)),
+                    .child(content),
             )
     }
 }
