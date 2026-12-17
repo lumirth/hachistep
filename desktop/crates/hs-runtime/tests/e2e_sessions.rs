@@ -1,4 +1,6 @@
-use hs_runtime::{Buttons, Command, Completion, Export, Player, Presentation, Runtime, Source};
+use hs_runtime::{
+    Buttons, Command, Completion, Export, Player, Presentation, Runtime, Source, Undoable,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -595,9 +597,9 @@ fn slots_load_undo_and_refuse_other_firmware() {
     let loaded = complete(&player, Command::LoadState(slot1.clone()), |c| {
         matches!(c, Completion::LoadedState)
     });
-    assert!(!loaded.display_enabled && loaded.paused && loaded.can_undo);
-    let undone = complete(&player, Command::UndoLoadState, |c| {
-        matches!(c, Completion::UndidLoad)
+    assert!(!loaded.display_enabled && loaded.paused && loaded.undo == Some(Undoable::LoadState));
+    let undone = complete(&player, Command::Undo, |c| {
+        matches!(c, Completion::Undid(Undoable::LoadState))
     });
     assert!(undone.display_enabled);
 
@@ -613,8 +615,8 @@ fn slots_load_undo_and_refuse_other_firmware() {
         matches!(c, Completion::LoadedState)
     });
     let before = peer.presentation().time;
-    complete(&player, Command::UndoLoadState, |c| {
-        matches!(c, Completion::UndidLoad)
+    complete(&player, Command::Undo, |c| {
+        matches!(c, Completion::Undid(Undoable::LoadState))
     });
     let after = wait_for(&peer, Duration::from_secs(5), |p| p.time > before);
     assert!(after.peer.is_none() && !after.paused);
@@ -624,6 +626,18 @@ fn slots_load_undo_and_refuse_other_firmware() {
     let mut g2 = Guest::new();
     g2.enable_lcd();
     fs::write(&fw_path, g2.finish(21)).unwrap();
+    let before = player.presentation().firmware_sha256;
+    let reloaded = complete(&player, Command::ReloadFirmware(fw_path.clone()), |c| {
+        matches!(c, Completion::ReloadedFirmware(_))
+    });
+    assert_ne!(reloaded.firmware_sha256, before);
+    assert_eq!(reloaded.undo, Some(Undoable::ReloadFirmware));
+
+    // The reload can be undone, and redone.
+    let undone = complete(&player, Command::Undo, |c| {
+        matches!(c, Completion::Undid(Undoable::ReloadFirmware))
+    });
+    assert_eq!(undone.firmware_sha256, before);
     complete(&player, Command::ReloadFirmware(fw_path), |c| {
         matches!(c, Completion::ReloadedFirmware(_))
     });
@@ -671,9 +685,12 @@ fn a_file_without_firmware_opens_with_the_firmware_it_names_or_on_request() {
         root,
         runtime,
     } = setup();
+    // Only the firmware the files are saved with writes the EEPROM.
     let firmware = |tag, name: &str| {
         let mut guest = Guest::new();
-        guest.write_eeprom(0x0100, b"walker");
+        if tag == 30 {
+            guest.write_eeprom(0x0100, b"walker");
+        }
         guest.enable_lcd();
         let path = root.join(name);
         fs::write(&path, guest.finish(tag)).unwrap();
@@ -681,8 +698,14 @@ fn a_file_without_firmware_opens_with_the_firmware_it_names_or_on_request() {
     };
     let (saved_with, other) = (firmware(30, "a.bin"), firmware(31, "b.bin"));
     let (player, _) = open(&runtime, Source::Blank, Some(&saved_with));
-    wait_for(&player, Duration::from_secs(5), |p| p.display_enabled);
-    let eeprom = export_eeprom(&player, &root.join("walker.bin"));
+    let written = |player: &Player| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while export_eeprom(player, &root.join("walker.bin"))[0x100..0x106] != *b"walker" {
+            assert!(Instant::now() < deadline, "the EEPROM write never landed");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    written(&player);
     let state = root.join("bare.pwstate");
     complete(
         &player,
@@ -738,7 +761,10 @@ fn a_file_without_firmware_opens_with_the_firmware_it_names_or_on_request() {
         let (player, view) = open(&runtime, source, Some(&other));
         assert!(view.document.is_none());
         assert_eq!(view.firmware.as_deref(), Some(other.as_path()));
-        assert_eq!(export_eeprom(&player, &root.join("copy.bin")), eeprom);
+        assert_eq!(
+            &export_eeprom(&player, &root.join("copy.bin"))[0x100..0x106],
+            b"walker"
+        );
         close(&player, false, false);
     }
 

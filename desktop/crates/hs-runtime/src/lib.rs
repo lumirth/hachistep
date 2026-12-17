@@ -150,7 +150,8 @@ pub enum Command {
     /// since the session was saved.
     CatchUp,
     LoadState(PathBuf),
-    UndoLoadState,
+    /// Undo the last state load or firmware reload.
+    Undo,
     WriteFile {
         path: PathBuf,
         bytes: Vec<u8>,
@@ -180,7 +181,13 @@ pub struct Presentation {
     pub contrast: u8,
     pub ready: bool,
     pub paused: bool,
-    pub can_undo: bool,
+    /// What undoing would reverse.
+    pub undo: Option<Undoable>,
+    /// SHA-256 of the firmware the walker started from.
+    pub firmware_sha256: [u8; 32],
+    /// The firmware has rewritten its own flash since it started, so its
+    /// copies include the flash and a reload loses those changes.
+    pub rewritten: bool,
     pub walking: bool,
     pub cadence: u16,
     pub muted: bool,
@@ -218,6 +225,12 @@ pub struct Presentation {
     pub completion: Option<(u64, Completion)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undoable {
+    LoadState,
+    ReloadFirmware,
+}
+
 #[derive(Clone, Copy)]
 pub struct InfraredActivity {
     pub at: Time,
@@ -231,7 +244,7 @@ pub enum Completion {
     Saved(PathBuf),
     CaughtUp(hs_retail::CatchUp),
     LoadedState,
-    UndidLoad,
+    Undid(Undoable),
     ReloadedFirmware(PathBuf),
 }
 
@@ -242,7 +255,9 @@ impl Default for Presentation {
             contrast: 32,
             ready: false,
             paused: false,
-            can_undo: false,
+            undo: None,
+            firmware_sha256: [0; 32],
+            rewritten: false,
             walking: false,
             cadence: 120,
             muted: false,
@@ -343,6 +358,9 @@ struct Session {
     base: Option<[u8; 32]>,
     /// The document leaves out the firmware.
     document_bare: bool,
+    /// When the flash was last compared with the starting firmware.
+    flash_checked: Option<Instant>,
+    rewritten: bool,
     /// Autosave stops after a failure until a save succeeds.
     autosave_failed: bool,
     scratch: bool,
@@ -389,6 +407,8 @@ impl Session {
             recovery,
             revision: 0,
             document_bare: false,
+            flash_checked: None,
+            rewritten: false,
             saved: None,
             kept: None,
             base: None,
@@ -897,10 +917,7 @@ impl Worker {
                 return Ok(());
             }
             Command::ReloadFirmware(firmware) => {
-                self.sessions
-                    .get_mut(&id)
-                    .context("Open firmware first")?
-                    .undo = None;
+                ensure!(self.sessions.contains_key(&id), "Open firmware first");
                 self.disconnect(id)?;
                 self.jobs.send(Job::ReadFirmware { id, firmware })?;
                 return Ok(());
@@ -932,12 +949,12 @@ impl Worker {
                 self.jobs.send(Job::Write { id, path, bytes })?;
                 return Ok(());
             }
-            Command::UndoLoadState => {
-                self.undo_load(id)?;
+            Command::Undo => {
+                let kind = self.undo_load(id)?;
                 self.publish();
                 self.view(id, |view| {
                     view.error = None;
-                    view.completed(Completion::UndidLoad);
+                    view.completed(Completion::Undid(kind));
                 });
                 return Ok(());
             }
@@ -1324,9 +1341,11 @@ impl Worker {
                         session.metadata = metadata.clone();
                         session.behind = behind;
                         session.scratch = scratch;
+                        let firmware_sha256 = session.machine.firmware_origin();
                         self.sessions.insert(id, session);
                         self.view(id, |view| {
                             view.ready = true;
+                            view.firmware_sha256 = firmware_sha256;
                             view.modified = !current;
                             view.document = document;
                             view.firmware = firmware;
@@ -1345,21 +1364,7 @@ impl Worker {
                     let mut images = hs_core::Images::new(&firmware, &current.eeprom[..])?;
                     images.eeprom_status = current.eeprom_status;
                     images.sensor_nonvolatile = current.sensor_nonvolatile;
-                    session.machine = Machine::new(&images)?;
-                    session.revision += 1;
-                    session.undo = None;
-                    session.behind = None;
-                    session.release();
-                    session.fast = false;
-                    session.turbo_toggle = false;
-                    session.inputs.clear();
-                    session.reset_release = None;
-                    session.activity.clear();
-                    session.motion_samples.clear();
-                    session.next_motion = Time::ZERO;
-                    session.reanchor();
-                    session.clear_audio(self.sound.rate)?;
-                    Ok(())
+                    session.reload(Machine::new(&images)?, self.sound.rate)
                 })();
                 match result {
                     Ok(()) => {
@@ -1758,7 +1763,17 @@ impl Worker {
                 view.pixels = Arc::new(pixels);
                 view.contrast = session.machine.display_contrast();
                 view.paused = session.paused;
-                view.can_undo = session.undo.is_some();
+                view.undo = session.undo.as_ref().map(|undo| undo.kind);
+                if session
+                    .flash_checked
+                    .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(1))
+                {
+                    session.flash_checked = Some(Instant::now());
+                    session.rewritten = document::hash(&session.machine.images().flash[..])
+                        != session.machine.firmware_origin();
+                }
+                view.firmware_sha256 = session.machine.firmware_origin();
+                view.rewritten = session.rewritten;
                 view.walking = session.motion.walking;
                 view.cadence = session.motion.cadence;
                 view.muted = session.muted;

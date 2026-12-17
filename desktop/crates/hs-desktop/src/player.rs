@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use hs_runtime::{Buttons, Command, Export, Player, Presentation, Source};
+use hs_runtime::{Buttons, Command, Export, Player, Presentation, Source, Undoable};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -317,10 +317,22 @@ impl PlayerView {
                     self.remember_options();
                 }
                 let preferences = &cx.global::<Desktop>().preferences;
-                self.firmware = firmware.or_else(|| view.firmware.clone()).or_else(|| {
-                    let document = view.document.as_ref()?;
-                    preferences.document_firmware.get(document).cloned()
-                });
+                let reloads = preferences
+                    .walker_firmware
+                    .iter()
+                    .find(|(id, _)| *id == self.metadata.id)
+                    .map(|(_, path)| path.clone());
+                self.firmware = firmware
+                    .or(reloads)
+                    .or_else(|| view.firmware.clone())
+                    .or_else(|| {
+                        let document = view.document.as_ref()?;
+                        preferences.document_firmware.get(document).cloned()
+                    });
+                self.auto_reload |= self
+                    .firmware
+                    .as_ref()
+                    .is_some_and(|path| preferences.auto_reload_firmware.contains(path));
                 self.firmware_stamp = self.firmware.as_deref().and_then(crate::firmware::stamp);
                 self.watch_seen = None;
                 self.slot_key = match &view.document {
@@ -330,8 +342,8 @@ impl PlayerView {
                 self.slots = self.slot_key.times();
                 if let Some(document) = view.document.clone() {
                     cx.global_mut::<Desktop>().preferences.remember(document);
-                    self.remember_firmware(cx);
                 }
+                self.remember_firmware(cx);
                 let mapping = cx
                     .global::<Desktop>()
                     .preferences
@@ -356,6 +368,8 @@ impl PlayerView {
                     );
                 } else if let Some(behind) = view.behind {
                     self.offer_catch_up(behind, cx);
+                } else if let Some(path) = self.firmware.clone() {
+                    self.firmware_changed(&path, &view, cx);
                 }
                 self.apply_options(window, cx);
                 cx.notify();
@@ -460,7 +474,10 @@ impl PlayerView {
                             format!("Loaded state. Press {} to undo.", settings::key_name(&undo))
                         }
                     }
-                    Completion::UndidLoad => "Undid the state load".into(),
+                    Completion::Undid(Undoable::LoadState) => "Undid the state load".into(),
+                    Completion::Undid(Undoable::ReloadFirmware) => {
+                        "Undid the firmware reload".into()
+                    }
                     Completion::ReloadedFirmware(path) => {
                         self.firmware = Some(path.clone());
                         self.firmware_stamp = crate::firmware::stamp(path);
@@ -475,10 +492,7 @@ impl PlayerView {
                 self.notify(message, false, cx);
             }
         }
-        if self.auto_reload
-            && presentation.ready
-            && self.last_watch_check.elapsed() >= Duration::from_millis(200)
-        {
+        if presentation.ready && self.last_watch_check.elapsed() >= Duration::from_millis(200) {
             self.last_watch_check = Instant::now();
             if let Some(path) = self.firmware.clone() {
                 if let Some(current) = crate::firmware::stamp(&path) {
@@ -489,7 +503,7 @@ impl PlayerView {
                                 if now.duration_since(since) >= Duration::from_millis(120) {
                                     self.firmware_stamp = Some(current);
                                     self.watch_seen = None;
-                                    self.reload_firmware(path, cx);
+                                    self.firmware_changed(&path, &presentation, cx);
                                 }
                             }
                             _ => self.watch_seen = Some((current.0, current.1, now)),
@@ -655,16 +669,72 @@ impl PlayerView {
             })
         });
     }
-    /// Remember which firmware file this walker's document runs, for
-    /// reloading it next time.
+    /// Remember which firmware file this walker runs, for reloading it
+    /// next time, wherever its document goes.
     fn remember_firmware(&self, cx: &mut App) {
-        if let (Some(document), Some(firmware)) = (&self.presentation.document, &self.firmware) {
-            cx.global_mut::<Desktop>()
-                .preferences
-                .document_firmware
-                .insert(document.clone(), firmware.clone());
+        if let Some(firmware) = &self.firmware {
+            let known = &mut cx.global_mut::<Desktop>().preferences.walker_firmware;
+            known.retain(|(id, _)| *id != self.metadata.id);
+            known.insert(0, (self.metadata.id.clone(), firmware.clone()));
+            known.truncate(100);
         }
         crate::save_preferences(cx);
+    }
+    /// The firmware file now holds firmware other than the walker started
+    /// from: reload it automatically when asked to, unless that would lose
+    /// flash the firmware rewrote, and otherwise say so once.
+    fn firmware_changed(&mut self, path: &PathBuf, view: &Presentation, cx: &mut Context<Self>) {
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        use sha2::{Digest, Sha256};
+        if Sha256::digest(&bytes)[..] == view.firmware_sha256 {
+            return;
+        }
+        if self.auto_reload && !view.rewritten {
+            self.reload_firmware(path.clone(), cx);
+            return;
+        }
+        let reload = commands::shortcuts()
+            .into_iter()
+            .find(|shortcut| shortcut.intent == Intent::ReloadFirmware)
+            .map(|shortcut| shortcut.key(&cx.global::<Desktop>().preferences))
+            .filter(|key| !key.is_empty())
+            .map(|key| format!(" ({})", settings::key_name(&key)))
+            .unwrap_or_default();
+        self.notify(
+            format!(
+                "{} changed. Reload Firmware{reload} to use it.",
+                settings::filename(path)
+            ),
+            false,
+            cx,
+        );
+    }
+    /// Reload `path`, asking first when that replaces flash the firmware
+    /// rewrote.
+    fn confirm_reload(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.presentation.rewritten {
+            return self.reload_firmware(path, cx);
+        }
+        let verb = if self.firmware.as_ref() == Some(&path) {
+            "Reload"
+        } else {
+            "Load"
+        };
+        let receiver = window.prompt(
+            PromptLevel::Warning,
+            &format!("{verb} \"{}\"?", settings::filename(&path)),
+            Some("Changes the firmware made to its own flash will be replaced. Undo Reload Firmware brings them back."),
+            &[verb, "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            if receiver.await.ok() == Some(0) {
+                let _ = view.update(cx, |view, cx| view.reload_firmware(path, cx));
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn install_menu(&mut self, cx: &mut App) {
@@ -1217,12 +1287,20 @@ impl PlayerView {
             Intent::ChangeFirmware => self.choose(FileCommand::ChangeFirmware, window, cx),
             Intent::ReloadFirmware => {
                 if let Some(path) = self.firmware.clone() {
-                    self.reload_firmware(path, cx);
+                    self.confirm_reload(path, window, cx);
                 }
             }
             Intent::AutoReloadFirmware => {
                 let next = !self.auto_reload;
                 self.set_auto_reload(next);
+                if let Some(path) = self.firmware.clone() {
+                    let watched = &mut cx.global_mut::<Desktop>().preferences.auto_reload_firmware;
+                    watched.retain(|watched| *watched != path);
+                    if next {
+                        watched.push(path);
+                    }
+                    crate::save_preferences(cx);
+                }
                 self.install_menu(cx);
             }
             Intent::Open => self.choose(FileCommand::Open, window, cx),
@@ -1285,7 +1363,7 @@ impl PlayerView {
             Intent::SaveSlot(slot) => self.slot(slot, false),
             Intent::LoadSlot(slot) => self.slot(slot, true),
             Intent::SelectSlot(slot) => self.select_slot(slot, cx),
-            Intent::UndoLoadState => self.player.send(Command::UndoLoadState),
+            Intent::UndoLoadState => self.player.send(Command::Undo),
             Intent::ToggleTurbo => self.player.send(Command::ToggleTurbo),
             Intent::Screenshot => self.choose(FileCommand::Screenshot, window, cx),
             Intent::Close => self.request_close(window, cx),
@@ -1554,7 +1632,7 @@ impl PlayerView {
                     .remember_firmware(path.clone());
                 crate::save_preferences(cx);
                 if self.presentation.ready {
-                    self.reload_firmware(path, cx);
+                    self.confirm_reload(path, _window, cx);
                 } else {
                     self.firmware = Some(path.clone());
                     self.firmware_stamp = crate::firmware::stamp(&path);
@@ -1908,8 +1986,8 @@ impl Render for PlayerView {
                         cx.listener(|view, _: &component::input::Copy, _, cx| view.copy_screen(cx)),
                     )
                     .on_action(cx.listener(|view, _: &component::input::Undo, _, _| {
-                        if view.presentation.can_undo {
-                            view.player.send(Command::UndoLoadState);
+                        if view.presentation.undo.is_some() {
+                            view.player.send(Command::Undo);
                         }
                     }))
                     .on_mouse_down(

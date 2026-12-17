@@ -144,9 +144,15 @@ pub(crate) struct Preferences {
     pub autosave: bool,
     pub recent_documents: Vec<PathBuf>,
     pub recent_firmware: Vec<PathBuf>,
-    /// The firmware file each recent document was last run with, for
-    /// reloading it.
+    /// The firmware file each recent document was last run with, as
+    /// earlier versions kept it. Read when a walker has no entry in
+    /// `walker_firmware`.
     pub document_firmware: BTreeMap<PathBuf, PathBuf>,
+    /// The firmware file each walker, by its metadata id, last ran, for
+    /// Reload Firmware. Most recent first.
+    pub walker_firmware: Vec<(String, PathBuf)>,
+    /// Firmware files that reload whenever they change.
+    pub auto_reload_firmware: Vec<PathBuf>,
 }
 
 impl Default for Preferences {
@@ -177,6 +183,8 @@ impl Default for Preferences {
             recent_documents: Vec::new(),
             recent_firmware: Vec::new(),
             document_firmware: BTreeMap::new(),
+            walker_firmware: Vec::new(),
+            auto_reload_firmware: Vec::new(),
         }
     }
 }

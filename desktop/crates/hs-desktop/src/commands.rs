@@ -323,7 +323,7 @@ pub(crate) struct MenuState {
     has_document: bool,
     autosave: bool,
     behind: bool,
-    can_undo: bool,
+    undo: Option<hs_runtime::Undoable>,
     slots: [Option<u64>; 10],
     raw: bool,
     status: bool,
@@ -364,7 +364,7 @@ impl MenuState {
             has_document: frame.document.is_some(),
             autosave: preferences.autosave,
             behind: frame.behind.is_some(),
-            can_undo: frame.can_undo,
+            undo: frame.undo,
             slots,
             raw,
             status,
@@ -521,7 +521,7 @@ impl MenuState {
                 self.active("Load from File…", Intent::LoadState),
                 MenuItem::separator(),
                 self.active("Undo Load State", Intent::UndoLoadState)
-                    .disabled(!self.ready || !self.can_undo),
+                    .disabled(!self.ready || self.undo != Some(hs_runtime::Undoable::LoadState)),
             ]),
         );
         vec![
@@ -647,6 +647,8 @@ impl MenuState {
             item("Auto-Reload Firmware", Intent::AutoReloadFirmware)
                 .checked(self.auto_reload)
                 .disabled(!self.ready || !self.has_firmware),
+            self.active("Undo Reload Firmware", Intent::UndoLoadState)
+                .disabled(self.undo != Some(hs_runtime::Undoable::ReloadFirmware)),
             MenuItem::separator(),
             self.active("Save", Intent::Save)
                 .disabled(!self.ready || !self.modified),
