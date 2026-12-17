@@ -359,37 +359,6 @@ impl Machine {
         }
     }
 
-    pub fn powered(&self) -> bool {
-        self.board.power.rail != 0
-    }
-    /// Disconnect the common rail. Physical decay keeps advancing while off.
-    pub fn power_off(&mut self, out: &mut dyn Output) -> Result<(), Error> {
-        self.set_connected(false, out)
-    }
-    pub fn power_on(&mut self, out: &mut dyn Output) -> Result<(), Error> {
-        self.set_connected(true, out)
-    }
-    fn set_connected(&mut self, connected: bool, out: &mut dyn Output) -> Result<(), Error> {
-        self.check_fault()?;
-        if self.board.connected == connected {
-            return Ok(());
-        }
-        let result = (|| {
-            self.board.settle_boundary(&mut self.cpu, out)?;
-            self.board.connected = connected;
-            self.board.change_rail(
-                &mut self.cpu,
-                if connected {
-                    self.board.conditions.supply_millivolts
-                } else {
-                    0
-                },
-                None,
-                out,
-            )
-        })();
-        self.latch_error(result)
-    }
     fn check_fault(&self) -> Result<(), Error> {
         self.board.fault.clone().map_or(Ok(()), Err)
     }
@@ -404,15 +373,6 @@ impl Machine {
 impl Board {
     fn observation_time(&self) -> Time {
         Time::from_raw(self.now.raw().saturating_sub(1)).max(self.last_effect)
-    }
-    fn settle_boundary(&mut self, cpu: &mut Cpu, out: &mut dyn Output) -> Result<(), Error> {
-        if self.next_devices == Some(self.now) {
-            self.devices_at_boundary(Some(&mut *cpu), out)?;
-        }
-        if self.mcu.sync(self.now, out)? {
-            self.reset_mcu(cpu, true, out)?;
-        }
-        Ok(())
     }
     fn change_rail(
         &mut self,

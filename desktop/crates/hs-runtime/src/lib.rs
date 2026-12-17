@@ -176,7 +176,6 @@ pub struct Presentation {
     pub pixels: Arc<[u8; 6144]>,
     pub contrast: u8,
     pub ready: bool,
-    pub loading: bool,
     pub paused: bool,
     pub can_undo: bool,
     pub walking: bool,
@@ -204,11 +203,7 @@ pub struct Presentation {
     pub save_error: Option<String>,
     pub error: Option<String>,
     pub audio_error: Option<String>,
-    pub audio_resets: u64,
-    pub audio_buffered: usize,
-    pub audio_rate: u32,
     pub connection_error: Option<String>,
-    pub audio_underruns: u64,
     pub motion_samples: Arc<[hs_core::Acceleration]>,
     pub activity: Arc<[InfraredActivity]>,
     pub display_enabled: bool,
@@ -240,7 +235,6 @@ impl Default for Presentation {
             pixels: Arc::new([0; 6144]),
             contrast: 32,
             ready: false,
-            loading: false,
             paused: false,
             can_undo: false,
             walking: false,
@@ -264,11 +258,7 @@ impl Default for Presentation {
             save_error: None,
             error: None,
             audio_error: None,
-            audio_resets: 0,
-            audio_buffered: 0,
-            audio_rate: 48_000,
             connection_error: None,
-            audio_underruns: 0,
             motion_samples: Arc::from([]),
             activity: Arc::from([]),
             display_enabled: false,
@@ -360,7 +350,6 @@ struct Session {
     speed: f64,
     sound: Audio,
     samples: Samples,
-    audio_resets: u64,
     motion_samples: VecDeque<hs_core::Acceleration>,
     motion_sample: u8,
     activity: VecDeque<InfraredActivity>,
@@ -407,7 +396,6 @@ impl Session {
             speed: 0.,
             sound,
             samples,
-            audio_resets: 0,
             motion_samples: VecDeque::new(),
             motion_sample: 0,
             activity: VecDeque::new(),
@@ -438,7 +426,6 @@ impl Session {
         self.anchor_time = self.machine.now();
     }
     fn clear_audio(&mut self, rate: u32) -> Result<()> {
-        self.audio_resets += 1;
         let mut channel = self.samples.lock().unwrap();
         channel.queue.clear();
         channel.enabled = false;
@@ -876,10 +863,7 @@ impl Worker {
                     !self.sessions.contains_key(&id),
                     "Close this walker before opening another"
                 );
-                self.view(id, |view| {
-                    view.loading = true;
-                    view.error = None;
-                });
+                self.view(id, |view| view.error = None);
                 self.jobs.send(Job::Open {
                     id,
                     source,
@@ -1318,7 +1302,6 @@ impl Worker {
                         self.view(id, |view| {
                             view.ready = true;
                             view.modified = !current;
-                            view.loading = false;
                             view.document = document;
                             view.metadata = metadata.into();
                             view.behind = behind;
@@ -1326,10 +1309,7 @@ impl Worker {
                             view.firmware = identity;
                         });
                     }
-                    Err(error) => self.view(id, |view| {
-                        view.loading = false;
-                        view.error = Some(error.to_string());
-                    }),
+                    Err(error) => self.view(id, |view| view.error = Some(error.to_string())),
                 }
             }
             Reply::FirmwareLoaded { id, firmware, path } => {
@@ -1371,10 +1351,7 @@ impl Worker {
             Reply::Written { id, path } => {
                 self.view(id, |view| view.completed(Completion::Written(path)));
             }
-            Reply::Failed { id, error } => self.view(id, |view| {
-                view.loading = false;
-                view.error = Some(error);
-            }),
+            Reply::Failed { id, error } => self.view(id, |view| view.error = Some(error)),
             Reply::Committed(committed) => self.committed(*committed),
             Reply::Loaded { id, bytes } => {
                 let result = self.restore(id, &bytes);
@@ -1768,11 +1745,6 @@ impl Worker {
                     .as_ref()
                     .and_then(|tcp| tcp.address.lock().unwrap().clone());
                 view.audio_error = self.sound.error.lock().unwrap().clone();
-                view.audio_resets = session.audio_resets;
-                let channel = session.samples.lock().unwrap();
-                view.audio_buffered = channel.queue.len();
-                view.audio_rate = self.sound.rate;
-                view.audio_underruns = channel.underruns;
                 view.motion_samples = session.motion_samples.iter().copied().collect();
                 view.activity = session.activity.iter().copied().collect();
                 view.display_enabled = session.machine.display_enabled();

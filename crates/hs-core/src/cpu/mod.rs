@@ -375,23 +375,6 @@ impl Cpu {
     }
     /// Replace the registers between instructions: at a boundary, sleeping,
     /// or after admission began an instruction that has not accessed the bus.
-    pub(crate) fn set_registers(&mut self, registers: Registers) -> Result<(), Error> {
-        if !self.between_instructions() {
-            return Err(Error::BadInput("the CPU is partway through work"));
-        }
-        if let State::Busy(_) = self.state {
-            // The work restarts from its origin, so the origin takes them.
-            self.origin.pc = registers.pc;
-            self.origin.ccr = registers.ccr;
-            self.instruction_pc = registers.pc;
-        }
-        if registers.pc != self.registers.pc {
-            self.prefetch = Prefetch::NONE;
-            self.origin.prefetch = Prefetch::NONE;
-        }
-        self.registers = registers;
-        Ok(())
-    }
     pub(crate) fn direct_transition(&mut self) -> Result<(), Error> {
         if !self.sleeping() {
             return Err(Error::Internal("direct transition outside SLEEP"));

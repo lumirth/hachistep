@@ -62,7 +62,7 @@ impl Filter {
         self.sum[axis] = i32::from(code) << self.shift;
     }
     pub(super) fn rebuild(&mut self) -> Result<(), crate::Error> {
-        crate::state::require(
+        crate::save_state::require(
             self.shift <= 6
                 && self.next.iter().all(|n| *n < 64)
                 && self.count.iter().all(|n| *n <= 64)

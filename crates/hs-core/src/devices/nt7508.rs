@@ -249,21 +249,6 @@ impl Nt7508 {
             && self.display_on
             && !self.power_save
     }
-    pub fn write_counted_fixture(
-        &mut self,
-        data: bool,
-        byte: u8,
-        now: Time,
-        out: &mut dyn Output,
-    ) -> Result<(), Error> {
-        self.select(true);
-        self.command_data(data);
-        for n in (0..8).rev() {
-            self.rising(byte & (1 << n) != 0, now, out)?;
-        }
-        self.select(false);
-        Ok(())
-    }
     fn write_data(&mut self, byte: u8, now: Time, output: &mut dyn Output) {
         let col = usize::from(self.column_byte & 255);
         if self.page == 16 {
@@ -404,7 +389,7 @@ impl Nt7508 {
 
 impl Nt7508 {
     pub(crate) fn validate(&self, now: Time) -> Result<(), Error> {
-        crate::state::require(
+        crate::save_state::require(
             self.bits < 8
                 && self.page <= 16
                 && self.column_byte < 256
@@ -428,7 +413,7 @@ impl Nt7508 {
             "invalid LCD controller",
         )?;
         self.scan.validate(now)?;
-        crate::state::future(self.ready, now)
+        crate::save_state::future(self.ready, now)
     }
 }
 
@@ -453,7 +438,7 @@ impl Nt7508 {
         let (shift, bits) = (r.u8()?, r.u8()?);
         let (pending, byte) = (r.flag()?, r.u8()?);
         let ready = r.after(now)?;
-        crate::state::require(bits < 8, "invalid LCD activity")?;
+        crate::save_state::require(bits < 8, "invalid LCD activity")?;
         (self.shift, self.bits) = (shift, bits);
         self.pending = pending.then_some(byte);
         self.ready = ready;
@@ -553,7 +538,7 @@ impl Nt7508 {
         match scan {
             Some(scan) => {
                 self.scan = scan::Scan::load_state(scan, now)?;
-                crate::state::require(
+                crate::save_state::require(
                     self.scan.running()
                         == (self.oscillator_enabled
                             && !self.power_save

@@ -65,15 +65,6 @@ impl Comparators {
         }
         Ok(())
     }
-    pub fn with_response(response: Duration) -> Result<Self, Error> {
-        if response == Duration::ZERO {
-            return Err(Error::BadInput("comparator response must be positive"));
-        }
-        Ok(Self {
-            response,
-            ..Default::default()
-        })
-    }
     pub fn reset(&mut self, now: Time) {
         let unpowered_since = self.unpowered_since;
         let response = self.response;
@@ -94,9 +85,6 @@ impl Comparators {
         self.channels.iter().enumerate().fold(0, |mask, (i, c)| {
             mask | (u8::from(self.gate && c.control & 0x80 != 0) << i)
         })
-    }
-    pub fn uses_external_reference(&self) -> bool {
-        self.gate && self.channels.iter().any(|c| c.control & 0xa0 == 0xa0)
     }
     fn desired(&self, i: usize) -> bool {
         let c = &self.channels[i];

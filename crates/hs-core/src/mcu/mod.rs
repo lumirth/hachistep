@@ -435,12 +435,11 @@ impl Mcu {
         io: &mut crate::save_state::Io,
         hidden: &mut crate::save_state::Hidden,
     ) -> Result<(), Error> {
-        use crate::save_state::busy;
         if self.reset_held {
-            return Err(busy("a reset"));
+            return Err(Error::Busy("a reset"));
         }
         if self.comparators.settling() {
-            return Err(busy("a comparison"));
+            return Err(Error::Busy("a comparison"));
         }
         self.control.save_state()?;
         self.flash.save_state()?;

@@ -203,9 +203,6 @@ impl Flash {
     pub(crate) fn generation(&self) -> u64 {
         self.generation.0
     }
-    pub fn handles(a: u16) -> bool {
-        matches!(a, 0xf020..=0xf023 | 0xf02b)
-    }
     pub fn register(&self, a: u16) -> u8 {
         if a == 0xf02b {
             return u8::from(self.enabled) << 7;
@@ -601,7 +598,7 @@ impl Flash {
             || self.verify_pending.is_some()
             || (!self.enabled && self.power_down_disabled)
         {
-            return Err(crate::save_state::busy("flash programming"));
+            return Err(crate::Error::Busy("flash programming"));
         }
         Ok(())
     }
@@ -631,7 +628,7 @@ impl Flash {
     pub(crate) fn load_exposure(&mut self, b: &[u8]) -> Result<(), Error> {
         for record in b.as_chunks::<EXPOSURE>().0 {
             let address = usize::from(u16::from_le_bytes([record[0], record[1]]));
-            crate::state::require(
+            crate::save_state::require(
                 address % PAGE == 0 && address < FLASH_SIZE,
                 "invalid flash exposure page",
             )?;

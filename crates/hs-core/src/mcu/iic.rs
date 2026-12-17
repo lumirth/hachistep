@@ -209,9 +209,6 @@ impl Iic {
             _ => self.rdr,
         }
     }
-    pub fn read(&mut self, address: u16, now: Time, clocks: &Clocks) -> Result<u8, Error> {
-        self.read_at(address, || Ok(now), clocks)
-    }
     pub(crate) fn read_at(
         &mut self,
         address: u16,
@@ -905,7 +902,7 @@ impl Iic {
             || self.receive_stopped
             || self.stale_release
         {
-            return Err(crate::save_state::busy("an IIC2 transfer"));
+            return Err(crate::Error::Busy("an IIC2 transfer"));
         }
         hidden.seen[2] = self.seen;
         Ok(())

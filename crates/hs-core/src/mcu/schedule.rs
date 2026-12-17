@@ -61,15 +61,6 @@ impl Appointments {
 }
 
 impl Mcu {
-    pub fn deadline(&self) -> Result<Option<Time>, Error> {
-        let mut next = None;
-        for i in 0..11 {
-            if let Some(at) = self.appointment(1 << i)? {
-                next = Some(next.map_or(at, |old: Time| old.min(at)));
-            }
-        }
-        Ok(next)
-    }
     fn appointment(&self, owner: u16) -> Result<Option<Time>, Error> {
         if !self.startup.supplied() {
             return Ok(None);

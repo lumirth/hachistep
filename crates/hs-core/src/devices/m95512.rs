@@ -3,9 +3,9 @@
 use super::nv::WriteCycle;
 use crate::{
     error::Error,
+    save_state::require,
     save_state::{Reader, Writer},
     signals::{Domain, Drive, Event, Output},
-    state::require,
     time::{Duration, Time},
 };
 pub const EEPROM_SIZE: usize = 65536;
@@ -165,9 +165,6 @@ impl M95512 {
                 Some(cycle.deadline)
             }
         }
-    }
-    pub fn set_selected(&mut self, selected: bool, now: Time) -> Result<(), Error> {
-        self.select_effect(selected, now).map(|_| ())
     }
     /// Releasing CS can start a self-timed write. Shifting and an unchanged
     /// selection leave the programming appointment untouched.

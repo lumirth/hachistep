@@ -248,10 +248,10 @@ impl Control {
 impl Control {
     pub(crate) fn save_state(&self) -> Result<(), Error> {
         if self.stabilizing_from.is_some() {
-            return Err(crate::save_state::busy("oscillator stabilization"));
+            return Err(crate::Error::Busy("oscillator stabilization"));
         }
         if self.boundary_pending() || self.nmi_pending {
-            return Err(crate::save_state::busy("interrupt detection"));
+            return Err(crate::Error::Busy("interrupt detection"));
         }
         Ok(())
     }

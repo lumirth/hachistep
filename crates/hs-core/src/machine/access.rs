@@ -129,10 +129,6 @@ impl Machine {
     pub fn lcd_ram(&self) -> &[u8; 4096] {
         self.board.lcd.ram()
     }
-    /// NT7508 icon plane, borrowed.
-    pub fn lcd_icons(&self) -> &[u8; 256] {
-        self.board.lcd.icons()
-    }
     /// Copy bytes from `domain` starting at `offset`, without side effects.
     /// Memory partway through programming reads as its cells stand now.
     pub fn read(&self, domain: Domain, offset: usize, buf: &mut [u8]) -> Result<(), Error> {
@@ -287,25 +283,5 @@ impl Debugger<'_> {
         set.hit = m.board.stops.take().and_then(|carried| carried.hit);
         *m.board.stops = Some(set);
         m.run(end, inputs, out)
-    }
-    /// Replace the CPU registers while it is between instructions: at a
-    /// stop, while sleeping, or before the first access of its next
-    /// instruction. A changed PC refetches. The CPU reissues its next access
-    /// from the current time. Unchanged registers change nothing.
-    pub fn set_registers(&mut self, registers: Registers) -> Result<(), Error> {
-        let m = &mut *self.machine;
-        m.check_fault()?;
-        if registers == m.cpu.registers {
-            return Ok(());
-        }
-        if registers.pc & 1 != 0 {
-            return Err(Error::BadInput("instruction addresses are even"));
-        }
-        if m.board.pending.is_some_and(|p| p.lane != 0) {
-            return Err(Error::BadInput("the CPU is partway through an instruction"));
-        }
-        m.cpu.set_registers(registers)?;
-        m.board.pending = None;
-        Ok(())
     }
 }

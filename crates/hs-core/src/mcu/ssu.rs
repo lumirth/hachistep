@@ -518,9 +518,6 @@ impl Ssu {
         self.seen = self.status;
         self.status
     }
-    pub fn read(&mut self, address: u16, now: Time, clocks: &Clocks) -> Result<u8, Error> {
-        self.read_at(address, || Ok(now), clocks)
-    }
     /// Retained observations qualify flags without consuming a clock. Starting
     /// reception obtains the access timestamp before changing the owner state.
     pub(crate) fn read_at(
@@ -886,7 +883,7 @@ impl Ssu {
         let mut r = crate::save_state::Reader::new(b);
         let flags = r.u16()?;
         let (tx, rx, edges, shifted, sampled) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?);
-        crate::state::require(
+        crate::save_state::require(
             edges <= 16 && shifted <= 8 && sampled <= 8,
             "invalid SSU activity",
         )?;

@@ -65,14 +65,6 @@ impl Domain {
             Self::LcdIcons => 256,
         }
     }
-    /// Where the CPU addresses the first byte, for memories on its bus.
-    pub const fn guest_address(self) -> Option<u16> {
-        match self {
-            Self::Flash => Some(0),
-            Self::Ram => Some(crate::mcu::RAM_START),
-            _ => None,
-        }
-    }
     /// Whether the contents survive the loss of power; see [`crate::Images`].
     pub const fn nonvolatile(self) -> bool {
         matches!(

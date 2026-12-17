@@ -192,9 +192,6 @@ impl Clock {
         }
         lo
     }
-    pub fn rebase(&mut self, at: Time) {
-        self.at = at;
-    }
     pub const fn ordinal(&self) -> u64 {
         self.ordinal
     }
@@ -202,7 +199,7 @@ impl Clock {
 
 impl Clock {
     pub(crate) fn validate(&self, now: Time) -> Result<(), crate::Error> {
-        crate::state::require(
+        crate::save_state::require(
             self.whole > 0
                 && self.denominator > 0
                 && self.remainder < self.denominator
@@ -215,7 +212,7 @@ impl Clock {
                 && self.at <= now,
             "invalid rational clock",
         )?;
-        crate::state::require(
+        crate::save_state::require(
             self.ordinal
                 .checked_add(self.edges_before(now))
                 .and_then(|v| v.checked_add(65536))

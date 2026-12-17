@@ -19,7 +19,6 @@ mod mcu;
 mod power;
 mod save_state;
 mod signals;
-mod state;
 mod time;
 pub use audio::Audio;
 pub use cpu::Registers;
@@ -39,27 +38,11 @@ pub use machine::{
 };
 pub use mcu::rtc::Calendar;
 
-/// Component-level access for diagnostic runners and hardware experiments.
-///
-/// These interfaces expose the hardware implementation and may change separately
-/// from the machine embedding API. Applications should use the crate-root types.
+/// Executor internals for diagnostic runners. They describe this
+/// implementation, not the device, and may change separately from the
+/// machine embedding API.
 pub mod diagnostic {
-    /// Electrical level used by component-level pin fixtures.
-    pub use crate::signals::Drive;
-    /// H8 execution and instruction definitions for controlled CPU experiments.
-    pub mod cpu {
-        pub use crate::cpu::*;
-    }
-    /// Standalone external-device models for signal fixtures.
-    pub mod devices {
-        pub use crate::devices::*;
-    }
-    /// MCU components for register and timing experiments.
-    pub mod mcu {
-        pub use crate::mcu::*;
-    }
     pub use crate::machine::Statistics;
-    pub use crate::time::Clock;
 
     /// Executor positions and counters. They describe this implementation,
     /// not the device, and may change in any release.

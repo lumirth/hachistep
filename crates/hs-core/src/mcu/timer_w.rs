@@ -482,7 +482,7 @@ impl TimerW {
             || self.input_next.is_some()
             || self.pipeline.iter().any(|stage| *stage != self.pins)
         {
-            return Err(crate::save_state::busy("a Timer W input capture"));
+            return Err(crate::Error::Busy("a Timer W input capture"));
         }
         hidden.timer_w_outputs = self.output | u8::from(self.standby_irq) << 4;
         hidden.seen[3] = self.seen;

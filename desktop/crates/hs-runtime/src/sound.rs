@@ -10,7 +10,6 @@ pub(crate) struct Channel {
     pub queue: VecDeque<i16>,
     pub enabled: bool,
     pub primed: bool,
-    pub underruns: u64,
     pub prefill: usize,
 }
 pub(crate) type Samples = Arc<Mutex<Channel>>;
@@ -109,7 +108,6 @@ fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
                         let sample = source.queue.pop_front();
                         if sample.is_none() {
                             source.primed = false;
-                            source.underruns += 1;
                         }
                         sample
                     })

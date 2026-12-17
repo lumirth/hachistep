@@ -287,9 +287,6 @@ impl Gpio {
             _ => 0,
         }
     }
-    pub fn write(&mut self, a: u16, v: u8) -> Result<(), Error> {
-        self.write_changed(a, v).map(|_| ())
-    }
     /// Compare retained routing/latch state, not the pin's readback value.
     /// An input-configured pad can differ from its output latch.
     pub(crate) fn write_changed(&mut self, a: u16, v: u8) -> Result<bool, Error> {

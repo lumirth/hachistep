@@ -621,13 +621,6 @@ impl Mcu {
         // interrupt. CMPCR also resolves a coincident comparator event.
         matches!(a, 0xf0e9 | 0xf07f | 0xff9d | 0xf0de)
     }
-    pub fn read8(&mut self, a: u16, now: Time, out: &mut dyn Output) -> Result<u8, Error> {
-        self.read_access(Self::classify(a, Width::Byte, false), now, out)
-            .map(|v| v as u8)
-    }
-    pub fn read16(&mut self, a: u16, now: Time, out: &mut dyn Output) -> Result<u16, Error> {
-        self.read_access(Self::classify(a, Width::Word, false), now, out)
-    }
     pub(crate) fn read_access(
         &mut self,
         access: Access,
@@ -661,23 +654,6 @@ impl Mcu {
             Target::FlashControl => Ok(u16::from(self.flash.register(a))),
             _ => self.memory_parts().2.read(access, now),
         }
-    }
-    pub fn write8(
-        &mut self,
-        a: u16,
-        v: u8,
-        origin: WriteOrigin,
-        now: Time,
-        out: &mut dyn Output,
-    ) -> Result<(), Error> {
-        self.write_access(
-            Self::classify(a, Width::Byte, true),
-            u16::from(v),
-            origin,
-            now,
-            out,
-        )
-        .map(|_| ())
     }
     // Retained GPIO writes need no clock projection. This one owner call also
     // records IRQ function-selection changes before the board resolves levels.
@@ -892,15 +868,6 @@ impl Mcu {
         }
         .map(|()| access.owners)
     }
-    pub fn write16(
-        &mut self,
-        a: u16,
-        v: u16,
-        now: Time,
-        out: &mut dyn Output,
-    ) -> Result<(), Error> {
-        self.write_word(Self::classify(a, Width::Word, true), v, now, out)
-    }
     fn write_word(
         &mut self,
         access: Access,
@@ -959,8 +926,5 @@ impl Mcu {
             Target::FlashControl => self.flash.register(a),
             Target::Unmapped => 0,
         })
-    }
-    pub fn delay(&self, now: Time, states: u64) -> Result<Time, Error> {
-        self.clocks.after(now, states, Tap::system(1))
     }
 }

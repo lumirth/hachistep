@@ -837,7 +837,7 @@ impl ClockWait {
             // Running, even when its edge falls at `now` (`after` would
             // make that Ready).
             0 => {
-                crate::state::require(divide != 0, "zero clock divider")?;
+                crate::save_state::require(divide != 0, "zero clock divider")?;
                 let target = clocks
                     .ticks(now, tap)
                     .checked_add(edges)
@@ -856,7 +856,7 @@ impl ClockWait {
                 })
             }
             1 => {
-                crate::state::require(divide != 0, "zero clock divider")?;
+                crate::save_state::require(divide != 0, "zero clock divider")?;
                 Ok(Self {
                     tap,
                     state: WaitState::Paused { remaining: edges },
@@ -937,7 +937,7 @@ impl Clocks {
             }
             let next = Time::from_raw(now.raw() + u128::from(phase.ahead));
             // Rounded edges fall a whole period or one unit more apart.
-            crate::state::require(
+            crate::save_state::require(
                 u128::from(phase.ahead) <= domain.clock.whole + 1,
                 "save-state oscillator phase exceeds its period",
             )?;

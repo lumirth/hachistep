@@ -68,7 +68,7 @@ impl Format {
         })
     }
     pub fn checked(self) -> Result<Self, crate::error::Error> {
-        crate::state::require(
+        crate::save_state::require(
             matches!(self.data, 5 | 7 | 8)
                 && matches!(self.stops, 1 | 2)
                 && matches!(self.half_bit, 16 | 32),

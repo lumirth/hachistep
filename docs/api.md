@@ -131,8 +131,8 @@ after the firmware reprograms them. A save state carries the RAM and clock as we
 Everything below happens between execution calls, at `machine.now()`.
 
 Memory is addressed by `Domain` and an offset from the domain's start: flash, RAM,
-EEPROM, EEPROM status, sensor calibration, LCD RAM and LCD icons. `ram`, `lcd_ram`
-and `lcd_icons` borrow their storage directly. `read` copies any range without
+EEPROM, EEPROM status, sensor calibration, LCD RAM and LCD icons. `ram` and
+`lcd_ram` borrow their storage directly. `read` copies any range without
 side effects, projecting cells that are being programmed. `edit` changes storage
 the way a debugger probe would, without bus cycles, events or elapsed time;
 instructions already fetched keep their values. Flash is read-only, and an edit is
@@ -152,8 +152,7 @@ RTC counts on.
 
 `machine.debugger()` runs with breakpoints and watched accesses, returning
 `StopReason::Breakpoint` or `StopReason::Watch` with the CPU between instructions.
-Running again continues as if it had never stopped. There, or while the CPU sleeps,
-`set_registers` replaces the registers. Stops apply only to the debugger's run, which
+Running again continues as if it had never stopped. Stops apply only to the debugger's run, which
 executes several times slower; `run_until` never stops at them. Devices report their
 own memory changes as events, such as `Event::NvByte`.
 

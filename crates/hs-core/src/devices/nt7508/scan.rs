@@ -432,7 +432,7 @@ impl Scan {
         let clock = if flag(b[0]) {
             let ahead = u64_at(1);
             let rate_clock = Clock::new(now, rate.0, rate.1)?;
-            crate::state::require(
+            crate::save_state::require(
                 ahead != 0 && u128::from(ahead) <= rate_clock.whole + 1,
                 "save-state LCD scan phase out of range",
             )?;
@@ -467,7 +467,7 @@ impl Scan {
         Ok(scan)
     }
     pub(super) fn validate(&self, now: Time) -> Result<(), Error> {
-        crate::state::require(
+        crate::save_state::require(
             self.rate.0 > 0
                 && self.rate.1 > 0
                 && (16..=128).contains(&self.duty)

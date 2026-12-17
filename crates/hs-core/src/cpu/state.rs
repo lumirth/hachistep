@@ -1,6 +1,6 @@
 //! The CPU chunk of a save state.
 use super::*;
-use crate::state::require;
+use crate::save_state::require;
 
 impl Cpu {
     pub(crate) const SAVE_STATE_SIZE: usize = 37;
@@ -22,7 +22,7 @@ impl Cpu {
         sleeping: bool,
     ) -> Result<[u8; Self::SAVE_STATE_SIZE], Error> {
         if !self.capturable(code, sleeping) {
-            return Err(crate::save_state::busy("an instruction"));
+            return Err(crate::Error::Busy("an instruction"));
         }
         let mut origin;
         let cpu = if matches!(self.state, State::Busy(_)) {

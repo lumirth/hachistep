@@ -8,9 +8,9 @@ mod interrupts;
 use super::nv::WriteCycle;
 use crate::{
     error::Error,
+    save_state::require,
     save_state::{Reader, Writer},
     signals::{Acceleration, Domain, Drive, Event, Output},
-    state::require,
     time::{Clock, Duration, Time},
 };
 const COUNT: usize = 0x3e;
@@ -311,9 +311,6 @@ impl Bma150 {
         } else {
             (8 - self.rx_bits) * 2 - u8::from(!clock_high)
         }
-    }
-    pub fn deadline(&self) -> Option<Time> {
-        self.next_deadline(true)
     }
     /// Autonomous sleep can release a serial driver. Ordinary conversions only
     /// change retained sensor state until a connected owner observes it.
@@ -687,9 +684,6 @@ impl Bma150 {
             }
         }
         self.rising_effect(mosi, now)
-    }
-    pub fn rising(&mut self, mosi: bool, now: Time) -> Result<(), Error> {
-        self.rising_effect(mosi, now).map(|_| ())
     }
     /// Completed register writes can change the sensor's appointments. Read
     /// acknowledgement and shifting retain the existing conversion schedule.

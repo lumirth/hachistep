@@ -145,7 +145,7 @@ impl Hidden {
             }),
             cold_main: flag(80),
         };
-        crate::state::require(
+        crate::save_state::require(
             hidden.prescaler_s < 8192
                 && hidden.prescaler_w < 256
                 && hidden.rtc_phase < 8192
@@ -159,9 +159,18 @@ impl Hidden {
     }
 }
 
-/// Refuse a capture while `reason` is in flight.
-pub(crate) fn busy(reason: &'static str) -> Error {
-    Error::Busy(reason)
+pub(crate) fn require(valid: bool, reason: &'static str) -> Result<(), Error> {
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Corrupt(reason))
+    }
+}
+pub(crate) fn future(at: Option<Time>, now: Time) -> Result<(), Error> {
+    require(
+        at.is_none_or(|at| at >= now),
+        "saved appointment is in the past",
+    )
 }
 
 /// Activity chunks with their tags.

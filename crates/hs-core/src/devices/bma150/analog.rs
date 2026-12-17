@@ -116,7 +116,7 @@ impl Axis {
         let y = i128::from(self.output);
         let z = y + i128::from(self.velocity);
         let limit = 4_000_000_000 * SIGNAL;
-        crate::state::require(
+        crate::save_state::require(
             self.at <= now
                 && self.output.unsigned_abs() <= (8_000_000_000u64 << 24)
                 && self.velocity.unsigned_abs() <= (8_000_000_000u64 << 24)

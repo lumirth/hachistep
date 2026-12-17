@@ -5,7 +5,7 @@ use crate::{
     cpu::Cpu,
     devices::{bma150::Bma150, m95512, nt7508::Nt7508},
     mcu::RAM_SIZE,
-    save_state::{busy, Hidden, Io, Phase, IO_SIZE},
+    save_state::{require, Hidden, Io, Phase, IO_SIZE},
     signals::{Acceleration, Buttons},
     time::Duration,
 };
@@ -312,9 +312,6 @@ const HBMA: usize = 1;
 const HLCD: usize = 2;
 const HFLA: usize = 3;
 
-fn require(condition: bool, reason: &'static str) -> Result<(), Error> {
-    crate::state::require(condition, reason)
-}
 fn mode_byte(mode: crate::mcu::control::Mode) -> u8 {
     mode as u8
 }
@@ -392,7 +389,7 @@ impl Machine {
         let now = b.now;
         b.sensor.sync_local_until(now, true)?;
         if b.mcu.sync(now, &mut ())? {
-            return Err(busy("a watchdog reset"));
+            return Err(Error::Busy("a watchdog reset"));
         }
         let mut io = Io([0; IO_SIZE]);
         let mut hidden = Hidden::default();
@@ -526,19 +523,19 @@ impl Machine {
             return Err(Error::BadInput("the machine has faulted"));
         }
         if !b.connected || b.power.deadline().is_some() || !b.power.mcu() {
-            return Err(busy("a power change"));
+            return Err(Error::Busy("a power change"));
         }
         if b.reset_asserted || b.reset_release.is_some() || b.watchdog_reset.is_some() {
-            return Err(busy("a reset"));
+            return Err(Error::Busy("a reset"));
         }
         if b.pending.is_some() {
-            return Err(busy("a bus access"));
+            return Err(Error::Busy("a bus access"));
         }
         if !self.cpu_capturable() {
-            return Err(busy("an instruction"));
+            return Err(Error::Busy("an instruction"));
         }
         if b.resume_after.is_some() {
-            return Err(busy("a sleep or wake transition"));
+            return Err(Error::Busy("a sleep or wake transition"));
         }
         Ok(())
     }
