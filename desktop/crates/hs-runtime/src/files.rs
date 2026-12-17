@@ -53,6 +53,15 @@ const LINK: &str = "link";
 /// snapshot reopens as that document only while the file is unchanged.
 const FROM: &[u8; 4] = b"from";
 
+/// The document a recovery snapshot was kept from, if any.
+pub fn recovered_document(snapshot: &[u8]) -> Option<PathBuf> {
+    let chunk = document::chunk(snapshot, FROM);
+    let (_, document) = chunk.split_at_checked(32)?;
+    Some(PathBuf::from(
+        String::from_utf8_lossy(document).into_owned(),
+    ))
+}
+
 /// The sessions an earlier run kept.
 pub fn recovered(directory: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -315,10 +324,11 @@ fn open(source: Source, candidates: Vec<PathBuf>) -> Result<Opened> {
     opened.document = document;
     if let Some((base, document)) = document::chunk(&bytes, FROM).split_at_checked(32) {
         let document = PathBuf::from(String::from_utf8_lossy(document).into_owned());
-        let digest = document::read(&document).map(|bytes| document::hash(&bytes));
-        if digest.is_ok_and(|digest| digest[..] == *base) {
+        let saved = document::read(&document).ok();
+        if let Some(saved) = saved.filter(|saved| document::hash(saved)[..] == *base) {
             opened.base = Some(base.try_into().unwrap());
             opened.document = Some(document);
+            opened.document_bare = SaveStateInfo::inspect(&saved).is_ok_and(|info| !info.flash);
         } else {
             opened.detached = Some(document);
         }
@@ -358,7 +368,7 @@ fn commit(job: Commit) -> Committed {
                 if let Ok(current) = std::fs::read(&save.path) {
                     if document::hash(&current) != guard {
                         bail!(
-                            "{} changed on disk since this walker last saved it. Save to replace it, or Save As to keep both.",
+                            "{} changed on disk after it was last saved here. Save to replace it, or Save As to keep both.",
                             save.path.display()
                         );
                     }

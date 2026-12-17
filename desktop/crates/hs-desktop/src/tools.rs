@@ -545,7 +545,7 @@ impl Tool {
                         });
                     if let Some(owner) = owner {
                         self.error = Some(format!(
-                            "melonDS is connected to {owner}. Disconnect that walker first."
+                            "melonDS is connected to {owner}. Disconnect it there first."
                         ));
                     } else {
                         self.player.send(Command::MelonDs { port });
@@ -648,7 +648,7 @@ impl Tool {
                 root.child(
                     h_flex()
                         .gap_3()
-                        .child(div().flex_1().child("No other walkers are open"))
+                        .child(div().flex_1().child("No other Pokéwalkers are open"))
                         .child(
                             Button::new("new-window")
                                 .small()
@@ -671,7 +671,7 @@ impl Tool {
                 } else if other.is_connection_active() {
                     "Connected elsewhere"
                 } else if frame.paused {
-                    "Resume this walker to link"
+                    "Resume to link"
                 } else {
                     "Available"
                 };
@@ -740,7 +740,7 @@ impl Tool {
         });
         let endpoint = match self.target {
             Target::MelonDs => "melonDS".into(),
-            Target::Local => peer.clone().unwrap_or_else(|| "Another walker".into()),
+            Target::Local => peer.clone().unwrap_or_else(|| "Another Pokéwalker".into()),
             Target::Tcp => frame
                 .connection_address
                 .clone()
@@ -770,16 +770,16 @@ impl Tool {
         } else if frame.connection == Connection::Listening {
             ("Listening", "Waiting for the other emulator to connect.")
         } else if frame.paused {
-            ("Paused", "Resume this walker to connect.")
+            ("Paused", "Resume to connect.")
         } else if recent {
             ("Infrared activity", "")
         } else if connected {
             ("Ready", match self.target {
-                Target::MelonDs => "In the game, choose Connect to Pokéwalker. Follow its prompts, then connect from your walker.",
-                Target::Local => "Start the connection on both walkers.", Target::Tcp => "Start the connection on both emulators.",
+                Target::MelonDs => "In the game, choose Connect to Pokéwalker. Follow its prompts, then connect from the Pokéwalker.",
+                Target::Local => "Start the connection on both Pokéwalkers.", Target::Tcp => "Start the connection on both emulators.",
             })
         } else {
-            ("Not connected", match self.target { Target::MelonDs => "Start HeartGold or SoulSilver in melonDS. Connect hachistep before choosing Connect to Pokéwalker in the game.", Target::Local => "Choose another open walker.", Target::Tcp => "" })
+            ("Not connected", match self.target { Target::MelonDs => "Start HeartGold or SoulSilver in melonDS. Connect hachistep before choosing Connect to Pokéwalker in the game.", Target::Local => "Choose another open Pokéwalker.", Target::Tcp => "" })
         };
         let action = if stopping || connected {
             "Disconnect"
@@ -925,8 +925,8 @@ impl Tool {
                             .on_click(cx.listener(|view, _, window, cx| view.setup(window, cx))))))
                     .when(self.target == Target::Tcp, |root| root.child(self.tcp_fields(&frame, cx)))))
             .child(h_flex().gap_3()
-                .when(connected, |row| row.child(Button::new("focus-walker").small().label("Show Walker")
-                    .tooltip(format!("Press {center} on the home screen, or select Connect from the walker's menu."))
+                .when(connected, |row| row.child(Button::new("focus-walker").small().label("Show Pokéwalker")
+                    .tooltip(format!("Press {center} on the home screen, or select Connect from the Pokéwalker's menu."))
                     .on_click(cx.listener(|view, _, _, cx| crate::focus_player(&view.owner, cx)))))
                 .child(div().flex_1())
                 .when(self.target != Target::Local, |row| row.child(Button::new("connect").small().w_32().label(action)

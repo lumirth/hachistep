@@ -75,7 +75,7 @@ impl Worker {
         } else {
             let flash = session.machine.images().flash;
             Machine::from_save_state(bytes, Some(&flash[..])).context(
-                "This state leaves out its firmware, and this walker's flash has changed",
+                "This state leaves out its firmware, and the firmware has rewritten its own flash since",
             )?
         };
         self.disconnect(id)?;

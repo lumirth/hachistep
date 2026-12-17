@@ -632,7 +632,7 @@ impl MenuState {
         let recent = self.recents();
         let mut files = vec![
             item("New Window", Intent::NewWindow),
-            item("New Walker", Intent::NewWalker),
+            item("New Pokéwalker", Intent::NewWalker),
             item("Open…", Intent::Open),
             item("Open Firmware…", Intent::OpenFirmware),
             MenuItem::submenu(

@@ -1630,8 +1630,8 @@ impl PalettesWindow {
                             .label(
                                 walker_name
                                     .as_ref()
-                                    .map(|n| format!("This Walker ({n})"))
-                                    .unwrap_or_else(|| "This Walker".into()),
+                                    .map(|n| format!("This Window ({n})"))
+                                    .unwrap_or_else(|| "This Window".into()),
                             )
                             .disabled(walker_name.is_none()),
                     )

@@ -8,7 +8,7 @@ mod state;
 mod tcp;
 
 use anyhow::{ensure, Context, Result};
-pub use files::{recovered, Export, Source};
+pub use files::{recovered, recovered_document, Export, Source};
 use files::{Job, Keep, Reply, Save};
 pub use gilrs::Button as GamepadButton;
 pub use hs_core::Buttons;
@@ -968,7 +968,7 @@ impl Worker {
                 let session = self.sessions.get_mut(&id).context("Open firmware first")?;
                 let path = path
                     .or_else(|| session.document.clone())
-                    .context("Choose where to save this walker")?;
+                    .context("Choose where to save")?;
                 session.wants.document = Some(Save {
                     path,
                     guard: None,
@@ -986,10 +986,7 @@ impl Worker {
                     return Ok(());
                 };
                 if save {
-                    let path = session
-                        .document
-                        .clone()
-                        .context("Choose where to save this walker")?;
+                    let path = session.document.clone().context("Choose where to save")?;
                     // A close that saves because autosave is on is an
                     // autosave, and never replaces changes made elsewhere.
                     let autosaving = self.autosave && !session.autosave_failed;
@@ -1131,7 +1128,7 @@ impl Worker {
                             })
                     }) {
                         self.view(id, |view| view.connection_error = Some(
-                            "melonDS is connected to another walker. Disconnect it before connecting this walker.".into()
+                            "melonDS is connected to another Pokéwalker. Disconnect it there first.".into()
                         ));
                         return Ok(());
                     }
@@ -1188,7 +1185,7 @@ impl Worker {
                 let behind = session.behind.context("The clock is current")?;
                 ensure!(
                     runs_retail(&session.machine),
-                    "Only the Pokéwalker's original firmware can catch up"
+                    "Catch Up works only with the Pokéwalker's original firmware"
                 );
                 let clock = hs_retail::walk(&session.machine)
                     .map_err(retail)?
@@ -1563,7 +1560,7 @@ impl Worker {
                         continue;
                     }
                     let error = if busy {
-                        "The walker is busy. Resume it to finish saving".to_owned()
+                        "Resume to finish saving.".to_owned()
                     } else {
                         format!("{error:#}")
                     };
@@ -1698,7 +1695,7 @@ impl Worker {
             match kept {
                 Some(Err(error)) if close => {
                     view.save_error = Some(format!(
-                        "Could not keep this walker for the next launch: {error}"
+                        "Couldn't keep this Pokéwalker for the next launch: {error}"
                     ))
                 }
                 Some(Err(error)) => {

@@ -69,7 +69,7 @@ pub(crate) fn kind(path: &std::path::Path) -> Result<FileKind, String> {
         Ok(65_536) => Ok(FileKind::Eeprom),
         Ok(49_152) => Ok(FileKind::Firmware),
         Ok(_) => Err(format!(
-            "{} is not a session, save state, 64 KiB EEPROM image or 48 KiB firmware image",
+            "{} isn't a .hachi file, .pwstate save state, 64 KiB EEPROM image or 48 KiB firmware image.",
             settings::filename(path)
         )),
         Err(error) => Err(format!("{}: {error}", settings::filename(path))),
@@ -77,6 +77,18 @@ pub(crate) fn kind(path: &std::path::Path) -> Result<FileKind, String> {
 }
 
 /// The name an imported walker goes by until it is saved.
+/// What a recovery record's window was called: its document's name, or
+/// Untitled.
+fn recovered_name(path: &std::path::Path) -> String {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| hs_runtime::recovered_document(&bytes))
+        .map_or_else(
+            || "Untitled".into(),
+            |document| settings::filename(&document),
+        )
+}
+
 fn title(source: &Source) -> Option<String> {
     match source {
         Source::Eeprom(path)
@@ -725,7 +737,7 @@ impl PlayerView {
         let receiver = window.prompt(
             PromptLevel::Warning,
             &format!("{verb} \"{}\"?", settings::filename(&path)),
-            Some("Changes the firmware made to its own flash will be replaced. Undo Reload Firmware brings them back."),
+            Some("Changes the firmware made to its own flash will be replaced."),
             &[verb, "Cancel"],
             cx,
         );
@@ -805,8 +817,8 @@ impl PlayerView {
         self.closing = Closing::Prompt(resume);
         let receiver = window.prompt(
             PromptLevel::Warning,
-            &format!("Save \"{}\"?", self.filename()),
-            Some("The walker stops where it is now."),
+            &format!("Save changes to \"{}\"?", self.filename()),
+            Some("Your changes will be lost if you don't save them."),
             &["Save", "Cancel", "Don't Save"],
             cx,
         );
@@ -872,9 +884,9 @@ impl PlayerView {
     ) {
         let receiver = window.prompt(
             PromptLevel::Warning,
-            "A walker kept from the last session could not reopen",
+            &format!("\"{}\" couldn't be reopened.", recovered_name(&path)),
             Some(&format!(
-                "{error}\n\nStart it from its saved EEPROM, which loses the clock, today's steps and progress since its last save, or set it aside in the recovery folder."
+                "{error}\n\nStart From EEPROM loses the clock, today's steps and progress since the last save. Set Aside moves it to the recovery folder."
             )),
             &["Start From EEPROM", "Set Aside", "Later"],
             cx,
@@ -890,7 +902,7 @@ impl PlayerView {
                             std::fs::rename(&path, aside.join(path.file_name().unwrap_or_default()))
                         });
                         if let Err(error) = moved {
-                            view.error = Some(format!("Could not set the walker aside: {error}"));
+                            view.error = Some(format!("Couldn't set it aside: {error}"));
                             cx.notify();
                         }
                     }
@@ -1104,9 +1116,8 @@ impl PlayerView {
                 PromptLevel::Warning,
                 "This file was saved with different firmware",
                 Some(
-                    "Choose the firmware it was saved with. Otherwise, start from its EEPROM, \
-                     which loses the clock, today's steps and progress since its last save, or \
-                     load it anyway, which may crash.",
+                    "Start From EEPROM loses the clock, today's steps and progress since the last \
+                     save. Load Anyway may crash.",
                 ),
                 &[
                     "Choose Firmware…",
@@ -1124,10 +1135,10 @@ impl PlayerView {
                     .as_ref()
                     .filter(|_| self.firmware.is_none())
                     .map(crate::firmware::Firmware::name)
-                    .map(|name| format!("{name} is no longer where it was."));
+                    .map(|name| format!("Couldn't find {name}."));
                 window.prompt(
                     PromptLevel::Info,
-                    "hachistep needs firmware from a Pokéwalker",
+                    "No firmware chosen",
                     missing.as_deref(),
                     &["Choose Firmware…", "Cancel"],
                     cx,
@@ -1485,8 +1496,8 @@ impl PlayerView {
         }
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("Revert \"{}\" to the saved session?", self.filename()),
-            Some("The walker returns to where it was last saved."),
+            &format!("Revert \"{}\" to the last saved version?", self.filename()),
+            Some("Your current changes will be lost."),
             &["Revert", "Cancel"],
             cx,
         );
@@ -1790,11 +1801,14 @@ impl PlayerView {
                                         view.execute(Intent::Open, window, cx)
                                     }),
                                 ))
-                                .child(Button::new("new").flex_1().label("New Walker").on_click(
-                                    cx.listener(|view, _, window, cx| {
-                                        view.execute(Intent::NewWalker, window, cx)
-                                    }),
-                                )),
+                                .child(
+                                    Button::new("new")
+                                        .flex_1()
+                                        .label("New Pokéwalker")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.execute(Intent::NewWalker, window, cx)
+                                        })),
+                                ),
                         )
                         .when(!recent.is_empty() && !compact, |root| {
                             root.child(
@@ -1806,7 +1820,7 @@ impl PlayerView {
                                         div()
                                             .text_sm()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child("Recent sessions"),
+                                            .child("Recent"),
                                     )
                                     .children(recent.into_iter().take(5).enumerate().map(
                                         |(ix, path)| {

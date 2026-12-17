@@ -787,24 +787,21 @@ impl Settings {
             )
             .child(component::separator::Separator::horizontal())
             .child(
-                v_flex()
-                    .gap_3()
-                    .child(crate::theme::settings_heading("Sessions", cx))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_4()
-                            .child("Save sessions automatically")
-                            .child(
-                                Switch::new("autosave")
-                                    .accessibility_label("Save sessions automatically")
-                                    .checked(p.autosave)
-                                    .on_change(cx.listener(|view, enabled: &bool, _, cx| {
-                                        view.update(|p| p.autosave = *enabled, cx);
-                                        cx.global::<Desktop>().runtime.autosave(*enabled);
-                                    })),
-                            ),
-                    ),
+                v_flex().gap_3().child(
+                    h_flex()
+                        .justify_between()
+                        .gap_4()
+                        .child("Save changes automatically")
+                        .child(
+                            Switch::new("autosave")
+                                .accessibility_label("Save changes automatically")
+                                .checked(p.autosave)
+                                .on_change(cx.listener(|view, enabled: &bool, _, cx| {
+                                    view.update(|p| p.autosave = *enabled, cx);
+                                    cx.global::<Desktop>().runtime.autosave(*enabled);
+                                })),
+                        ),
+                ),
             )
             .child(component::separator::Separator::horizontal())
             .child(
@@ -964,8 +961,8 @@ impl Settings {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(
-                                "Wakes the walker when you click the screen or change palettes.",
-                            ),
+                            "Wakes the Pokéwalker when you click the screen or change palettes.",
+                        ),
                     ),
             )
             .child(component::separator::Separator::horizontal())
