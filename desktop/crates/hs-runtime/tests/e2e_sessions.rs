@@ -138,10 +138,20 @@ fn close(player: &Player, save: bool, keep: bool) {
 }
 
 fn open(runtime: &Runtime, source: Source, firmware: Option<&Path>) -> (Player, Presentation) {
+    launch(runtime, source, firmware, false)
+}
+
+fn launch(
+    runtime: &Runtime,
+    source: Source,
+    firmware: Option<&Path>,
+    scratch: bool,
+) -> (Player, Presentation) {
     let player = runtime.player();
     player.send(Command::Open {
         source,
         firmware: firmware.map(Path::to_path_buf),
+        scratch,
     });
     let view = wait_for(&player, Duration::from_secs(5), |p| p.ready);
     (player, view)
@@ -313,32 +323,198 @@ fn quitting_and_crashes_keep_every_session_for_the_next_launch() {
     close(&untitled, false, true);
     close(&titled, false, true);
 
-    let mut kept = hs_runtime::recovered(&recovery);
+    // Both were running, so neither document holds them: both are kept as
+    // snapshots, the titled one attached to its unchanged document.
+    let kept = hs_runtime::recovered(&recovery);
     assert_eq!(kept.len(), 2);
-    kept.sort_by_key(|(_, document)| document.is_some());
-    assert_eq!(kept[0].1, None);
-    assert_eq!(kept[1].1.as_deref(), Some(document.as_path()));
+    assert!(kept.iter().all(|path| path.extension().unwrap() == "hachi"));
 
     // The next launch reopens both, without firmware, and the titled one
     // under its document. Recovered sessions count as changed.
     fs::remove_file(&fw_path).unwrap();
-    for (path, document) in kept {
-        let (player, view) = open(
-            &runtime,
-            Source::Recovered {
-                path,
-                document: document.clone(),
-            },
-            None,
-        );
-        assert!(view.error.is_none());
-        assert_eq!(view.document, document);
+    let mut documents = Vec::new();
+    for path in kept {
+        let (player, view) = open(&runtime, Source::Recovered(path), None);
+        assert!(view.error.is_none() && view.detached.is_none());
         assert!(view.modified);
+        documents.push(view.document);
         let exported = export_eeprom(&player, &root.join("export.bin"));
         assert_eq!(exported[0x40], 0x77);
         close(&player, false, false);
     }
+    documents.sort();
+    assert_eq!(documents, [None, Some(document)]);
     assert!(hs_runtime::recovered(&recovery).is_empty());
+}
+
+#[test]
+fn a_saved_paused_walker_is_kept_as_a_link_to_its_document() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let recovery = root.join("recovery");
+    let fw_path = root.join("fw.bin");
+    let mut guest = Guest::new();
+    guest.enable_lcd();
+    fs::write(&fw_path, guest.finish(31)).unwrap();
+    let (player, _) = open(&runtime, Source::Blank, Some(&fw_path));
+    player.send(Command::Pause);
+    let document = root.join("walker.hachi");
+    let saved = complete(&player, Command::Save(Some(document.clone())), |c| {
+        matches!(c, Completion::Saved(_))
+    });
+    assert!(!saved.modified);
+
+    // A change to the desktop's metadata while paused is a change.
+    player.send(Command::Metadata(b"{\"slot\":2}".to_vec()));
+    wait_for(&player, Duration::from_secs(5), |p| p.modified);
+    complete(&player, Command::Save(None), |c| {
+        matches!(c, Completion::Saved(_))
+    });
+    let written = fs::read(&document).unwrap();
+    close(&player, false, true);
+
+    // The document holds the walker, so the record only names it.
+    let kept = hs_runtime::recovered(&recovery);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].extension().unwrap(), "link");
+    let (player, view) = open(&runtime, Source::Recovered(kept[0].clone()), None);
+    assert_eq!(view.document.as_deref(), Some(document.as_path()));
+    assert_eq!(&*view.metadata, b"{\"slot\":2}");
+    close(&player, false, false);
+    assert_eq!(fs::read(&document).unwrap(), written);
+    assert!(hs_runtime::recovered(&recovery).is_empty());
+}
+
+#[test]
+fn a_document_changed_elsewhere_is_never_overwritten_by_a_kept_copy_or_autosave() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let recovery = root.join("recovery");
+    let fw_path = root.join("fw.bin");
+    let mut guest = Guest::new();
+    guest.enable_lcd();
+    fs::write(&fw_path, guest.finish(32)).unwrap();
+    let document = root.join("walker.hachi");
+
+    // A session keeps a snapshot of its running document at quit; then
+    // another copy of hachistep saves the document.
+    let (player, _) = open(&runtime, Source::Blank, Some(&fw_path));
+    complete(&player, Command::Save(Some(document.clone())), |c| {
+        matches!(c, Completion::Saved(_))
+    });
+    close(&player, false, true);
+    let (other, _) = open(&runtime, Source::Document(document.clone()), None);
+    close(&other, true, false);
+    let newer = fs::read(&document).unwrap();
+
+    // The snapshot opens untitled, and leaves the document alone.
+    let kept = hs_runtime::recovered(&recovery);
+    let (player, view) = open(&runtime, Source::Recovered(kept[0].clone()), None);
+    assert_eq!(view.document, None);
+    assert_eq!(view.detached.as_deref(), Some(document.as_path()));
+    close(&player, false, true);
+    assert_eq!(fs::read(&document).unwrap(), newer);
+    for path in hs_runtime::recovered(&recovery) {
+        let (player, _) = open(&runtime, Source::Recovered(path), None);
+        close(&player, false, false);
+    }
+
+    // Closing with autosave refuses to replace a document changed since
+    // the session opened it, and stays open; Save replaces it.
+    let (player, _) = open(&runtime, Source::Document(document.clone()), None);
+    fs::write(&document, b"edited elsewhere").unwrap();
+    player.send(Command::Close {
+        save: true,
+        keep: false,
+    });
+    let refused = wait_for(&player, Duration::from_secs(5), |p| p.save_error.is_some());
+    assert!(!refused.closed);
+    assert_eq!(fs::read(&document).unwrap(), b"edited elsewhere");
+    complete(&player, Command::Save(None), |c| {
+        matches!(c, Completion::Saved(_))
+    });
+    assert_ne!(fs::read(&document).unwrap(), b"edited elsewhere");
+    close(&player, false, false);
+}
+
+#[test]
+fn a_launch_for_a_quick_look_keeps_nothing_until_saved() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let recovery = root.join("recovery");
+    let fw_path = root.join("fw.bin");
+    let mut guest = Guest::new();
+    guest.enable_lcd();
+    fs::write(&fw_path, guest.finish(33)).unwrap();
+    let (player, _) = launch(&runtime, Source::Blank, Some(&fw_path), true);
+    close(&player, false, true);
+    assert!(hs_runtime::recovered(&recovery).is_empty());
+
+    let (player, _) = launch(&runtime, Source::Blank, Some(&fw_path), true);
+    complete(&player, Command::Save(Some(root.join("kept.hachi"))), |c| {
+        matches!(c, Completion::Saved(_))
+    });
+    close(&player, false, true);
+    assert_eq!(hs_runtime::recovered(&recovery).len(), 1);
+}
+
+#[test]
+fn a_walker_opens_with_nothing_held() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let mut guest = Guest::new();
+    guest.enable_lcd();
+    let firmware = guest.finish(34);
+
+    // A state captured with Center held and light on the receiver, as a
+    // linked or pressed walker would be.
+    let images = hs_core::Images::new(&firmware, &[0xff; 65_536]).unwrap();
+    let mut machine = hs_core::Machine::new(&images).unwrap();
+    let held = [
+        hs_core::Input::Buttons(Buttons {
+            left: false,
+            center: true,
+            right: false,
+        }),
+        hs_core::Input::InfraredLevel(true),
+    ]
+    .map(|input| hs_core::TimedInput {
+        at: hs_core::Time::ZERO,
+        input,
+    });
+    let end = hs_core::Time::from_micros(10_000);
+    while machine.now() < end {
+        machine.run_until(end, &held, &mut ()).unwrap();
+    }
+    let inputs = machine.inputs();
+    assert!(inputs.buttons.center && inputs.infrared);
+    let state = root.join("held.pwstate");
+    let (_, bytes) = machine.capture(&[], &mut (), &Default::default()).unwrap();
+    fs::write(&state, bytes).unwrap();
+
+    let (player, opened) = open(&runtime, Source::State(state), None);
+    wait_for(&player, Duration::from_secs(5), |p| p.time > opened.time);
+    let exported = root.join("exported.pwstate");
+    complete(&player, Command::SaveState(exported.clone()), |c| {
+        matches!(c, Completion::SavedState(_))
+    });
+    let inputs = hs_core::Machine::from_save_state(&fs::read(&exported).unwrap(), None)
+        .unwrap()
+        .inputs();
+    assert!(!inputs.buttons.center && !inputs.infrared);
+    close(&player, false, false);
 }
 
 #[test]
@@ -419,6 +595,25 @@ fn slots_load_undo_and_refuse_other_firmware() {
         matches!(c, Completion::UndidLoad)
     });
     assert!(undone.display_enabled);
+
+    // A load unlinks the walker, and undoing it leaves the peer running
+    // where it is.
+    player.send(Command::Pause);
+    let (peer, _) = open(&runtime, Source::Blank, Some(&fw_path));
+    player.send(Command::Link(peer.id()));
+    wait_for(&player, Duration::from_secs(5), |p| {
+        p.peer == Some(peer.id())
+    });
+    complete(&player, Command::LoadState(slot1.clone()), |c| {
+        matches!(c, Completion::LoadedState)
+    });
+    let before = peer.presentation().time;
+    complete(&player, Command::UndoLoadState, |c| {
+        matches!(c, Completion::UndidLoad)
+    });
+    let after = wait_for(&peer, Duration::from_secs(5), |p| p.time > before);
+    assert!(after.peer.is_none() && !after.paused);
+    close(&peer, false, false);
 
     // After a firmware rebuild, the slot from the earlier build is refused.
     let mut g2 = Guest::new();

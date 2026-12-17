@@ -8,16 +8,14 @@ mod state;
 mod tcp;
 
 use anyhow::{ensure, Context, Result};
-pub use document::metadata;
 pub use files::{recovered, Source};
-use files::{Job, Recovery, Reply, Written};
+use files::{Job, Keep, Reply, Save};
 pub use gilrs::Button as GamepadButton;
 pub use hs_core::Buttons;
 use hs_core::{Audio, Event, Input, Machine, Output, Time, TimedInput};
 use motion::Motion;
 use optical::{Edge, Link};
 use sound::{Samples, Sound};
-use state::{PendingSession, RestorePoint};
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::ControlFlow,
@@ -119,6 +117,8 @@ pub enum Command {
     Open {
         source: Source,
         firmware: Option<PathBuf>,
+        /// Keep nothing for the next launch until the walker is saved.
+        scratch: bool,
     },
     ReloadFirmware(PathBuf),
     Buttons(Buttons),
@@ -146,8 +146,6 @@ pub enum Command {
     /// Bring the clock to now, as the firmware would have counted the time
     /// since the session was saved.
     CatchUp,
-    /// Leave the clock where the session was saved.
-    KeepTime,
     LoadState(PathBuf),
     UndoLoadState,
     WriteFile {
@@ -194,6 +192,9 @@ pub struct Presentation {
     pub metadata: Arc<[u8]>,
     /// Seconds the clock fell behind while the session was closed.
     pub behind: Option<u64>,
+    /// The document a kept snapshot continued, which changed since, so the
+    /// snapshot opened untitled.
+    pub detached: Option<PathBuf>,
     pub firmware: String,
     pub peer: Option<Id>,
     pub connection: Connection,
@@ -253,6 +254,7 @@ impl Default for Presentation {
             document: None,
             metadata: Arc::from([]),
             behind: None,
+            detached: None,
             firmware: String::new(),
             peer: None,
             connection: Connection::Disconnected,
@@ -299,17 +301,21 @@ impl Presentation {
     }
 }
 
-/// A file to write from a save state captured at the end of the
-/// instruction under way.
-enum Request {
-    State(PathBuf),
-    /// The session document; `true` reports it to the user.
-    Document(PathBuf, bool),
-    Recovery,
-    Close {
-        document: Option<PathBuf>,
-        keep: bool,
-    },
+/// Files waiting for a captured state.
+#[derive(Default)]
+struct Wants {
+    document: Option<Save>,
+    exports: Vec<PathBuf>,
+    /// Bring the recovery record up to date.
+    keep: bool,
+    /// Close afterwards, keeping the recovery record or removing it.
+    close: Option<bool>,
+}
+
+impl Wants {
+    fn any(&self) -> bool {
+        self.document.is_some() || !self.exports.is_empty() || self.keep || self.close.is_some()
+    }
 }
 
 struct Session {
@@ -328,16 +334,26 @@ struct Session {
     muted: bool,
     document: Option<PathBuf>,
     metadata: Vec<u8>,
+    /// The recovery record, without extension.
     recovery: PathBuf,
-    /// The walker time the document holds, if it is current.
-    saved: Option<Time>,
-    /// The walker time of the last recovery snapshot.
-    recorded: Option<Time>,
+    /// Counts changes to the walker and its metadata.
+    revision: u64,
+    /// The revision the document holds.
+    saved: Option<u64>,
+    /// The revision the recovery record holds.
+    kept: Option<u64>,
+    /// The document's digest as this session last read or wrote it.
+    base: Option<[u8; 32]>,
+    /// Autosave stops after a failure until a save succeeds.
+    autosave_failed: bool,
+    scratch: bool,
     persisted: Instant,
     behind: Option<u64>,
-    requests: Vec<Request>,
-    /// Waiting for its document and snapshot to be written before closing.
+    wants: Wants,
+    /// Running until it can be captured, then closing.
     closing: bool,
+    faulted: bool,
+    undo: Option<Box<state::Undo>>,
     anchor: Instant,
     anchor_time: Time,
     speed_start: (Instant, Time),
@@ -356,7 +372,7 @@ impl Session {
         let now = machine.now();
         let wall = Instant::now();
         let sound = machine.audio(rate)?;
-        Ok(Self {
+        let mut session = Self {
             machine,
             motion: Motion::default(),
             next_motion: now,
@@ -373,12 +389,18 @@ impl Session {
             document: None,
             metadata: Vec::new(),
             recovery,
+            revision: 0,
             saved: None,
-            recorded: None,
+            kept: None,
+            base: None,
+            autosave_failed: false,
+            scratch: false,
             persisted: wall,
             behind: None,
-            requests: Vec::new(),
+            wants: Wants::default(),
             closing: false,
+            faulted: false,
+            undo: None,
             anchor: wall,
             anchor_time: now,
             speed_start: (wall, now),
@@ -390,7 +412,26 @@ impl Session {
             motion_sample: 0,
             activity: VecDeque::new(),
             tcp: None,
-        })
+        };
+        session.release_held();
+        Ok(session)
+    }
+    /// Release what the walker holds, since no key or peer holds it now.
+    fn release_held(&mut self) {
+        let held = self.machine.inputs();
+        let at = self.machine.now();
+        if held.buttons != Buttons::RELEASED {
+            self.inputs.push_back(TimedInput {
+                at,
+                input: Input::Buttons(Buttons::RELEASED),
+            });
+        }
+        if held.infrared {
+            self.inputs.push_back(TimedInput {
+                at,
+                input: Input::InfraredLevel(false),
+            });
+        }
     }
     fn reanchor(&mut self) {
         self.anchor = Instant::now();
@@ -494,6 +535,7 @@ impl Session {
             error: None,
             stop_on_ir,
         };
+        self.revision += 1;
         self.machine.run_until(end, &inputs, &mut sink)?;
         if let Some(error) = sink.error {
             return Err(error);
@@ -553,7 +595,11 @@ impl Session {
             error: None,
             stop_on_ir: false,
         };
+        let before = self.machine.now();
         let (_, state) = self.machine.capture(&inputs, &mut sink, &state_options())?;
+        if self.machine.now() != before {
+            self.revision += 1;
+        }
         if let Some(error) = sink.error {
             return Err(error);
         }
@@ -621,61 +667,19 @@ impl Session {
             self.activity.pop_front();
         }
     }
-    fn capture_state(&self) -> PendingSession {
-        PendingSession {
-            machine: self.machine.clone(),
-            motion: self.motion.clone(),
-            next_motion: self.next_motion,
-            reset_release: self.reset_release,
-        }
-    }
-    fn restore(&mut self, saved: PendingSession, rate: u32, linked: bool) -> Result<()> {
-        self.machine = saved.machine;
-        self.motion = saved.motion;
-        self.motion_samples.clear();
-        self.activity.clear();
-        self.next_motion = saved.next_motion;
-        self.reset_release = saved.reset_release;
-        self.paused = true;
-        if linked {
-            self.speed_percent = 100;
-        }
-        self.fast = false;
-        self.turbo_toggle = false;
-        self.inputs.clear();
-        self.keyboard = Buttons::RELEASED;
-        self.gamepads.clear();
-        // Release what the saved session held, since no key is down now.
-        let held = self.machine.inputs();
-        if held.buttons != Buttons::RELEASED {
-            self.inputs.push_back(TimedInput {
-                at: self.machine.now(),
-                input: Input::Buttons(Buttons::RELEASED),
-            });
-        }
-        if !linked && held.infrared {
-            self.inputs.push_back(TimedInput {
-                at: self.machine.now(),
-                input: Input::InfraredLevel(false),
-            });
-        }
-        self.saved = None;
-        self.reanchor();
-        self.clear_audio(rate)
-    }
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A recovery snapshot's file name, unique across runs.
+/// A recovery record's name, unique across runs.
 fn token(id: Id) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let seed = format!("{nanos}-{}-{id}", std::process::id());
-    format!("{}.hachi", &hex(&document::hash(seed.as_bytes()))[..16])
+    hex(&document::hash(seed.as_bytes()))[..16].to_owned()
 }
 
 fn retail(error: hs_retail::Error) -> anyhow::Error {
@@ -735,7 +739,6 @@ struct Worker {
     views: BTreeMap<Id, Arc<Mutex<Presentation>>>,
     sessions: BTreeMap<Id, Session>,
     links: Vec<Link>,
-    undos: BTreeMap<Id, RestorePoint>,
     jobs: files::Files,
     replies: Receiver<Reply>,
     sound: Sound,
@@ -761,7 +764,6 @@ impl Worker {
             views: BTreeMap::new(),
             sessions: BTreeMap::new(),
             links: Vec::new(),
-            undos: BTreeMap::new(),
             sound: Sound::new(),
             gamepads: gilrs::Gilrs::new().ok(),
             gamepad_press,
@@ -865,7 +867,11 @@ impl Worker {
                 self.views.insert(id, view);
                 return Ok(());
             }
-            Command::Open { source, firmware } => {
+            Command::Open {
+                source,
+                firmware,
+                scratch,
+            } => {
                 ensure!(
                     !self.sessions.contains_key(&id),
                     "Close this walker before opening another"
@@ -878,6 +884,7 @@ impl Worker {
                     id,
                     source,
                     firmware,
+                    scratch,
                 })?;
                 return Ok(());
             }
@@ -886,8 +893,10 @@ impl Worker {
                 return Ok(());
             }
             Command::ReloadFirmware(firmware) => {
-                ensure!(self.sessions.contains_key(&id), "Open firmware first");
-                self.forget_undo(id);
+                self.sessions
+                    .get_mut(&id)
+                    .context("Open firmware first")?
+                    .undo = None;
                 self.disconnect(id)?;
                 self.jobs.send(Job::ReadFirmware { id, firmware })?;
                 return Ok(());
@@ -916,12 +925,7 @@ impl Worker {
                 return Ok(());
             }
             Command::WriteFile { path, bytes } => {
-                self.jobs.send(Job::Write {
-                    id,
-                    path,
-                    bytes,
-                    kind: Written::File,
-                })?;
+                self.jobs.send(Job::Write { id, path, bytes })?;
                 return Ok(());
             }
             Command::UndoLoadState => {
@@ -933,39 +937,54 @@ impl Worker {
                 });
                 return Ok(());
             }
-            Command::SaveState(path) => return self.request(id, Request::State(path)),
+            Command::SaveState(path) => {
+                let session = self.sessions.get_mut(&id).context("Open firmware first")?;
+                session.wants.exports.push(path);
+                self.serve();
+                return Ok(());
+            }
             Command::Save(path) => {
-                let session = self.sessions.get(&id).context("Open firmware first")?;
+                let session = self.sessions.get_mut(&id).context("Open firmware first")?;
                 let path = path
                     .or_else(|| session.document.clone())
                     .context("Choose where to save this walker")?;
+                session.wants.document = Some(Save {
+                    path,
+                    guard: None,
+                    user: true,
+                });
+                session.wants.keep = true;
                 self.view(id, |view| view.save_error = None);
-                return self.request(id, Request::Document(path, true));
+                self.serve();
+                return Ok(());
             }
             Command::Close { save, keep } => {
                 self.disconnect(id)?;
                 let Some(session) = self.sessions.get_mut(&id) else {
-                    self.jobs.send(Job::Close {
-                        id,
-                        document: None,
-                        recovery: None,
-                    })?;
+                    self.closed(id);
                     return Ok(());
                 };
-                let document = match save {
-                    true => Some(
-                        session
-                            .document
-                            .clone()
-                            .context("Choose where to save this walker")?,
-                    ),
-                    false => None,
-                };
+                if save {
+                    let path = session
+                        .document
+                        .clone()
+                        .context("Choose where to save this walker")?;
+                    // A close that saves because autosave is on is an
+                    // autosave, and never replaces changes made elsewhere.
+                    let autosaving = self.autosave && !session.autosave_failed;
+                    session.wants.document = Some(Save {
+                        path,
+                        guard: session.base.filter(|_| autosaving),
+                        user: true,
+                    });
+                }
                 session.release();
-                session.paused = true;
                 session.closing = true;
+                session.reanchor();
+                session.wants.close = Some(keep);
                 self.view(id, |view| view.save_error = None);
-                return self.request(id, Request::Close { document, keep });
+                self.serve();
+                return Ok(());
             }
             Command::Release => {
                 if let Some(session) = self.sessions.get_mut(&id) {
@@ -1096,7 +1115,6 @@ impl Worker {
                         return Ok(());
                     }
                 }
-                self.forget_undo(id);
                 self.disconnect(id)?;
             }
             _ => (),
@@ -1137,15 +1155,14 @@ impl Worker {
             }
             Command::ExportEeprom(path) => {
                 let bytes = session.machine.images().eeprom.to_vec();
-                self.jobs.send(Job::Write {
-                    id,
-                    path,
-                    bytes,
-                    kind: Written::File,
-                })?;
+                self.jobs.send(Job::Write { id, path, bytes })?;
             }
-            Command::Metadata(metadata) => session.metadata = metadata,
-            Command::KeepTime => session.behind = None,
+            Command::Metadata(metadata) => {
+                if session.metadata != metadata {
+                    session.metadata = metadata;
+                    session.revision += 1;
+                }
+            }
             Command::CatchUp => {
                 let behind = session.behind.context("The clock is current")?;
                 let clock = hs_retail::walk(&session.machine)
@@ -1155,7 +1172,7 @@ impl Worker {
                 let result =
                     hs_retail::catch_up(&mut session.machine, clock, &[]).map_err(retail)?;
                 session.behind = None;
-                session.saved = None;
+                session.revision += 1;
                 self.publish();
                 self.view(id, |view| view.completed(Completion::CaughtUp(result)));
             }
@@ -1277,29 +1294,35 @@ impl Worker {
                 let files::Opened {
                     machine,
                     document,
+                    base,
+                    current,
                     recovery,
                     metadata,
                     behind,
+                    detached,
+                    scratch,
                 } = *opened;
                 let identity = hex(&machine.firmware_origin());
-                let fresh = recovery.is_none();
+                let kept = recovery.is_some();
                 let recovery = recovery.unwrap_or_else(|| self.recovery.join(token(id)));
                 match Session::new(machine, recovery, self.sound.add(id), self.sound.rate) {
                     Ok(mut session) => {
-                        session.saved =
-                            (fresh && document.is_some()).then(|| session.machine.now());
+                        session.saved = current.then_some(session.revision);
+                        session.kept = kept.then_some(session.revision);
                         session.document = document.clone();
+                        session.base = base;
                         session.metadata = metadata.clone();
                         session.behind = behind;
-                        let modified = session.saved.is_none();
+                        session.scratch = scratch;
                         self.sessions.insert(id, session);
                         self.view(id, |view| {
                             view.ready = true;
-                            view.modified = modified;
+                            view.modified = !current;
                             view.loading = false;
                             view.document = document;
                             view.metadata = metadata.into();
                             view.behind = behind;
+                            view.detached = detached;
                             view.firmware = identity;
                         });
                     }
@@ -1317,7 +1340,8 @@ impl Worker {
                     images.eeprom_status = current.eeprom_status;
                     images.sensor_nonvolatile = current.sensor_nonvolatile;
                     session.machine = Machine::new(&images)?;
-                    session.saved = None;
+                    session.revision += 1;
+                    session.undo = None;
                     session.behind = None;
                     session.release();
                     session.fast = false;
@@ -1344,70 +1368,14 @@ impl Worker {
                     Err(error) => self.view(id, |view| view.error = Some(format!("{error:#}"))),
                 }
             }
-            Reply::Written { id, path, kind } => {
-                if let Some(session) = self.sessions.get_mut(&id) {
-                    match kind {
-                        // An autosave queued before Save As finished writes
-                        // the old path: only the user's save moves the
-                        // document.
-                        Written::Document(at, notify) => {
-                            if notify {
-                                session.document = Some(path.clone());
-                            }
-                            if session.document.as_ref() == Some(&path) {
-                                session.saved = Some(at);
-                            }
-                        }
-                        Written::Recovery(at) => session.recorded = Some(at),
-                        _ => (),
-                    }
-                }
-                self.view(id, |view| match kind {
-                    Written::Document(_, notify) => {
-                        if notify {
-                            view.document = Some(path.clone());
-                        }
-                        view.save_error = None;
-                        if notify {
-                            view.completed(Completion::Saved(path));
-                        }
-                    }
-                    Written::Recovery(_) => (),
-                    Written::State => view.completed(Completion::SavedState(path)),
-                    Written::File => view.completed(Completion::Written(path)),
-                });
+            Reply::Written { id, path } => {
+                self.view(id, |view| view.completed(Completion::Written(path)));
             }
-            Reply::Failed {
-                id,
-                operation,
-                error,
-            } => {
-                if let Some(session) = self.sessions.get_mut(&id) {
-                    if operation == "Save" {
-                        session.closing = false;
-                    }
-                }
-                self.view(id, |view| {
-                    view.loading = false;
-                    match operation {
-                        "Save" => view.save_error = Some(error),
-                        "Recovery" => {
-                            view.error = Some(format!("Could not keep a recovery copy: {error}"))
-                        }
-                        _ => view.error = Some(error),
-                    }
-                });
-            }
-            Reply::Closed(id) => {
-                self.forget_undo(id);
-                self.sessions.remove(&id);
-                self.sound.remove(id);
-                self.view(id, |view| {
-                    view.ready = false;
-                    view.closed = true;
-                });
-                self.views.remove(&id);
-            }
+            Reply::Failed { id, error } => self.view(id, |view| {
+                view.loading = false;
+                view.error = Some(error);
+            }),
+            Reply::Committed(committed) => self.committed(*committed),
             Reply::Loaded { id, bytes } => {
                 let result = self.restore(id, &bytes);
                 if result.is_ok() {
@@ -1433,7 +1401,7 @@ impl Worker {
             .collect();
         for id in ids {
             let session = self.sessions.get_mut(&id).unwrap();
-            if session.paused {
+            if session.paused && !session.closing {
                 continue;
             }
             let target = session.target();
@@ -1444,6 +1412,7 @@ impl Worker {
             if end > session.machine.now() {
                 if let Err(error) = session.advance(end, Vec::new(), false) {
                     session.paused = true;
+                    session.faulted = true;
                     self.view(id, |view| view.error = Some(format!("{error:#}")));
                 }
             }
@@ -1535,7 +1504,7 @@ impl Worker {
                 }
             }
         }
-        self.serve_requests();
+        self.serve();
         for (&id, session) in &mut self.sessions {
             if let Err(error) = session.finish_audio() {
                 session.paused = true;
@@ -1545,166 +1514,206 @@ impl Worker {
             }
         }
     }
-    fn request(&mut self, id: Id, request: Request) -> Result<()> {
-        self.sessions
-            .get_mut(&id)
-            .context("Open firmware first")?
-            .requests
-            .push(request);
-        self.serve_requests();
-        Ok(())
-    }
-    /// Capture a save state for each session with files to write. A walker
+    /// Write what each session wants from a captured state. A walker
     /// finishes the instruction under way first, unless it is linked or
-    /// connected, where that would leave its peer behind; then it waits for an
-    /// instruction to end as it runs. A walker closing without a document or
-    /// snapshot to write needs no state, and one that cannot be captured
-    /// closes keeping its last snapshot, unless it has a document to save.
-    fn serve_requests(&mut self) {
+    /// connected, where that would leave its peer behind; then it waits for
+    /// an instruction to end as it runs. A busy walker runs on until it can
+    /// be captured, closing ones too. A closing walker with no document to
+    /// save closes even when it cannot be captured, keeping its last record.
+    fn serve(&mut self) {
         let linked: Vec<_> = self.links.iter().flat_map(|link| link.ids).collect();
         let mut failures = Vec::new();
-        let mut save_failures = Vec::new();
         for (&id, session) in &mut self.sessions {
-            if session.requests.is_empty() {
+            if !session.wants.any() {
                 continue;
             }
-            if let [Request::Close {
-                document: None,
-                keep: false,
-            }] = session.requests[..]
-            {
-                session.requests.clear();
-                let recovery = Recovery {
-                    path: session.recovery.clone(),
-                    snapshot: None,
-                };
-                if let Err(error) = self.jobs.send(Job::Close {
-                    id,
-                    document: None,
-                    recovery: Some(recovery),
-                }) {
-                    failures.push((id, error));
-                }
-                continue;
-            }
-            let connected = session.tcp.as_ref().is_some_and(tcp::Tcp::active);
-            let state = if connected || linked.contains(&id) {
-                match session.machine.save_state(&state_options()) {
-                    Err(hs_core::Error::Busy(_)) if !session.paused => continue,
-                    Err(hs_core::Error::Busy(_)) => Err(anyhow::anyhow!(
-                        "The walker is mid-instruction. Resume it to finish saving"
-                    )),
-                    state => state.map_err(anyhow::Error::from),
-                }
+            let keeps =
+                !session.scratch && (session.wants.keep || session.wants.close == Some(true));
+            let current = session.document.is_some() && session.saved == Some(session.revision);
+            let capture = session.wants.document.is_some()
+                || !session.wants.exports.is_empty()
+                || (keeps && !current);
+            let state = if !capture {
+                Ok(None)
+            } else if linked.contains(&id) || session.tcp.as_ref().is_some_and(tcp::Tcp::active) {
+                session
+                    .machine
+                    .save_state(&state_options())
+                    .map(Some)
+                    .map_err(anyhow::Error::from)
             } else {
-                session.snapshot()
+                session.snapshot().map(Some)
             };
-            let requests = std::mem::take(&mut session.requests);
             let state = match state {
                 Ok(state) => state,
                 Err(error) => {
-                    for request in requests {
-                        match request {
-                            Request::Close {
-                                document: None,
-                                keep,
-                            } => {
-                                let recovery = (!keep).then(|| Recovery {
-                                    path: session.recovery.clone(),
-                                    snapshot: None,
-                                });
-                                let job = Job::Close {
-                                    id,
-                                    document: None,
-                                    recovery,
-                                };
-                                if let Err(error) = self.jobs.send(job) {
-                                    failures.push((id, error));
-                                }
-                            }
-                            Request::Close { .. } | Request::Document(..) => {
-                                session.closing = false;
-                                save_failures.push((id, format!("{error:#}")));
-                            }
-                            Request::State(_) | Request::Recovery => {
-                                failures.push((id, anyhow::anyhow!("{error:#}")));
-                            }
-                        }
+                    let busy = matches!(
+                        error.downcast_ref::<hs_core::Error>(),
+                        Some(hs_core::Error::Busy(_))
+                    );
+                    if busy && !session.faulted && (!session.paused || session.closing) {
+                        continue;
                     }
-                    continue;
+                    let error = if busy {
+                        "The walker is busy. Resume it to finish saving".to_owned()
+                    } else {
+                        format!("{error:#}")
+                    };
+                    let wants = std::mem::take(&mut session.wants);
+                    if !wants.exports.is_empty() || (wants.keep && wants.close.is_none()) {
+                        failures.push((id, false, error.clone()));
+                    }
+                    if let Some(save) = wants.document {
+                        session.autosave_failed |= !save.user;
+                        session.closing = false;
+                        failures.push((id, true, error));
+                        continue;
+                    }
+                    // Nothing to save: close, keeping the last record.
+                    let Some(keep) = wants.close else {
+                        continue;
+                    };
+                    session.wants.close = Some(keep);
+                    None
                 }
             };
-            let at = session.machine.now();
-            let document = |metadata: &[u8]| document::with_metadata(&state, metadata);
-            let recovery = |keep: bool| Recovery {
-                path: session.recovery.clone(),
-                snapshot: keep.then(|| (document(&session.metadata), session.document.clone())),
+            let wants = std::mem::take(&mut session.wants);
+            let keep = match wants.close {
+                Some(false) => Keep::Remove,
+                _ if keeps && (state.is_some() || current) => Keep::Session {
+                    document: session.document.clone(),
+                    base: session.base,
+                    current,
+                },
+                _ => Keep::Leave,
             };
-            for request in requests {
-                let job = match request {
-                    Request::State(path) => Job::Write {
-                        id,
-                        path,
-                        bytes: state.clone(),
-                        kind: Written::State,
-                    },
-                    Request::Document(path, notify) => Job::Write {
-                        id,
-                        path,
-                        bytes: document(&session.metadata),
-                        kind: Written::Document(at, notify),
-                    },
-                    Request::Recovery => Job::Recover {
-                        id,
-                        at,
-                        recovery: recovery(true),
-                    },
-                    Request::Close {
-                        document: path,
-                        keep,
-                    } => Job::Close {
-                        id,
-                        document: path.map(|path| (path, document(&session.metadata))),
-                        recovery: Some(recovery(keep)),
-                    },
-                };
-                if let Err(error) = self.jobs.send(job) {
-                    failures.push((id, error));
-                }
+            let commit = files::Commit {
+                id,
+                revision: session.revision,
+                state,
+                metadata: session.metadata.clone(),
+                document: wants.document,
+                exports: wants.exports,
+                recovery: session.recovery.clone(),
+                keep,
+                close: wants.close.is_some(),
+            };
+            if wants.close.is_some() {
+                session.paused = true;
+            }
+            if let Err(error) = self.jobs.send(Job::Commit(Box::new(commit))) {
+                failures.push((id, false, format!("{error:#}")));
             }
         }
-        for (id, error) in failures {
+        for (id, saving, error) in failures {
             self.view(id, |view| {
-                view.error = Some(format!("Save state: {error:#}"))
+                if saving {
+                    view.save_error = Some(error);
+                } else {
+                    view.error = Some(format!("Save state: {error}"));
+                }
             });
         }
-        for (id, error) in save_failures {
-            self.view(id, |view| view.save_error = Some(error));
+    }
+    fn committed(&mut self, committed: files::Committed) {
+        let files::Committed {
+            id,
+            revision,
+            document,
+            exports,
+            kept,
+            close,
+            closed,
+        } = committed;
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some((path, user, Ok(digest))) = &document {
+                if *user {
+                    session.document = Some(path.clone());
+                    session.autosave_failed = false;
+                    session.scratch = false;
+                }
+                if session.document.as_ref() == Some(path) {
+                    session.saved = Some(revision);
+                    session.base = Some(*digest);
+                }
+            }
+            if let Some((_, false, Err(_))) = &document {
+                session.autosave_failed = true;
+            }
+            if let Some(Ok(())) = kept {
+                session.kept = Some(revision);
+            }
+            if close && !closed {
+                session.closing = false;
+            }
+        }
+        let modified = self
+            .sessions
+            .get(&id)
+            .map(|session| session.saved != Some(session.revision));
+        self.view(id, |view| {
+            view.modified = modified.unwrap_or(view.modified);
+            match document {
+                Some((path, user, Ok(_))) => {
+                    view.save_error = None;
+                    if user {
+                        view.document = Some(path.clone());
+                        view.completed(Completion::Saved(path));
+                    }
+                }
+                Some((_, _, Err(error))) => view.save_error = Some(error),
+                None => (),
+            }
+            for (path, result) in exports {
+                match result {
+                    Ok(()) => view.completed(Completion::SavedState(path)),
+                    Err(error) => view.error = Some(format!("Save state: {error}")),
+                }
+            }
+            match kept {
+                Some(Err(error)) if close => {
+                    view.save_error = Some(format!(
+                        "Could not keep this walker for the next launch: {error}"
+                    ))
+                }
+                Some(Err(error)) => {
+                    view.error = Some(format!("Could not keep a recovery copy: {error}"))
+                }
+                _ => (),
+            }
+        });
+        if closed {
+            self.closed(id);
         }
     }
-    /// Every half minute, write each session's recovery snapshot and, with
-    /// autosave, its document, when the walker has changed since.
+    fn closed(&mut self, id: Id) {
+        self.sessions.remove(&id);
+        self.sound.remove(id);
+        self.view(id, |view| {
+            view.ready = false;
+            view.closed = true;
+        });
+        self.views.remove(&id);
+    }
+    /// Every half minute, bring each session's recovery record and, with
+    /// autosave, its document up to date, as the next frame serves.
     fn persist(&mut self) {
         let autosave = self.autosave;
-        let mut due = false;
         for session in self.sessions.values_mut() {
             if session.closing || session.persisted.elapsed() < Duration::from_secs(30) {
                 continue;
             }
             session.persisted = Instant::now();
-            let now = Some(session.machine.now());
-            if autosave && session.saved != now {
+            if autosave && !session.autosave_failed && session.saved != Some(session.revision) {
                 if let Some(path) = session.document.clone() {
-                    session.requests.push(Request::Document(path, false));
+                    session.wants.document.get_or_insert(Save {
+                        path,
+                        guard: session.base,
+                        user: false,
+                    });
                 }
             }
-            if session.recorded != now {
-                session.requests.push(Request::Recovery);
-            }
-            due |= !session.requests.is_empty();
-        }
-        if due {
-            self.serve_requests();
+            session.wants.keep |= !session.scratch && session.kept != Some(session.revision);
         }
     }
     fn publish(&mut self) {
@@ -1729,7 +1738,7 @@ impl Worker {
                 view.pixels = Arc::new(pixels);
                 view.contrast = session.machine.display_contrast();
                 view.paused = session.paused;
-                view.can_undo = self.undos.values().any(|point| point.contains(id));
+                view.can_undo = session.undo.is_some();
                 view.walking = session.motion.walking;
                 view.cadence = session.motion.cadence;
                 view.muted = session.muted;
@@ -1738,7 +1747,7 @@ impl Worker {
                 view.speed_percent = session.speed_percent;
                 view.turbo_percent = session.turbo_percent;
                 view.turbo = session.fast;
-                view.modified = session.saved != Some(session.machine.now());
+                view.modified = session.saved != Some(session.revision);
                 view.document = session.document.clone();
                 view.behind = session.behind;
                 view.peer = self.links.iter().find(|l| l.ids.contains(&id)).map(|l| {

@@ -2,7 +2,7 @@ use crate::{
     commands::{self, Intent},
     lcd,
     menu_bar::MenuBar,
-    settings::{self, Metadata},
+    settings::{self, Metadata, Slots},
     theme, Desktop,
 };
 use gpui_kit::{
@@ -92,7 +92,7 @@ struct Pending {
     title: Option<String>,
     /// The document it opens, so another open of it comes here.
     document: Option<PathBuf>,
-    /// The recovery snapshot it reopens.
+    /// The recovery record it reopens.
     recovered: Option<PathBuf>,
 }
 
@@ -111,7 +111,10 @@ pub(crate) struct PlayerView {
     metadata: Metadata,
     /// The name of the file an untitled walker was imported from.
     title: Option<String>,
+    slot_key: Slots,
     slots: [Option<u64>; 10],
+    /// The next walker opened keeps nothing for the next launch until saved.
+    pub(crate) scratch: bool,
     walk_held: Option<bool>,
     notice: Option<(String, Instant, bool)>,
     /// A walker being opened, with its firmware and title.
@@ -249,7 +252,9 @@ impl PlayerView {
             firmware,
             metadata: Metadata::default(),
             title: None,
+            slot_key: Slots::untitled(),
             slots: [None; 10],
+            scratch: false,
             walk_held: None,
             notice: None,
             pending: None,
@@ -298,19 +303,21 @@ impl PlayerView {
                 self.player = player;
                 self.title = title;
                 self.metadata = Metadata::read(&view.metadata);
-                if firmware.is_some() {
-                    self.metadata.firmware = firmware;
-                }
-                self.firmware = self.metadata.firmware.clone();
+                let preferences = &cx.global::<Desktop>().preferences;
+                self.firmware = firmware.or_else(|| {
+                    let document = view.document.as_ref()?;
+                    preferences.document_firmware.get(document).cloned()
+                });
                 self.firmware_stamp = self.firmware.as_deref().and_then(crate::firmware::stamp);
                 self.watch_seen = None;
-                self.slots = self.metadata.slots();
+                self.slot_key = match &view.document {
+                    Some(document) => Slots::of(document),
+                    None => Slots::named(&self.metadata.id),
+                };
+                self.slots = self.slot_key.times();
                 if let Some(document) = view.document.clone() {
                     cx.global_mut::<Desktop>().preferences.remember(document);
-                    crate::save_preferences(cx);
-                }
-                if let Some(behind) = view.behind {
-                    self.offer_catch_up(behind, window, cx);
+                    self.remember_firmware(cx);
                 }
                 let mapping = cx
                     .global::<Desktop>()
@@ -325,6 +332,18 @@ impl PlayerView {
                 if self.notice.as_ref().is_some_and(|(_, _, err)| *err) {
                     self.notice = None;
                 }
+                if let Some(document) = &view.detached {
+                    self.notify(
+                        format!(
+                            "{} changed after this copy was kept, so the copy opened untitled",
+                            settings::filename(document)
+                        ),
+                        true,
+                        cx,
+                    );
+                } else if let Some(behind) = view.behind {
+                    self.offer_catch_up(behind, cx);
+                }
                 self.apply_options(window, cx);
             } else if let Some(error) = view.error {
                 player.send(Command::Close {
@@ -333,7 +352,13 @@ impl PlayerView {
                 });
                 let pending = self.pending.take().unwrap();
                 match pending.recovered {
-                    Some(path) => self.offer_salvage(path, pending.document, error, window, cx),
+                    // A link names a document that no longer opens; the
+                    // document itself is reachable from Open Recent.
+                    Some(path) if path.extension().is_some_and(|e| e == "link") => {
+                        let _ = std::fs::remove_file(&path);
+                        self.error = Some(error);
+                    }
+                    Some(path) => self.offer_salvage(path, error, window, cx),
                     None => self.error = Some(error),
                 }
             }
@@ -398,7 +423,7 @@ impl PlayerView {
                         hours => format!("Caught up {hours} hours"),
                     },
                     Completion::SavedState(path) => {
-                        self.slots = self.metadata.slots();
+                        self.slots = self.slot_key.times();
                         let name = settings::filename(path);
                         if let Some(slot) = name
                             .strip_prefix("slot-")
@@ -426,12 +451,10 @@ impl PlayerView {
                         self.firmware = Some(path.clone());
                         self.firmware_stamp = crate::firmware::stamp(path);
                         self.watch_seen = None;
-                        self.metadata.firmware = Some(path.clone());
-                        self.remember_options();
                         cx.global_mut::<Desktop>()
                             .preferences
                             .remember_firmware(path.clone());
-                        crate::save_preferences(cx);
+                        self.remember_firmware(cx);
                         format!("Reloaded {}", settings::filename(path))
                     }
                     Completion::Written(path) => format!("Saved {}", settings::filename(path)),
@@ -491,11 +514,13 @@ impl PlayerView {
             || self.status
             || self.presentation.modified != presentation.modified;
         if self.presentation.document != presentation.document {
-            if let Some(document) = &presentation.document {
-                cx.global_mut::<Desktop>()
-                    .preferences
-                    .remember(document.clone());
-                crate::save_preferences(cx);
+            if let Some(document) = presentation.document.clone() {
+                let untitled = self.presentation.document.is_none();
+                self.slot_key.follow(&document, untitled);
+                self.slots = self.slot_key.times();
+                cx.global_mut::<Desktop>().preferences.remember(document);
+                self.presentation.document = presentation.document.clone();
+                self.remember_firmware(cx);
             }
         }
         self.presentation = presentation;
@@ -616,13 +641,23 @@ impl PlayerView {
     }
 
     fn slot(&mut self, slot: u8, load: bool) {
-        if let Some(path) = self.metadata.slot_path(slot) {
-            self.player.send(if load {
-                Command::LoadState(path)
-            } else {
-                Command::SaveState(path)
-            });
+        let path = self.slot_key.path(slot);
+        self.player.send(if load {
+            Command::LoadState(path)
+        } else {
+            Command::SaveState(path)
+        });
+    }
+    /// Remember which firmware file this walker's document runs, for
+    /// reloading it next time.
+    fn remember_firmware(&self, cx: &mut App) {
+        if let (Some(document), Some(firmware)) = (&self.presentation.document, &self.firmware) {
+            cx.global_mut::<Desktop>()
+                .preferences
+                .document_firmware
+                .insert(document.clone(), firmware.clone());
         }
+        crate::save_preferences(cx);
     }
 
     pub(crate) fn install_menu(&mut self, cx: &mut App) {
@@ -731,37 +766,29 @@ impl PlayerView {
             self.choose(FileCommand::SaveAs, window, cx);
         }
     }
-    fn offer_catch_up(&mut self, behind: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// A retail walker's clock stopped while it was closed. Catching up is
+    /// the user's choice, left in the System menu.
+    fn offer_catch_up(&mut self, behind: u64, cx: &mut Context<Self>) {
         let span = match behind {
             s if s < 7200 => format!("{} minutes", s / 60),
             s if s < 172_800 => format!("{} hours", s / 3600),
             s => format!("{} days", s / 86_400),
         };
-        let receiver = window.prompt(
-            PromptLevel::Info,
-            &format!("{} was saved {span} ago", self.filename()),
-            Some("Catch up the clock as the walker would have counted that time, or keep it where it was saved. System → Catch Up Clock catches up later."),
-            &["Catch Up", "Keep Time"],
-            cx,
-        );
-        let player = self.player.clone();
-        cx.spawn_in(window, async move |_, _| {
-            player.send(match receiver.await {
-                Ok(0) => Command::CatchUp,
-                _ => Command::KeepTime,
-            });
-        })
-        .detach();
+        self.notice = Some((
+            format!("Saved {span} ago. System → Catch Up Clock brings the clock to now."),
+            Instant::now() + Duration::from_secs(8),
+            false,
+        ));
+        cx.notify();
     }
 
     /// A recovery snapshot that no longer opens, after an update say, still
-    /// holds the EEPROM: offer to start the walker from it, losing the clock
-    /// and work since the last save to EEPROM, or to set the snapshot aside.
-    /// Dismissed, it opens again at the next launch.
+    /// holds the EEPROM: offer to start an untitled walker from it, losing
+    /// the clock and work since the last save to EEPROM, or to set the
+    /// snapshot aside. Dismissed, it opens again at the next launch.
     fn offer_salvage(
         &mut self,
         path: PathBuf,
-        document: Option<PathBuf>,
         error: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -779,20 +806,11 @@ impl PlayerView {
             let answer = receiver.await.unwrap_or(2);
             let _ = cx.update(|_, cx| {
                 view.update(cx, |view, cx| match answer {
-                    0 => view.open(Source::Salvaged { path, document }, None, cx),
+                    0 => view.open(Source::Salvaged(path), None, cx),
                     1 => {
                         let aside = path.with_file_name("set-aside");
                         let moved = std::fs::create_dir_all(&aside).and_then(|()| {
-                            let name = path.file_name().unwrap_or_default();
-                            std::fs::rename(&path, aside.join(name))?;
-                            let beside = path.with_extension("document");
-                            match std::fs::rename(
-                                &beside,
-                                aside.join(beside.file_name().unwrap_or_default()),
-                            ) {
-                                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                                _ => Ok(()),
-                            }
+                            std::fs::rename(&path, aside.join(path.file_name().unwrap_or_default()))
                         });
                         if let Err(error) = moved {
                             view.error = Some(format!("Could not set the walker aside: {error}"));
@@ -995,11 +1013,12 @@ impl PlayerView {
                 cx.notify();
                 return;
             }
-            if cx
-                .global::<Desktop>()
-                .preferences
-                .default_firmware
-                .is_none()
+            if !self.scratch
+                && cx
+                    .global::<Desktop>()
+                    .preferences
+                    .default_firmware
+                    .is_none()
             {
                 if let Ok(default) = crate::firmware::Firmware::from_path(firmware.clone()) {
                     cx.global_mut::<Desktop>().preferences.default_firmware = Some(default);
@@ -1009,8 +1028,7 @@ impl PlayerView {
         }
         let (document, recovered) = match &source {
             Source::Document(path) => (Some(path.clone()), None),
-            Source::Recovered { path, document } => (document.clone(), Some(path.clone())),
-            Source::Salvaged { document, .. } => (document.clone(), None),
+            Source::Recovered(path) => (None, Some(path.clone())),
             _ => (None, None),
         };
         // A recovered snapshot holds its own work: it opens even beside its
@@ -1043,6 +1061,7 @@ impl PlayerView {
                     source,
                     firmware,
                     watch_firmware: false,
+                    scratch: false,
                 }),
             );
             return;
@@ -1058,6 +1077,7 @@ impl PlayerView {
         candidate.send(Command::Open {
             source,
             firmware: firmware.clone(),
+            scratch: std::mem::take(&mut self.scratch),
         });
         self.pending = Some(Pending {
             player: candidate,
@@ -1269,10 +1289,15 @@ impl PlayerView {
             Err(error) => self.error = Some(error.to_string()),
         }
     }
+    /// Reopen the document as last saved. An autosaved document has no
+    /// earlier save to return to.
     fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(document) = self.presentation.document.clone() else {
             return;
         };
+        if cx.global::<Desktop>().preferences.autosave {
+            return;
+        }
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Revert \"{}\" to the saved session?", self.filename()),
@@ -1293,6 +1318,7 @@ impl PlayerView {
                 candidate.send(Command::Open {
                     source: Source::Document(document.clone()),
                     firmware: None,
+                    scratch: false,
                 });
                 view.pending = Some(Pending {
                     player: candidate,

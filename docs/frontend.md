@@ -27,22 +27,24 @@ and leaves it as it was. State slots from 0.7 don't load.
 **File → Save** keeps the session as a `.hachi` document: a save state with the
 firmware and the window's options, which any save-state reader can load. With
 **Settings → General → Save sessions automatically** on (the default), a saved
-session writes itself every 30 seconds and when its window closes. Otherwise,
-closing a session with changes offers Save, Don't Save, or Cancel. Untitled sessions
-always ask.
+session writes itself every 30 seconds and when its window closes, unless the file
+changed on disk since; then it stops and asks, and **Save** replaces the file.
+Otherwise, closing a session with changes offers Save, Don't Save, or Cancel, and
+**File → Revert to Saved…** returns to the last save. Untitled sessions always ask.
 
-hachistep keeps a recovery copy of every open session in its data folder every 30
-seconds, apart from your documents. Quitting keeps them all, and the next launch
-reopens each window where it stopped, saved or not; after a crash, it reopens them
-from their last copies. A reopened session's clock resumes where it was saved. When
-that was more than a minute ago, hachistep offers to catch the clock up as the
-retail firmware would have counted the time; **System → Catch Up Clock** does so
-later. Loading a slot or fast-forwarding never makes the clock owe time.
-A session or slot from a state without some of hachistep's timing detail
-([compatible continuation](save-state.md#compatibility)) says so when it loads. A
-recovery copy that no longer opens, after an update say, offers to start the walker
-from its EEPROM, losing the clock and today's progress, or to set the copy aside in
-the recovery folder.
+Every 30 seconds hachistep notes each open session in its data folder: the
+document's name when the document holds the walker, otherwise a copy of the walker.
+Quitting keeps them all, and the next launch reopens each window where it stopped,
+saved or not; after a crash, it reopens them as last noted. A copy whose document
+changed since opens untitled, leaving the document alone. A walker started with
+`--firmware` is noted only once saved. A copy that no longer opens, after an update
+say, offers to start the walker from its EEPROM, losing the clock and today's
+progress, or to set the copy aside in the recovery folder.
+
+A reopened session's clock resumes where it stopped. When a retail walker stopped
+more than a minute ago, **System → Catch Up Clock** brings the clock to now, as the
+firmware would have counted the time. Opening a save state or loading a slot never
+makes the clock owe time.
 
 **File → Reload Firmware** (`Cmd/Ctrl+R`) reads the firmware file again and cold-boots
 the walker with its current EEPROM, M95512 status and sensor calibration. **File →
@@ -50,17 +52,20 @@ Change Firmware…** loads different firmware the same way. **File → Auto-Relo
 Firmware** or `--watch-firmware` reloads whenever the file changes.
 `hachistep --firmware FILE [--eeprom FILE]` starts a walker from those files.
 
-State slots 1–10 belong to a session and live in hachistep's data folder; copies of
-a `.hachi` share them. A slot saves at once, finishing the instruction under way; a
-linked or connected walker waits for an instruction to end. Loading a state pauses emulation and
-can be undone, and refuses a state from other firmware than the walker runs.
+State slots 1–10 belong to a session's document and live in hachistep's data
+folder; an untitled session's slots move to its document when first saved. A slot
+saves at once, finishing the instruction under way; a linked or connected walker
+waits for an instruction to end. Loading a state unlinks the walker and pauses it,
+and refuses a state from other firmware than the walker runs. Undoing the load
+returns this walker alone.
 
 The **System** menu controls playback, mute, walking, and save states (**Quick Save**,
 **Quick Load**, and the **Save States** submenu). F1–F10 load slots; Shift+F1 through
 Shift+F10 save them. **Settings → Hotkeys** changes emulator shortcuts and held controls.
 
 Palette, status bar, speed, fast-forward rate, walking pace, mute and the quick slot
-are kept in the session. **Settings → General** sets playback defaults for new windows. Hold W to walk,
+are kept in the session. The firmware file a document last ran is remembered on this
+computer, for **Reload Firmware**. **Settings → General** sets playback defaults for new windows. Hold W to walk,
 or enable **System → Walk**. hachistep checks for updates once a day and offers
 **Restart to Update** when one is ready. Turn this off in **Settings → General**.
 

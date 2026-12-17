@@ -2,7 +2,7 @@
 //! save state with the desktop's metadata in a private `desk` chunk, which
 //! other readers skip. Imported EEPROM images are read, never written.
 use anyhow::{ensure, Context, Result};
-use hs_core::{Images, Machine};
+use hs_core::{Images, Machine, StateFile, StateWriter};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -11,7 +11,8 @@ use std::{
 };
 
 const IMAGE_LIMIT: u64 = 16 * 1024 * 1024;
-const METADATA: &[u8; 4] = b"desk";
+/// The desktop's chunk in a session document.
+pub(crate) const METADATA: &[u8; 4] = b"desk";
 
 pub(crate) fn hash(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
@@ -39,37 +40,30 @@ pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// A save state with `metadata` added before its checksum.
-pub(crate) fn with_metadata(state: &[u8], metadata: &[u8]) -> Vec<u8> {
-    let body = state.len() - 40;
-    let mut out = Vec::with_capacity(state.len() + metadata.len() + 8);
-    out.extend_from_slice(&state[..body]);
-    if !metadata.is_empty() {
-        out.extend_from_slice(METADATA);
-        out.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
-        out.extend_from_slice(metadata);
+/// `state` with `chunks` in place of any it holds with those tags; an empty
+/// payload removes its tag.
+pub(crate) fn compose(state: &[u8], chunks: &[([u8; 4], &[u8])]) -> Result<Vec<u8>> {
+    let file = StateFile::parse(state)?;
+    let mut out = StateWriter::new();
+    for (tag, payload) in file.chunks() {
+        if !chunks.iter().any(|(t, _)| t == tag) {
+            out.chunk(*tag, payload);
+        }
     }
-    let sum = hash(&out);
-    out.extend_from_slice(b"SUM ");
-    out.extend_from_slice(&32u32.to_le_bytes());
-    out.extend_from_slice(&sum);
-    out
+    for (tag, payload) in chunks {
+        if !payload.is_empty() {
+            out.chunk(*tag, payload);
+        }
+    }
+    Ok(out.finish())
 }
 
-/// The desktop's metadata in a save state, empty when it has none.
-pub fn metadata(state: &[u8]) -> Vec<u8> {
-    let mut rest = state.get(12..).unwrap_or_default();
-    while rest.len() >= 8 {
-        let size = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
-        let Some(payload) = rest.get(8..8 + size) else {
-            break;
-        };
-        if &rest[..4] == METADATA {
-            return payload.to_vec();
-        }
-        rest = &rest[8 + size..];
-    }
-    Vec::new()
+/// A chunk of a save state, empty when it has none.
+pub(crate) fn chunk(state: &[u8], tag: &[u8; 4]) -> Vec<u8> {
+    StateFile::parse(state)
+        .ok()
+        .and_then(|file| file.get(tag).map(<[u8]>::to_vec))
+        .unwrap_or_default()
 }
 
 /// A walker from firmware and an EEPROM image. hachistep 0.7 and earlier kept

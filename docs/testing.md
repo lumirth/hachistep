@@ -21,9 +21,11 @@ cargo test --manifest-path desktop/Cargo.toml --workspace --locked
 They run small H8/300H programs through `hs-runtime`, the session layer the desktop
 uses: an imported EEPROM left untouched while the session document carries the
 work through a firmware rebuild, an earlier version's `.hachistep` file applied on
-import, every session kept at quit and reopened without firmware, a failed save
-leaving the walker open, a faulted walker still closing, and slots with undo
-refusing other firmware.
+import, every session kept at quit and reopened without firmware, a current
+document kept as a link, a document changed elsewhere never overwritten by a kept
+copy or autosave, a quick-look launch keeping nothing, nothing held after opening,
+a failed save leaving the walker open, a faulted walker still closing, and slots
+with undo that leaves a linked peer alone and refuses other firmware.
 Check windows, menus, audio output, and melonDS links by hand on each platform.
 
 ## Check hardware behavior

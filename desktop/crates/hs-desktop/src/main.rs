@@ -107,6 +107,8 @@ enum Launch {
         source: hs_runtime::Source,
         firmware: Option<PathBuf>,
         watch_firmware: bool,
+        /// Keep nothing for the next launch until it is saved.
+        scratch: bool,
     },
 }
 
@@ -115,13 +117,19 @@ fn new_window(cx: &mut App, launch: Option<Launch>) {
 }
 
 fn create_window(cx: &mut App, launch: Option<Launch>) {
-    let (firmware, open, watch_firmware) = match launch {
-        Some(Launch::Firmware(firmware)) => (Some(firmware), None, false),
+    let (firmware, open, watch_firmware, scratch) = match launch {
+        Some(Launch::Firmware(firmware)) => (Some(firmware), None, false, false),
         Some(Launch::Open {
             source,
             firmware,
             watch_firmware,
-        }) => (firmware.clone(), Some((source, firmware)), watch_firmware),
+            scratch,
+        }) => (
+            firmware.clone(),
+            Some((source, firmware)),
+            watch_firmware,
+            scratch,
+        ),
         None => (
             cx.global::<Desktop>()
                 .preferences
@@ -129,6 +137,7 @@ fn create_window(cx: &mut App, launch: Option<Launch>) {
                 .as_ref()
                 .and_then(firmware::Firmware::path),
             None,
+            false,
             false,
         ),
     };
@@ -227,7 +236,10 @@ fn create_window(cx: &mut App, launch: Option<Launch>) {
                 view.update(cx, |view, _| view.set_auto_reload(true));
             }
             if let Some((source, firmware)) = open {
-                view.update(cx, |view, cx| view.open(source, firmware, cx));
+                view.update(cx, |view, cx| {
+                    view.scratch = scratch;
+                    view.open(source, firmware, cx)
+                });
             }
         }
         Err(error) => eprintln!("Could not open player: {error:#}"),
@@ -278,13 +290,14 @@ fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
 fn restore_workspace(cx: &mut App) -> bool {
     let recovered = hs_runtime::recovered(&settings::data_dir().join("recovery"));
     let any = !recovered.is_empty();
-    for (path, document) in recovered {
+    for path in recovered {
         create_window(
             cx,
             Some(Launch::Open {
-                source: hs_runtime::Source::Recovered { path, document },
+                source: hs_runtime::Source::Recovered(path),
                 firmware: None,
                 watch_firmware: false,
+                scratch: false,
             }),
         );
     }
@@ -423,6 +436,7 @@ fn main() {
             source: eeprom.map_or(hs_runtime::Source::Blank, hs_runtime::Source::Eeprom),
             firmware: Some(firmware),
             watch_firmware,
+            scratch: true,
         }),
         (None, None) if watch_firmware => {
             eprintln!("Pass --firmware FILE with --watch-firmware.");

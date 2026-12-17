@@ -32,9 +32,8 @@ pub(crate) struct WalkerPreferences {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Metadata {
-    /// Names the session's state slots; copies of a document share them.
+    /// Names an untitled session's state slots.
     pub id: String,
-    pub firmware: Option<PathBuf>,
     pub slot: u8,
     #[serde(flatten)]
     pub options: WalkerPreferences,
@@ -44,14 +43,7 @@ impl Metadata {
     pub fn read(bytes: &[u8]) -> Self {
         let mut metadata: Self = serde_json::from_slice(bytes).unwrap_or_default();
         if metadata.id.is_empty() {
-            use std::hash::{BuildHasher, Hasher};
-            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-            hasher.write_u128(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos()),
-            );
-            metadata.id = format!("{:016x}", hasher.finish());
+            metadata.id = Slots::untitled().0;
         }
         metadata.slot = metadata.slot.clamp(1, 10);
         metadata
@@ -59,24 +51,42 @@ impl Metadata {
     pub fn bytes(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_default()
     }
-    /// The file of state slot `slot`, in the app's data folder.
-    pub fn slot_path(&self, slot: u8) -> Option<PathBuf> {
-        let id: String = self
-            .id
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect();
-        (!id.is_empty()).then(|| {
-            data_dir()
-                .join("slots")
-                .join(id)
-                .join(format!("slot-{slot}.pwstate"))
-        })
+}
+
+/// A session's state slots, in the app's data folder under a key: a hash of
+/// its document's path, or its metadata's id while it is untitled.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Slots(String);
+
+impl Slots {
+    pub fn untitled() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        Self(format!("{:016x}", hasher.finish()))
+    }
+    pub fn named(id: &str) -> Self {
+        Self(id.chars().filter(char::is_ascii_alphanumeric).collect())
+    }
+    pub fn of(document: &Path) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(document.as_os_str().as_encoded_bytes());
+        Self(digest[..8].iter().map(|b| format!("{b:02x}")).collect())
+    }
+    fn folder(&self) -> PathBuf {
+        data_dir().join("slots").join(&self.0)
+    }
+    pub fn path(&self, slot: u8) -> PathBuf {
+        self.folder().join(format!("slot-{slot}.pwstate"))
     }
     /// When each slot was saved, in seconds since 1970.
-    pub fn slots(&self) -> [Option<u64>; 10] {
+    pub fn times(&self) -> [Option<u64>; 10] {
         std::array::from_fn(|index| {
-            let metadata = fs::metadata(self.slot_path(index as u8 + 1)?).ok()?;
+            let metadata = fs::metadata(self.path(index as u8 + 1)).ok()?;
             metadata.is_file().then(|| {
                 metadata
                     .modified()
@@ -85,6 +95,14 @@ impl Metadata {
                     .map_or(0, |age| age.as_secs())
             })
         })
+    }
+    /// Move to `document`'s slots, taking an untitled session's along.
+    pub fn follow(&mut self, document: &Path, untitled: bool) {
+        let next = Self::of(document);
+        if untitled && next != *self && !next.folder().exists() {
+            let _ = fs::rename(self.folder(), next.folder());
+        }
+        *self = next;
     }
 }
 
@@ -122,6 +140,9 @@ pub(crate) struct Preferences {
     pub autosave: bool,
     pub recent_documents: Vec<PathBuf>,
     pub recent_firmware: Vec<PathBuf>,
+    /// The firmware file each recent document was last run with, for
+    /// reloading it.
+    pub document_firmware: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Default for Preferences {
@@ -151,6 +172,7 @@ impl Default for Preferences {
             autosave: true,
             recent_documents: Vec::new(),
             recent_firmware: Vec::new(),
+            document_firmware: BTreeMap::new(),
         }
     }
 }
@@ -497,6 +519,9 @@ impl Preferences {
             .retain(|existing| existing != &document);
         self.recent_documents.insert(0, document);
         self.recent_documents.truncate(12);
+        let recent = &self.recent_documents;
+        self.document_firmware
+            .retain(|document, _| recent.contains(document));
     }
     pub fn remember_firmware(&mut self, path: PathBuf) {
         self.recent_firmware.retain(|existing| existing != &path);
