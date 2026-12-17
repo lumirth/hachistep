@@ -15,7 +15,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use hs_runtime::{Buttons, Command, Player, Presentation, Source};
+use hs_runtime::{Buttons, Command, Export, Player, Presentation, Source};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -79,7 +79,10 @@ pub(crate) fn kind(path: &std::path::Path) -> Result<FileKind, String> {
 /// The name an imported walker goes by until it is saved.
 fn title(source: &Source) -> Option<String> {
     match source {
-        Source::Eeprom(path) | Source::State(path) => path
+        Source::Eeprom(path)
+        | Source::State(path)
+        | Source::Forced(path)
+        | Source::Restarted(path) => path
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned()),
         _ => None,
@@ -88,6 +91,7 @@ fn title(source: &Source) -> Option<String> {
 
 struct Pending {
     player: Player,
+    source: Source,
     firmware: Option<PathBuf>,
     title: Option<String>,
     /// The document it opens, so another open of it comes here.
@@ -106,8 +110,8 @@ pub(crate) struct PlayerView {
     watch_seen: Option<(std::time::SystemTime, u64, Instant)>,
     last_watch_check: Instant,
     wake_hold: bool,
-    /// A walker to open once firmware is chosen: blank, or from an EEPROM.
-    after_firmware: Option<Option<PathBuf>>,
+    /// A walker to open once firmware is chosen.
+    after_firmware: Option<Source>,
     metadata: Metadata,
     /// The name of the file an untitled walker was imported from.
     title: Option<String>,
@@ -292,6 +296,7 @@ impl PlayerView {
             {
                 let Pending {
                     player,
+                    source,
                     firmware,
                     title,
                     ..
@@ -303,8 +308,16 @@ impl PlayerView {
                 self.player = player;
                 self.title = title;
                 self.metadata = Metadata::read(&view.metadata);
+                // A copy of another walker gets slots of its own.
+                if matches!(
+                    source,
+                    Source::State(_) | Source::Forced(_) | Source::Restarted(_)
+                ) {
+                    self.metadata.renew_id();
+                    self.remember_options();
+                }
                 let preferences = &cx.global::<Desktop>().preferences;
-                self.firmware = firmware.or_else(|| {
+                self.firmware = firmware.or_else(|| view.firmware.clone()).or_else(|| {
                     let document = view.document.as_ref()?;
                     preferences.document_firmware.get(document).cloned()
                 });
@@ -346,6 +359,13 @@ impl PlayerView {
                 }
                 self.apply_options(window, cx);
                 cx.notify();
+            } else if view.needs_firmware {
+                player.send(Command::Close {
+                    save: false,
+                    keep: false,
+                });
+                let pending = self.pending.take().unwrap();
+                self.ask_for_firmware(pending.source, window, cx);
             } else if let Some(error) = view.error {
                 player.send(Command::Close {
                     save: false,
@@ -628,7 +648,11 @@ impl PlayerView {
         self.player.send(if load {
             Command::LoadState(path)
         } else {
-            Command::SaveState(path)
+            Command::Export(Export {
+                path,
+                flash: true,
+                metadata: None,
+            })
         });
     }
     /// Remember which firmware file this walker's document runs, for
@@ -954,29 +978,117 @@ impl PlayerView {
         })
         .detach();
     }
+    /// The firmware a new walker starts from: this window's, or the
+    /// default, if the file is still there.
     fn default_firmware(&self, cx: &App) -> Option<PathBuf> {
-        self.firmware.clone().or_else(|| {
-            cx.global::<Desktop>()
-                .preferences
-                .default_firmware
-                .as_ref()
-                .and_then(crate::firmware::Firmware::path)
+        self.firmware
+            .clone()
+            .or_else(|| {
+                cx.global::<Desktop>()
+                    .preferences
+                    .default_firmware
+                    .as_ref()
+                    .and_then(crate::firmware::Firmware::path)
+            })
+            .filter(|path| crate::firmware::validate(path).is_ok())
+    }
+    /// Firmware files to open with, `preferred` first, then this window's,
+    /// the default and recent ones: a state without its flash takes the one
+    /// it names.
+    fn known_firmware(&self, preferred: Option<PathBuf>, cx: &App) -> Vec<PathBuf> {
+        let preferences = &cx.global::<Desktop>().preferences;
+        let mut known: Vec<PathBuf> = Vec::new();
+        let default = preferences
+            .default_firmware
+            .as_ref()
+            .and_then(crate::firmware::Firmware::path);
+        for path in preferred
+            .into_iter()
+            .chain(self.firmware.clone())
+            .chain(default)
+            .chain(preferences.recent_firmware.iter().cloned())
+        {
+            if !known.contains(&path) && crate::firmware::validate(&path).is_ok() {
+                known.push(path);
+            }
+        }
+        known
+    }
+    /// Ask for firmware to open `source` with: any at all, or, for a file
+    /// that names firmware none of the known files match, the firmware it
+    /// names, with the choice to start from its EEPROM or load it anyway.
+    fn ask_for_firmware(&mut self, source: Source, window: &mut Window, cx: &mut Context<Self>) {
+        let file = match &source {
+            Source::State(path) | Source::Document(path) | Source::Salvaged(path) => {
+                Some(path.clone())
+            }
+            Source::Recovered(path) if path.extension().is_some_and(|e| e == "link") => {
+                std::fs::read_to_string(path).ok().map(PathBuf::from)
+            }
+            Source::Recovered(path) => Some(path.clone()),
+            _ => None,
+        };
+        let mismatch = file.filter(|_| self.default_firmware(cx).is_some());
+        let receiver = match &mismatch {
+            Some(_) => window.prompt(
+                PromptLevel::Warning,
+                "This file was saved with different firmware",
+                Some(
+                    "Choose the firmware it was saved with. Otherwise, start from its EEPROM, \
+                     which loses the clock, today's steps and progress since its last save, or \
+                     load it anyway, which may crash.",
+                ),
+                &[
+                    "Choose Firmware…",
+                    "Start From EEPROM",
+                    "Load Anyway",
+                    "Cancel",
+                ],
+                cx,
+            ),
+            None => {
+                let missing = cx
+                    .global::<Desktop>()
+                    .preferences
+                    .default_firmware
+                    .as_ref()
+                    .filter(|_| self.firmware.is_none())
+                    .map(crate::firmware::Firmware::name)
+                    .map(|name| format!("{name} is no longer where it was."));
+                window.prompt(
+                    PromptLevel::Info,
+                    "hachistep needs firmware from a Pokéwalker",
+                    missing.as_deref(),
+                    &["Choose Firmware…", "Cancel"],
+                    cx,
+                )
+            }
+        };
+        let cancel = if mismatch.is_some() { 3 } else { 1 };
+        cx.spawn_in(window, async move |view, cx| {
+            let answer = receiver.await.unwrap_or(cancel);
+            let _ = cx.update(|window, cx| {
+                view.update(cx, |view, cx| match (answer, mismatch) {
+                    (0, _) => {
+                        view.after_firmware = Some(source);
+                        view.choose(FileCommand::Firmware, window, cx);
+                    }
+                    (1, Some(file)) => view.open(Source::Restarted(file), None, cx),
+                    (2, Some(file)) => view.open(Source::Forced(file), None, cx),
+                    _ => (),
+                })
+            });
         })
+        .detach();
     }
     /// Open a session document, save state, EEPROM image or firmware.
     pub(crate) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         match kind(&path) {
             Ok(FileKind::Document) => self.open(Source::Document(path), None, cx),
-            Ok(FileKind::State) => {
-                let firmware = self.default_firmware(cx);
-                self.open(Source::State(path), firmware, cx)
-            }
+            Ok(FileKind::State) => self.open(Source::State(path), None, cx),
             Ok(FileKind::Eeprom) => match self.default_firmware(cx) {
                 Some(firmware) => self.open(Source::Eeprom(path), Some(firmware), cx),
-                None => {
-                    self.after_firmware = Some(Some(path));
-                    self.choose(FileCommand::Firmware, window, cx);
-                }
+                None => self.ask_for_firmware(Source::Eeprom(path), window, cx),
             },
             Ok(FileKind::Firmware) => self.selected(FileCommand::Firmware, path, window, cx),
             Err(error) => {
@@ -1055,17 +1167,32 @@ impl PlayerView {
                 keep: false,
             });
         }
+        let scratch = std::mem::take(&mut self.scratch);
+        self.start_open(source, firmware, document, recovered, scratch, cx);
+    }
+
+    /// Open `source` in a new player that replaces this one once it is
+    /// ready.
+    fn start_open(
+        &mut self,
+        source: Source,
+        firmware: Option<PathBuf>,
+        document: Option<PathBuf>,
+        recovered: Option<PathBuf>,
+        scratch: bool,
+        cx: &mut Context<Self>,
+    ) {
         let candidate = cx.global::<Desktop>().runtime.player();
-        let name = title(&source);
         candidate.send(Command::Open {
-            source,
-            firmware: firmware.clone(),
-            scratch: std::mem::take(&mut self.scratch),
+            source: source.clone(),
+            firmware: self.known_firmware(firmware.clone(), cx),
+            scratch,
         });
         self.pending = Some(Pending {
             player: candidate,
+            title: title(&source),
+            source,
             firmware,
-            title: name,
             document,
             recovered,
         });
@@ -1145,10 +1272,7 @@ impl PlayerView {
             Intent::Revert => self.revert(window, cx),
             Intent::NewWalker => match self.default_firmware(cx) {
                 Some(firmware) => self.open(Source::Blank, Some(firmware), cx),
-                None => {
-                    self.after_firmware = Some(None);
-                    self.choose(FileCommand::Firmware, window, cx);
-                }
+                None => self.ask_for_firmware(Source::Blank, window, cx),
             },
             Intent::Save => self.save(window, cx),
             Intent::SaveAs => self.choose(FileCommand::SaveAs, window, cx),
@@ -1297,21 +1421,8 @@ impl PlayerView {
                 if !view.presentation.paused {
                     view.player.send(Command::Pause);
                 }
-                let candidate = cx.global::<Desktop>().runtime.player();
-                candidate.send(Command::Open {
-                    source: Source::Document(document.clone()),
-                    firmware: None,
-                    scratch: false,
-                });
-                view.pending = Some(Pending {
-                    player: candidate,
-                    firmware: None,
-                    title: None,
-                    document: Some(document),
-                    recovered: None,
-                });
-                view.error = None;
-                cx.notify();
+                let source = Source::Document(document.clone());
+                view.start_open(source, None, Some(document), None, false, cx);
             });
         })
         .detach();
@@ -1472,22 +1583,24 @@ impl PlayerView {
                     }
                 }
                 crate::save_preferences(cx);
-                if self.presentation.ready {
-                    crate::new_window(cx, Some(crate::Launch::Firmware(path)));
-                } else {
+                if !self.presentation.ready {
                     self.firmware = Some(path.clone());
                     self.firmware_stamp = crate::firmware::stamp(&path);
-                    match self.after_firmware.take() {
-                        Some(None) => self.open(Source::Blank, Some(path), cx),
-                        Some(Some(eeprom)) => self.open(Source::Eeprom(eeprom), Some(path), cx),
-                        None => (),
-                    }
+                }
+                if let Some(source) = self.after_firmware.take() {
+                    self.open(source, Some(path), cx);
+                } else if self.presentation.ready {
+                    crate::new_window(cx, Some(crate::Launch::Firmware(path)));
                 }
             }
             FileCommand::Open => self.open_file(path, _window, cx),
             FileCommand::SaveAs => self.player.send(Command::Save(Some(path))),
             FileCommand::ExportEeprom => self.player.send(Command::ExportEeprom(path)),
-            FileCommand::SaveState => self.player.send(Command::SaveState(path)),
+            FileCommand::SaveState => self.player.send(Command::Export(Export {
+                path,
+                flash: true,
+                metadata: None,
+            })),
             FileCommand::LoadState => self.player.send(Command::LoadState(path)),
             FileCommand::Screenshot => match lcd::screenshot(
                 &self.presentation.pixels,

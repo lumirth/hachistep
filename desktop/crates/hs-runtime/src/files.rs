@@ -8,6 +8,7 @@ use std::{
 };
 
 /// Where a walker comes from.
+#[derive(Clone)]
 pub enum Source {
     /// A new walker with a blank EEPROM.
     Blank,
@@ -23,7 +24,26 @@ pub enum Source {
     /// A recovery snapshot that cannot be loaded, started untitled from
     /// power-on with its EEPROM and sensor calibration.
     Salvaged(PathBuf),
+    /// A document or save state loaded untitled onto the first firmware
+    /// although it names other firmware: the user's choice, which may crash.
+    Forced(PathBuf),
+    /// A document's or save state's EEPROM and sensor calibration, started
+    /// untitled from power-on with the first firmware.
+    Restarted(PathBuf),
 }
+
+/// Opening needs firmware none of the given files match: the firmware a
+/// state without its flash names, or any firmware at all.
+#[derive(Debug)]
+pub(crate) struct NeedsFirmware;
+
+impl std::fmt::Display for NeedsFirmware {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This file needs the firmware it was saved with")
+    }
+}
+
+impl std::error::Error for NeedsFirmware {}
 
 const SNAPSHOT: &str = "hachi";
 const LINK: &str = "link";
@@ -71,14 +91,28 @@ pub(crate) enum Keep {
     Remove,
 }
 
+/// A copy of the walker written elsewhere: a save state, or with
+/// `metadata` a document.
+pub struct Export {
+    pub path: PathBuf,
+    /// Include the firmware. Without it, the copy fails once the firmware
+    /// has rewritten its own flash.
+    pub flash: bool,
+    pub metadata: Option<Vec<u8>>,
+}
+
 /// Every file one captured state goes to, in one job.
 pub(crate) struct Commit {
     pub id: Id,
     pub revision: u64,
     pub state: Option<Vec<u8>>,
+    /// The same state without the flash, when a file leaves it out.
+    pub bare: Option<Result<Vec<u8>, String>>,
     pub metadata: Vec<u8>,
     pub document: Option<Save>,
-    pub exports: Vec<PathBuf>,
+    /// The document leaves out the firmware, as it did when opened.
+    pub document_bare: bool,
+    pub exports: Vec<Export>,
     /// The recovery record's path, without extension.
     pub recovery: PathBuf,
     pub keep: Keep,
@@ -100,7 +134,7 @@ pub(crate) enum Job {
     Open {
         id: Id,
         source: Source,
-        firmware: Option<PathBuf>,
+        firmware: Vec<PathBuf>,
         scratch: bool,
     },
     ReadFirmware {
@@ -121,11 +155,15 @@ pub(crate) enum Job {
 
 pub(crate) struct Opened {
     pub machine: Machine,
+    /// The firmware file the walker started from, when it read one.
+    pub firmware: Option<PathBuf>,
     pub document: Option<PathBuf>,
     /// The document's digest as this session knows it.
     pub base: Option<[u8; 32]>,
     /// The document holds this walker.
     pub current: bool,
+    /// The document left out the firmware, so its saves do too.
+    pub document_bare: bool,
     /// The recovery record this session continues, without extension.
     pub recovery: Option<PathBuf>,
     pub metadata: Vec<u8>,
@@ -156,6 +194,7 @@ pub(crate) enum Reply {
         id: Id,
         error: String,
     },
+    NeedsFirmware(Id),
     Committed(Box<Committed>),
 }
 
@@ -178,13 +217,26 @@ fn firmware(path: &Path) -> Result<Vec<u8>> {
     Ok(firmware)
 }
 
-fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
-    let firmware = || firmware(firmware_path.as_deref().context("Open firmware first")?);
-    let fresh = |machine| Opened {
+/// The first of `candidates` that holds `sha256`.
+fn matching(candidates: &[PathBuf], sha256: [u8; 32]) -> Option<(PathBuf, Vec<u8>)> {
+    candidates.iter().find_map(|path| {
+        let bytes = firmware(path).ok()?;
+        (document::hash(&bytes) == sha256).then(|| (path.clone(), bytes))
+    })
+}
+
+fn open(source: Source, candidates: Vec<PathBuf>) -> Result<Opened> {
+    let first = || -> Result<(PathBuf, Vec<u8>)> {
+        let path = candidates.first().ok_or(NeedsFirmware)?;
+        Ok((path.clone(), firmware(path)?))
+    };
+    let fresh = |machine, firmware| Opened {
         machine,
+        firmware,
         document: None,
         base: None,
         current: false,
+        document_bare: false,
         recovery: None,
         metadata: Vec::new(),
         behind: None,
@@ -193,10 +245,26 @@ fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
     };
     let (path, document, recovery) = match source {
         Source::Blank => {
-            let images = hs_core::Images::new(&firmware()?, &[0xff; 65_536])?;
-            return Ok(fresh(Machine::new(&images)?));
+            let (path, firmware) = first()?;
+            let images = hs_core::Images::new(&firmware, &[0xff; 65_536])?;
+            return Ok(fresh(Machine::new(&images)?, Some(path)));
         }
-        Source::Eeprom(path) => return Ok(fresh(document::import_eeprom(&firmware()?, &path)?)),
+        Source::Eeprom(eeprom) => {
+            let (path, firmware) = first()?;
+            let machine = document::import_eeprom(&firmware, &eeprom)?;
+            return Ok(fresh(machine, Some(path)));
+        }
+        Source::Forced(ref state) | Source::Restarted(ref state) => {
+            let (path, firmware) = first()?;
+            let bytes = document::read(state)?;
+            let machine = match source {
+                Source::Forced(_) => Machine::from_save_state_onto(&bytes, &firmware)?,
+                _ => Machine::new(&hs_core::Images::recover_onto(&bytes, &firmware)?)?,
+            };
+            let mut opened = fresh(machine, Some(path));
+            opened.metadata = document::chunk(&bytes, document::METADATA);
+            return Ok(opened);
+        }
         Source::State(path) => (path, None, None),
         Source::Document(path) => (path.clone(), Some(path), None),
         Source::Recovered(path) if path.extension().is_some_and(|e| e == LINK) => {
@@ -210,13 +278,19 @@ fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
         Source::Recovered(path) => (path.clone(), None, Some(path.with_extension(""))),
         Source::Salvaged(path) => {
             let bytes = document::read(&path)?;
-            let images = match hs_core::Images::recover(&bytes, None) {
+            let (images, firmware) = match hs_core::Images::recover(&bytes, None) {
                 Err(hs_core::Error::BadInput(_)) => {
-                    hs_core::Images::recover(&bytes, Some(&firmware()?))?
+                    let info = SaveStateInfo::inspect(&bytes)?;
+                    let (path, firmware) =
+                        matching(&candidates, info.firmware_sha256).ok_or(NeedsFirmware)?;
+                    (
+                        hs_core::Images::recover(&bytes, Some(&firmware))?,
+                        Some(path),
+                    )
                 }
-                images => images?,
+                images => (images?, None),
             };
-            let mut opened = fresh(Machine::new(&images)?);
+            let mut opened = fresh(Machine::new(&images)?, firmware);
             opened.metadata = document::chunk(&bytes, document::METADATA);
             opened.recovery = Some(path.with_extension(""));
             return Ok(opened);
@@ -225,11 +299,18 @@ fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
     let bytes = document::read(&path)?;
     let info = SaveStateInfo::inspect(&bytes)?;
     // A firmware file is needed only by a state without its flash.
-    let firmware = if info.flash { None } else { Some(firmware()?) };
-    let mut opened = fresh(Machine::from_save_state(&bytes, firmware.as_deref())?);
+    let (firmware_path, firmware) = if info.flash {
+        (None, None)
+    } else {
+        let (path, bytes) = matching(&candidates, info.firmware_sha256).ok_or(NeedsFirmware)?;
+        (Some(path), Some(bytes))
+    };
+    let machine = Machine::from_save_state(&bytes, firmware.as_deref())?;
+    let mut opened = fresh(machine, firmware_path);
     opened.metadata = document::chunk(&bytes, document::METADATA);
     opened.recovery = recovery;
     opened.current = document.is_some();
+    opened.document_bare = document.is_some() && !info.flash;
     opened.base = document.is_some().then(|| document::hash(&bytes));
     opened.document = document;
     if let Some((base, document)) = document::chunk(&bytes, FROM).split_at_checked(32) {
@@ -245,7 +326,7 @@ fn open(source: Source, firmware_path: Option<PathBuf>) -> Result<Opened> {
     // Only retail firmware has a clock to catch up, and only a session
     // resumes: a save state or slot is a moment, not a walker left running.
     let resumes = opened.document.is_some() || opened.recovery.is_some();
-    if resumes && opened.machine.firmware_origin() == hs_retail::FIRMWARE_SHA256 {
+    if resumes && crate::runs_retail(&opened.machine) {
         opened.behind = info.wall.and_then(|wall| {
             let seconds = (chrono::Utc::now().timestamp_millis() - wall.unix_millis) / 1000;
             u64::try_from(seconds).ok().filter(|&s| s >= 60)
@@ -263,8 +344,12 @@ fn remove(path: &Path) -> Result<()> {
 
 fn commit(job: Commit) -> Committed {
     let state = job.state.as_deref();
+    let bare = job.bare.as_ref().and_then(|bare| bare.as_deref().ok());
     let document = job.document.map(|save| {
         let result = (|| -> Result<[u8; 32]> {
+            // A document that left out the firmware keeps it out, unless the
+            // firmware has rewritten its flash since.
+            let state = bare.filter(|_| job.document_bare).or(state);
             let bytes = document::compose(
                 state.context("Nothing to save")?,
                 &[(*document::METADATA, &job.metadata)],
@@ -287,11 +372,23 @@ fn commit(job: Commit) -> Committed {
     let exports = job
         .exports
         .into_iter()
-        .map(|path| {
-            let result = state
-                .context("Nothing to save")
-                .and_then(|state| document::atomic(&path, state));
-            (path, result.map_err(|e| format!("{e:#}")))
+        .map(|export| {
+            let result = (|| -> Result<()> {
+                let state = match (&job.bare, export.flash) {
+                    (_, true) => state.context("Nothing to save")?,
+                    (Some(Ok(bare)), false) => bare,
+                    (Some(Err(error)), false) => bail!("{error}"),
+                    (None, false) => bail!("Nothing to save"),
+                };
+                match &export.metadata {
+                    Some(metadata) => document::atomic(
+                        &export.path,
+                        &document::compose(state, &[(*document::METADATA, metadata)])?,
+                    ),
+                    None => document::atomic(&export.path, state),
+                }
+            })();
+            (export.path, result.map_err(|e| format!("{e:#}")))
         })
         .collect();
     let saved = match &document {
@@ -392,9 +489,15 @@ pub(crate) fn start() -> (Files, Receiver<Reply>) {
                     ),
                     Job::Commit(job) => (job.id, Ok(Reply::Committed(Box::new(commit(*job))))),
                 };
-                let reply = result.unwrap_or_else(|error| Reply::Failed {
-                    id,
-                    error: format!("{error:#}"),
+                let reply = result.unwrap_or_else(|error| {
+                    if error.is::<NeedsFirmware>() {
+                        Reply::NeedsFirmware(id)
+                    } else {
+                        Reply::Failed {
+                            id,
+                            error: format!("{error:#}"),
+                        }
+                    }
                 });
                 if responses.send(reply).is_err() {
                     break;

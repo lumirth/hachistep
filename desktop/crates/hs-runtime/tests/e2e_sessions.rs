@@ -1,4 +1,4 @@
-use hs_runtime::{Buttons, Command, Completion, Player, Presentation, Runtime, Source};
+use hs_runtime::{Buttons, Command, Completion, Export, Player, Presentation, Runtime, Source};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -150,11 +150,19 @@ fn launch(
     let player = runtime.player();
     player.send(Command::Open {
         source,
-        firmware: firmware.map(Path::to_path_buf),
+        firmware: firmware.map(Path::to_path_buf).into_iter().collect(),
         scratch,
     });
     let view = wait_for(&player, Duration::from_secs(5), |p| p.ready);
     (player, view)
+}
+
+fn save_state(path: PathBuf) -> Command {
+    Command::Export(Export {
+        path,
+        flash: true,
+        metadata: None,
+    })
 }
 
 fn export_eeprom(player: &Player, path: &Path) -> Vec<u8> {
@@ -286,7 +294,7 @@ fn an_earlier_versions_companion_applies_on_import_and_is_left_alone() {
 
     let (player, _) = open(&runtime, Source::Eeprom(eep_path.clone()), Some(&fw_path));
     let state = root.join("nv.pwstate");
-    complete(&player, Command::SaveState(state.clone()), |c| {
+    complete(&player, save_state(state.clone()), |c| {
         matches!(c, Completion::Saved(_))
     });
     assert_eq!(eeprom_status(&fs::read(&state).unwrap()), 0x04);
@@ -504,7 +512,7 @@ fn a_walker_opens_with_nothing_held() {
     let (player, opened) = open(&runtime, Source::State(state), None);
     wait_for(&player, Duration::from_secs(5), |p| p.time > opened.time);
     let exported = root.join("exported.pwstate");
-    complete(&player, Command::SaveState(exported.clone()), |c| {
+    complete(&player, save_state(exported.clone()), |c| {
         matches!(c, Completion::Saved(_))
     });
     let inputs = hs_core::Machine::from_save_state(&fs::read(&exported).unwrap(), None)
@@ -570,7 +578,7 @@ fn slots_load_undo_and_refuse_other_firmware() {
 
     // Save slot 1 while the display is off.
     let slot1 = root.join("slots").join("slot-1.pwstate");
-    complete(&player, Command::SaveState(slot1.clone()), |c| {
+    complete(&player, save_state(slot1.clone()), |c| {
         matches!(c, Completion::Saved(_))
     });
 
@@ -654,4 +662,96 @@ fn a_faulted_walker_still_closes() {
         close(&player, false, keep);
     }
     assert!(hs_runtime::recovered(&recovery).is_empty());
+}
+
+#[test]
+fn a_file_without_firmware_opens_with_the_firmware_it_names_or_on_request() {
+    let Setup {
+        _dir: _kept,
+        root,
+        runtime,
+    } = setup();
+    let firmware = |tag, name: &str| {
+        let mut guest = Guest::new();
+        guest.write_eeprom(0x0100, b"walker");
+        guest.enable_lcd();
+        let path = root.join(name);
+        fs::write(&path, guest.finish(tag)).unwrap();
+        path
+    };
+    let (saved_with, other) = (firmware(30, "a.bin"), firmware(31, "b.bin"));
+    let (player, _) = open(&runtime, Source::Blank, Some(&saved_with));
+    wait_for(&player, Duration::from_secs(5), |p| p.display_enabled);
+    let eeprom = export_eeprom(&player, &root.join("walker.bin"));
+    let state = root.join("bare.pwstate");
+    complete(
+        &player,
+        Command::Export(Export {
+            path: state.clone(),
+            flash: false,
+            metadata: None,
+        }),
+        |c| matches!(c, Completion::Saved(_)),
+    );
+    let document = root.join("bare.hachi");
+    complete(
+        &player,
+        Command::Export(Export {
+            path: document.clone(),
+            flash: false,
+            metadata: Some(b"{}".to_vec()),
+        }),
+        |c| matches!(c, Completion::Saved(_)),
+    );
+    close(&player, false, false);
+    let has_flash = |path: &Path| {
+        hs_core::SaveStateInfo::inspect(&fs::read(path).unwrap())
+            .unwrap()
+            .flash
+    };
+    assert!(!has_flash(&state) && !has_flash(&document));
+
+    // Only other firmware known: opening asks for firmware.
+    let asking = runtime.player();
+    asking.send(Command::Open {
+        source: Source::State(state.clone()),
+        firmware: vec![other.clone()],
+        scratch: true,
+    });
+    wait_for(&asking, Duration::from_secs(5), |p| p.needs_firmware);
+    close(&asking, false, false);
+
+    // Among several, the one the state names.
+    let found = runtime.player();
+    found.send(Command::Open {
+        source: Source::State(state.clone()),
+        firmware: vec![other.clone(), saved_with.clone()],
+        scratch: true,
+    });
+    let view = wait_for(&found, Duration::from_secs(5), |p| p.ready);
+    assert_eq!(view.firmware.as_deref(), Some(saved_with.as_path()));
+    close(&found, false, false);
+
+    // On request, the state loads onto other firmware, or its EEPROM
+    // starts afresh there.
+    for source in [Source::Forced(state.clone()), Source::Restarted(state)] {
+        let (player, view) = open(&runtime, source, Some(&other));
+        assert!(view.document.is_none());
+        assert_eq!(view.firmware.as_deref(), Some(other.as_path()));
+        assert_eq!(export_eeprom(&player, &root.join("copy.bin")), eeprom);
+        close(&player, false, false);
+    }
+
+    // A document that left out the firmware keeps it out when saved.
+    let (player, _) = open(
+        &runtime,
+        Source::Document(document.clone()),
+        Some(&saved_with),
+    );
+    player.send(Command::Walking(true));
+    complete(&player, Command::Save(None), |c| {
+        matches!(c, Completion::Saved(_))
+    });
+    assert!(!has_flash(&document));
+    close(&player, false, false);
 }

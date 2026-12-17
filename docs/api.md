@@ -98,7 +98,9 @@ The flash is included by default; `SaveOptions { flash: false, .. }` leaves it
 out, for sharing a state without the firmware, when the firmware hasn't
 reprogrammed it. Loading such a state needs the firmware:
 `from_save_state(bytes, Some(firmware))`. Firmware given with any state must
-match the one it names. A loaded machine continues from the time the state was
+match the one it names. When the user chooses to try a state on other firmware,
+`Machine::from_save_state_onto(bytes, flash)` skips that check; code that moved
+makes the walker crash, and the machine includes its flash in later states. A loaded machine continues from the time the state was
 captured, so schedule inputs from `machine.now()`, and apply the frontend's live
 inputs as it resumes.
 
@@ -111,7 +113,8 @@ loading fails with `Error::Corrupt` for a damaged file and
 walker's. For either intact case, `Images::recover(bytes, firmware)` returns the
 state's flash, EEPROM and sensor calibration, from which `Machine::new` powers on
 a walker afresh. That loses RAM, the clock and the steps since the firmware's
-last save, so offer it only as the user's choice.
+last save, so offer it only as the user's choice. `Images::recover_onto(bytes,
+flash)` does the same on other firmware.
 
 For undo or lookahead within one run, clone the machine: a clone keeps the whole
 board, work in progress included, and resumes at the same instant. Keep your

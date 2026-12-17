@@ -8,7 +8,7 @@ mod state;
 mod tcp;
 
 use anyhow::{ensure, Context, Result};
-pub use files::{recovered, Source};
+pub use files::{recovered, Export, Source};
 use files::{Job, Keep, Reply, Save};
 pub use gilrs::Button as GamepadButton;
 pub use hs_core::Buttons;
@@ -112,11 +112,13 @@ impl Runtime {
 
 pub enum Command {
     Attach(Arc<Mutex<Presentation>>),
-    /// Open a walker. `firmware` is needed for a new walker and for a state
-    /// without its flash.
+    /// Open a walker. `firmware` lists firmware files to try, preferred
+    /// first: a new walker, an EEPROM image, and a forced or restarted state
+    /// start from the first; a state without its flash takes the one whose
+    /// contents it names. Without one, the view reports `needs_firmware`.
     Open {
         source: Source,
-        firmware: Option<PathBuf>,
+        firmware: Vec<PathBuf>,
         /// Keep nothing for the next launch until the walker is saved.
         scratch: bool,
     },
@@ -138,7 +140,8 @@ pub enum Command {
     /// Write the session document, to a new path or the current one.
     Save(Option<PathBuf>),
     ExportEeprom(PathBuf),
-    SaveState(PathBuf),
+    /// Write a copy: a save state, or with metadata a document.
+    Export(Export),
     /// The desktop's metadata, kept in the session document.
     Metadata(Vec<u8>),
     /// Whether to save documents as they run. Applies to every session.
@@ -187,6 +190,11 @@ pub struct Presentation {
     pub turbo: bool,
     pub time: Time,
     pub document: Option<PathBuf>,
+    /// The firmware file the walker opened with, when it read one.
+    pub firmware: Option<PathBuf>,
+    /// Opening failed for want of firmware: any at all, or the firmware a
+    /// state without its flash names.
+    pub needs_firmware: bool,
     /// The desktop's metadata as the opened file held it.
     pub metadata: Arc<[u8]>,
     /// Seconds the clock fell behind while the session was closed.
@@ -244,6 +252,8 @@ impl Default for Presentation {
             turbo: false,
             time: Time::ZERO,
             document: None,
+            firmware: None,
+            needs_firmware: false,
             metadata: Arc::from([]),
             behind: None,
             detached: None,
@@ -292,7 +302,7 @@ impl Presentation {
 #[derive(Default)]
 struct Wants {
     document: Option<Save>,
-    exports: Vec<PathBuf>,
+    exports: Vec<Export>,
     /// Bring the recovery record up to date.
     keep: bool,
     /// Close afterwards, keeping the recovery record or removing it.
@@ -331,6 +341,8 @@ struct Session {
     kept: Option<u64>,
     /// The document's digest as this session last read or wrote it.
     base: Option<[u8; 32]>,
+    /// The document leaves out the firmware.
+    document_bare: bool,
     /// Autosave stops after a failure until a save succeeds.
     autosave_failed: bool,
     scratch: bool,
@@ -376,6 +388,7 @@ impl Session {
             metadata: Vec::new(),
             recovery,
             revision: 0,
+            document_bare: false,
             saved: None,
             kept: None,
             base: None,
@@ -676,6 +689,13 @@ fn retail(error: hs_retail::Error) -> anyhow::Error {
     }
 }
 
+/// Whether the walker started from the retail firmware and still runs it:
+/// a state loaded onto other firmware keeps the retail hash.
+fn runs_retail(machine: &Machine) -> bool {
+    machine.firmware_origin() == hs_retail::FIRMWARE_SHA256
+        && document::hash(&machine.images().flash[..]) == hs_retail::FIRMWARE_SHA256
+}
+
 fn state_options() -> hs_core::SaveOptions {
     let now = chrono::Local::now();
     hs_core::SaveOptions {
@@ -860,7 +880,10 @@ impl Worker {
                     !self.sessions.contains_key(&id),
                     "Close this walker before opening another"
                 );
-                self.view(id, |view| view.error = None);
+                self.view(id, |view| {
+                    view.error = None;
+                    view.needs_firmware = false;
+                });
                 self.jobs.send(Job::Open {
                     id,
                     source,
@@ -918,9 +941,9 @@ impl Worker {
                 });
                 return Ok(());
             }
-            Command::SaveState(path) => {
+            Command::Export(export) => {
                 let session = self.sessions.get_mut(&id).context("Open firmware first")?;
-                session.wants.exports.push(path);
+                session.wants.exports.push(export);
                 self.serve();
                 return Ok(());
             }
@@ -1146,6 +1169,10 @@ impl Worker {
             }
             Command::CatchUp => {
                 let behind = session.behind.context("The clock is current")?;
+                ensure!(
+                    runs_retail(&session.machine),
+                    "Only the Pokéwalker's original firmware can catch up"
+                );
                 let clock = hs_retail::walk(&session.machine)
                     .map_err(retail)?
                     .clock
@@ -1274,9 +1301,11 @@ impl Worker {
             Reply::Opened(id, opened) => {
                 let files::Opened {
                     machine,
+                    firmware,
                     document,
                     base,
                     current,
+                    document_bare,
                     recovery,
                     metadata,
                     behind,
@@ -1291,6 +1320,7 @@ impl Worker {
                         session.kept = kept.then_some(session.revision);
                         session.document = document.clone();
                         session.base = base;
+                        session.document_bare = document_bare;
                         session.metadata = metadata.clone();
                         session.behind = behind;
                         session.scratch = scratch;
@@ -1299,6 +1329,7 @@ impl Worker {
                             view.ready = true;
                             view.modified = !current;
                             view.document = document;
+                            view.firmware = firmware;
                             view.metadata = metadata.into();
                             view.behind = behind;
                             view.detached = detached;
@@ -1346,6 +1377,7 @@ impl Worker {
                 self.view(id, |view| view.completed(Completion::Saved(path)));
             }
             Reply::Failed { id, error } => self.view(id, |view| view.error = Some(error)),
+            Reply::NeedsFirmware(id) => self.view(id, |view| view.needs_firmware = true),
             Reply::Committed(committed) => self.committed(*committed),
             Reply::Loaded { id, bytes } => {
                 let result = self.restore(id, &bytes);
@@ -1549,6 +1581,21 @@ impl Worker {
                 }
             };
             let wants = std::mem::take(&mut session.wants);
+            let bare = (wants.document.is_some() && session.document_bare
+                || wants.exports.iter().any(|export| !export.flash))
+            .then(|| {
+                let options = hs_core::SaveOptions {
+                    flash: false,
+                    ..state_options()
+                };
+                // The full state was captured here, so only a rewritten
+                // flash refuses this one.
+                session.machine.save_state(&options).map_err(|_| {
+                    "The firmware has rewritten its own flash, so the copy has to include it"
+                        .to_owned()
+                })
+            })
+            .filter(|_| state.is_some());
             let keep = match wants.close {
                 Some(false) => Keep::Remove,
                 _ if keeps && (state.is_some() || current) => Keep::Session {
@@ -1564,6 +1611,8 @@ impl Worker {
                 state,
                 metadata: session.metadata.clone(),
                 document: wants.document,
+                bare,
+                document_bare: session.document_bare,
                 exports: wants.exports,
                 recovery: session.recovery.clone(),
                 keep,

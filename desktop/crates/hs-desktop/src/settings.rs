@@ -40,6 +40,10 @@ pub(crate) struct Metadata {
 }
 
 impl Metadata {
+    /// Give a copy of another walker its own slots.
+    pub fn renew_id(&mut self) {
+        self.id = Slots::untitled().0;
+    }
     pub fn read(bytes: &[u8]) -> Self {
         let mut metadata: Self = serde_json::from_slice(bytes).unwrap_or_default();
         if metadata.id.is_empty() {

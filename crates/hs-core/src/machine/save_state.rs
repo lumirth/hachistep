@@ -314,16 +314,22 @@ impl Images {
     /// save, so a frontend offers this only as the user's choice. Without
     /// `FLSH`, `firmware` supplies the flash and must match the state's hash.
     pub fn recover(bytes: &[u8], firmware: Option<&[u8]>) -> Result<Self, Error> {
-        Self::from_state(&StateFile::parse(bytes)?, firmware)
+        Self::from_state(&StateFile::parse(bytes)?, firmware, true)
     }
-    fn from_state(file: &StateFile, firmware: Option<&[u8]>) -> Result<Self, Error> {
+    /// [`Images::recover`] onto `flash` whatever firmware the state names,
+    /// when the user has chosen to start the state's EEPROM on other
+    /// firmware. A state's own flash, when it has one, still wins.
+    pub fn recover_onto(bytes: &[u8], flash: &[u8]) -> Result<Self, Error> {
+        Self::from_state(&StateFile::parse(bytes)?, Some(flash), false)
+    }
+    fn from_state(file: &StateFile, firmware: Option<&[u8]>, check: bool) -> Result<Self, Error> {
         let info = file.get(b"INFO").filter(|i| i.len() >= 33);
         let eepr = file.get(b"EEPR").filter(|e| e.len() >= 0x10001);
         let sens = file.get(b"SENS").filter(|s| s.len() >= 0x3e + 0x13);
         let (Some(info), Some(eepr), Some(sens)) = (info, eepr, sens) else {
             return Err(Error::Corrupt("save state lacks its persistent images"));
         };
-        if let Some(firmware) = firmware {
+        if let Some(firmware) = firmware.filter(|_| check) {
             require(
                 Sha256::digest(firmware)[..] == info[..32],
                 "the firmware is not the one this save state started from",
@@ -567,9 +573,22 @@ impl Machine {
     /// recorded time, or from one second when it has none, so that each
     /// oscillator can keep its phase; schedule inputs from [`Machine::now`].
     pub fn from_save_state(bytes: &[u8], firmware: Option<&[u8]>) -> Result<Self, Error> {
+        Self::load_state(bytes, firmware, true)
+    }
+
+    /// Load a state onto `flash` whatever firmware the state names, when the
+    /// user has chosen to try it without that firmware. Code that moved
+    /// between the two makes the walker crash or misbehave. A state's own
+    /// flash, when it has one, still wins. The machine keeps the firmware
+    /// hash the state names, so its later states include the flash.
+    pub fn from_save_state_onto(bytes: &[u8], flash: &[u8]) -> Result<Self, Error> {
+        Self::load_state(bytes, Some(flash), false)
+    }
+
+    fn load_state(bytes: &[u8], firmware: Option<&[u8]>, check: bool) -> Result<Self, Error> {
         let chunks = Chunks::parse(bytes)?;
         let info = chunks.info()?;
-        let images = Images::from_state(&chunks.0, firmware)?;
+        let images = Images::from_state(&chunks.0, firmware, check)?;
         let (eepr, sens) = (chunks.required(b"EEPR"), chunks.required(b"SENS"));
         let pins = chunks.required(b"PINS");
         let i32_at = |i: usize| i32::from_le_bytes(pins[i..i + 4].try_into().expect("sized"));
