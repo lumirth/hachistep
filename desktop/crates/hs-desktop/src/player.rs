@@ -1561,36 +1561,35 @@ impl PlayerView {
                     )
                     .when(self.pending.is_some(), |root| root.child("Opening…"))
                     .when(self.pending.is_none(), |root| {
-                        root.when_some(firmware_name, |root, name| {
-                            root.child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(name),
-                                    )
-                                    .child(
-                                        Button::new("change-firmware")
-                                            .small()
-                                            .label("Change…")
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.execute(Intent::OpenFirmware, window, cx)
-                                            })),
-                                    ),
-                            )
-                        })
-                        .when(self.firmware.is_none(), |root| {
-                            root.child(Button::new("firmware").label("Choose Firmware…").on_click(
-                                cx.listener(|view, _, window, cx| {
-                                    view.execute(Intent::OpenFirmware, window, cx)
-                                }),
-                            ))
-                        })
+                        root.child(
+                            h_flex()
+                                .w_full()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(
+                                            firmware_name
+                                                .unwrap_or_else(|| "No firmware chosen".into()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("firmware")
+                                        .small()
+                                        .when(self.firmware.is_none(), |button| button.primary())
+                                        .label(if self.firmware.is_some() {
+                                            "Change…"
+                                        } else {
+                                            "Choose Firmware…"
+                                        })
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.execute(Intent::OpenFirmware, window, cx)
+                                        })),
+                                ),
+                        )
                         .child(
                             h_flex()
                                 .gap_2()
@@ -1600,7 +1599,7 @@ impl PlayerView {
                                         view.execute(Intent::Open, window, cx)
                                     }),
                                 ))
-                                .child(Button::new("new").label("New Walker").on_click(
+                                .child(Button::new("new").flex_1().label("New Walker").on_click(
                                     cx.listener(|view, _, window, cx| {
                                         view.execute(Intent::NewWalker, window, cx)
                                     }),
