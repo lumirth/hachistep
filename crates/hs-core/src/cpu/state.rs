@@ -3,17 +3,25 @@ use super::*;
 use crate::state::require;
 
 impl Cpu {
-    pub(crate) const SAVE_STATE_SIZE: usize = 42;
+    pub(crate) const SAVE_STATE_SIZE: usize = 37;
     /// Whether the CPU can be captured: between instructions, with no
-    /// interrupt being accepted.
-    pub(crate) fn capturable(&self) -> bool {
-        self.between_instructions() && self.accepted_vector.is_none()
+    /// interrupt being accepted, holding the word memory has at the PC
+    /// (`code`), which is what a reader fetches. A sleeping CPU fetches
+    /// afresh when it wakes, so what it holds doesn't matter.
+    pub(crate) fn capturable(&self, code: Option<u16>, sleeping: bool) -> bool {
+        self.between_instructions()
+            && self.accepted_vector.is_none()
+            && (sleeping || self.prefetch.get() == code.map(|word| (self.registers.pc, word)))
     }
-    /// Registers, then interrupt deferral and the retained next fetch;
-    /// `mode` fills byte 35. An instruction begun without an access yet is
-    /// saved from its origin.
-    pub(crate) fn save_state(&self, mode: u8) -> Result<[u8; Self::SAVE_STATE_SIZE], Error> {
-        if !self.capturable() {
+    /// Registers and interrupt deferral; `mode` fills byte 35. An
+    /// instruction begun without an access yet is saved from its origin.
+    pub(crate) fn save_state(
+        &self,
+        mode: u8,
+        code: Option<u16>,
+        sleeping: bool,
+    ) -> Result<[u8; Self::SAVE_STATE_SIZE], Error> {
+        if !self.capturable(code, sleeping) {
             return Err(crate::save_state::busy("an instruction"));
         }
         let mut origin;
@@ -35,14 +43,11 @@ impl Cpu {
         b[34] = self.registers.ccr;
         b[35] = mode;
         b[36] = self.interrupt_delay;
-        if let Some((address, word)) = self.prefetch.get() {
-            b[37] = 1;
-            b[38..40].copy_from_slice(&address.to_le_bytes());
-            b[40..42].copy_from_slice(&word.to_le_bytes());
-        }
         Ok(b)
     }
-    pub(crate) fn load_state(b: &[u8], sleeping: bool) -> Result<Self, Error> {
+    /// The CPU from its chunk, holding `code`, the word at its PC, as
+    /// fetched ahead.
+    pub(crate) fn load_state(b: &[u8], sleeping: bool, code: Option<u16>) -> Result<Self, Error> {
         let registers = Registers {
             er: core::array::from_fn(|i| {
                 u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().expect("sized"))
@@ -50,22 +55,12 @@ impl Cpu {
             pc: u16::from_le_bytes([b[32], b[33]]),
             ccr: b[34],
         };
-        let prefetch = match b[37] {
-            0 => None,
-            1 => Some((
-                u16::from_le_bytes([b[38], b[39]]),
-                u16::from_le_bytes([b[40], b[41]]),
-            )),
-            _ => return Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
-        };
         let interrupt_delay = b[36];
         require(
-            interrupt_delay <= 1
-                && registers.pc & 1 == 0
-                && prefetch.is_none_or(|(address, _)| address & 1 == 0),
+            interrupt_delay <= 1 && registers.pc & 1 == 0,
             "invalid saved CPU state",
         )?;
-        let prefetch = Prefetch::from_saved(prefetch);
+        let prefetch = Prefetch::from_saved(code.map(|word| (registers.pc, word)));
         Ok(Cpu {
             registers,
             state: if sleeping {

@@ -426,14 +426,10 @@ impl Nt7508 {
 impl Scan {
     pub(super) const SAVE_STATE_SIZE: usize = 17 + 16 + 13 + 16;
     pub(super) fn load_state(b: &[u8], now: Time) -> Result<Self, Error> {
-        let flag = |v: u8| match v {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
-        };
+        let flag = |v: u8| v != 0;
         let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("sized"));
         let rate = (u64_at(17), u64_at(25));
-        let clock = if flag(b[0])? {
+        let clock = if flag(b[0]) {
             let ahead = u64_at(1);
             let rate_clock = Clock::new(now, rate.0, rate.1)?;
             crate::state::require(
@@ -452,9 +448,9 @@ impl Scan {
             clock,
             rate,
             duty: f[0],
-            icon: flag(f[1])?,
+            icon: flag(f[1]),
             initial_com: f[2],
-            common_reverse: flag(f[3])?,
+            common_reverse: flag(f[3]),
             start_line: f[4],
             frc_count: f[5],
             pwm: f[6],
@@ -463,7 +459,7 @@ impl Scan {
             frc: f[9],
             inversion_lines: f[10],
             inversion_count: f[11],
-            inverted: flag(f[12])?,
+            inverted: flag(f[12]),
             segments: [u64_at(46), u64_at(54)],
             latched: true,
         };

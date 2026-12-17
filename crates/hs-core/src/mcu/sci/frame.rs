@@ -55,21 +55,25 @@ impl Format {
         w.flag(self.synchronous).u8(self.data).flag(self.parity);
         w.flag(self.odd).u8(self.stops).u8(self.half_bit as u8);
     }
+    /// A format, judged only by `checked`: a character not under way
+    /// may hold any.
     pub fn load_state(r: &mut crate::save_state::Reader) -> Result<Self, crate::error::Error> {
-        let f = Self {
+        Ok(Self {
             synchronous: r.flag()?,
             data: r.u8()?,
             parity: r.flag()?,
             odd: r.flag()?,
             stops: r.u8()?,
             half_bit: u64::from(r.u8()?),
-        };
+        })
+    }
+    pub fn checked(self) -> Result<Self, crate::error::Error> {
         crate::state::require(
-            matches!(f.data, 5 | 7 | 8)
-                && matches!(f.stops, 1 | 2)
-                && matches!(f.half_bit, 16 | 32),
+            matches!(self.data, 5 | 7 | 8)
+                && matches!(self.stops, 1 | 2)
+                && matches!(self.half_bit, 16 | 32),
             "invalid SCI3 character format",
         )?;
-        Ok(f)
+        Ok(self)
     }
 }

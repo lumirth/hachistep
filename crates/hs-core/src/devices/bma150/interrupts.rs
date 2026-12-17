@@ -203,9 +203,9 @@ impl Interrupts {
 }
 
 impl Interrupts {
-    pub(super) const SAVE_STATE_SIZE: usize = 32;
+    pub(super) const SAVE_STATE_SIZE: usize = 31;
     /// Each criterion's axes, debounce count, output and latch; the
-    /// any-motion history and counters; the alert state.
+    /// any-motion history, oldest first, and counters; the alert state.
     pub(super) fn save_state(&self, b: &mut Vec<u8>) {
         for t in &self.thresholds {
             let axes = t
@@ -216,13 +216,12 @@ impl Interrupts {
             b.push(axes | u8::from(t.level) << 3 | u8::from(t.latched) << 4);
             b.extend_from_slice(&t.count.to_le_bytes());
         }
-        for sample in self.history {
-            for code in sample {
+        for n in 0..3 {
+            for code in self.history[(usize::from(self.cursor) + n) % 3] {
                 b.extend_from_slice(&code.to_le_bytes());
             }
         }
         b.extend_from_slice(&[
-            self.cursor,
             self.observations,
             self.divider,
             self.motion_set,
@@ -246,21 +245,17 @@ impl Interrupts {
         let s = Self {
             thresholds: [threshold(0), threshold(3)],
             history: core::array::from_fn(|n| core::array::from_fn(|axis| code(n * 3 + axis))),
-            cursor: b[24],
-            observations: b[25],
-            divider: b[26],
-            motion_set: b[27],
-            motion_clear: b[28],
-            motion_active: b[29] & 1 != 0,
-            motion_level: b[29] & 2 != 0,
-            motion_latched: b[29] & 4 != 0,
-            alert: b[29] & 8 != 0,
-            durations: [b[30], b[31]],
+            cursor: 0,
+            observations: b[24],
+            divider: b[25],
+            motion_set: b[26],
+            motion_clear: b[27],
+            motion_active: b[28] & 1 != 0,
+            motion_level: b[28] & 2 != 0,
+            motion_latched: b[28] & 4 != 0,
+            alert: b[28] & 8 != 0,
+            durations: [b[29], b[30]],
         };
-        crate::state::require(
-            b[0] | b[3] < 32 && b[29] < 16 && s.cursor < 3,
-            "save-state sensor criterion out of range",
-        )?;
         Ok(s)
     }
 }

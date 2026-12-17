@@ -85,22 +85,22 @@ impl Filter {
 }
 
 impl Filter {
-    pub(super) const SAVE_STATE_SIZE: usize = 3 * (2 + 64 * 2);
-    /// Each axis's next history slot, sample count and last 64 samples.
+    pub(super) const SAVE_STATE_SIZE: usize = 3 * (1 + 64 * 2);
+    /// Each axis's sample count and last 64 samples, oldest first.
     pub(super) fn save_state(&self, b: &mut Vec<u8>) {
         for axis in 0..3 {
-            b.push(self.next[axis]);
             b.push(self.count[axis]);
-            for code in self.history[axis] {
+            for n in 0..64 {
+                let code = self.history[axis][(usize::from(self.next[axis]) + n) & 63];
                 b.extend_from_slice(&code.to_le_bytes());
             }
         }
     }
     pub(super) fn load_state(&mut self, b: &[u8]) -> Result<(), crate::Error> {
-        for (axis, b) in b.chunks(2 + 64 * 2).take(3).enumerate() {
-            self.next[axis] = b[0];
-            self.count[axis] = b[1];
-            for (slot, code) in b[2..].chunks(2).enumerate() {
+        for (axis, b) in b.chunks(1 + 64 * 2).take(3).enumerate() {
+            self.next[axis] = 0;
+            self.count[axis] = b[0];
+            for (slot, code) in b[1..].chunks(2).enumerate() {
                 self.history[axis][slot] = i16::from_le_bytes([code[0], code[1]]);
             }
         }

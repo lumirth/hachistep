@@ -540,7 +540,7 @@ impl M95512 {
         self.page.copy_from_slice(r.bytes(PAGE_SIZE)?);
         self.written = [r.u64()?, r.u64()?];
         require(
-            flags < 4 && rx_bits < 8 && tx_bit <= 8 && drive <= 2 && phase & !0xff03 == 0,
+            rx_bits < 8 && tx_bit <= 8 && drive <= 2,
             "invalid EEPROM activity",
         )?;
         self.selected = flags & 1 != 0;

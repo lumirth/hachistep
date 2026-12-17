@@ -515,23 +515,19 @@ impl Nt7508 {
         scan: Option<&[u8]>,
         now: Time,
     ) -> Result<(), Error> {
-        let flag = |i: usize| match b[i] {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
-        };
+        let flag = |i: usize| b[i] != 0;
         self.ram.copy_from_slice(&b[..4096]);
         self.icons.copy_from_slice(&b[4096..4352]);
         self.page = b[4352];
         self.column_byte = u16::from_le_bytes([b[4353], b[4354]]);
         self.start_line = b[4355];
-        self.icon_enabled = flag(4356)?;
-        self.display_on = flag(4357)?;
-        self.entire_on = flag(4358)?;
-        self.reverse = flag(4359)?;
-        self.segment_reverse = flag(4360)?;
-        self.common_reverse = flag(4361)?;
-        self.power_save = flag(4362)?;
+        self.icon_enabled = flag(4356);
+        self.display_on = flag(4357);
+        self.entire_on = flag(4358);
+        self.reverse = flag(4359);
+        self.segment_reverse = flag(4360);
+        self.common_reverse = flag(4361);
+        self.power_save = flag(4362);
         self.contrast = b[4363];
         self.initial_com = b[4364];
         self.duty = b[4365];
@@ -547,8 +543,8 @@ impl Nt7508 {
         self.oscillator_frequency = b[4382];
         self.contrast_trim = b[4383];
         self.otp_control = b[4384];
-        self.oscillator_enabled = flag(4385)?;
-        self.saved_column = flag(4386)?.then(|| u16::from_le_bytes([b[4387], b[4388]]));
+        self.oscillator_enabled = flag(4385);
+        self.saved_column = flag(4386).then(|| u16::from_le_bytes([b[4387], b[4388]]));
         self.cold = false;
         self.ready = None;
         if let Some(a) = activity {

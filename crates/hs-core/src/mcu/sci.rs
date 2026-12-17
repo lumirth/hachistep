@@ -1495,9 +1495,14 @@ impl Sci {
         };
         let character = |r: &mut crate::save_state::Reader| -> Result<Option<Character>, Error> {
             let some = r.flag()?;
-            let format = Format::load_state(r)?;
-            let word = r.u16()?;
-            Ok(some.then_some(Character { format, word }))
+            let (format, word) = (Format::load_state(r)?, r.u16()?);
+            some.then(|| {
+                Ok(Character {
+                    format: format.checked()?,
+                    word,
+                })
+            })
+            .transpose()
         };
         let kind = r.u8()?;
         let ch = character(&mut r)?;
@@ -1518,20 +1523,21 @@ impl Sci {
             _ => return Err(invalid),
         };
         let receiving = r.flag()?;
-        let format = character(&mut r)?
-            .ok_or(Error::Corrupt("invalid SCI3 activity"))?
-            .format;
+        r.u8()?;
+        let (format, _) = (Format::load_state(&mut r)?, r.u16()?);
         let (value, position, parity, error) = (r.u8()?, r.u8()? as i8, r.flag()?, r.u8()?);
-        crate::state::require(error & !0x18 == 0, "invalid SCI3 activity")?;
         let next = offset(&mut r)?;
-        self.rx = receiving.then_some(Rx {
-            format,
-            value,
-            position,
-            parity,
-            error,
-            next,
-        });
+        self.rx = match receiving {
+            true => Some(Rx {
+                format: format.checked()?,
+                value,
+                position,
+                parity,
+                error: error & 0x18,
+                next,
+            }),
+            false => None,
+        };
         let (held, value) = (r.flag()?, r.u8()?);
         self.holding = held.then_some(value);
         (self.uart, self.infrared, self.input) = (r.flag()?, r.flag()?, r.flag()?);

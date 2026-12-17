@@ -98,10 +98,11 @@ const CRITICAL: [(&[u8; 4], usize); 15] = [
 const REQUIRED: usize = 9;
 /// Each refinement with the revision this version reads and writes, which
 /// changes only when its contents change meaning, and its size.
-const REFINEMENTS: [(&[u8; 4], u16, usize); 3] = [
+const REFINEMENTS: [(&[u8; 4], u16, usize); 4] = [
     (b"hosc", 1, Phase::OSCILLATORS),
     (b"hbma", 1, Bma150::MODEL_SIZE),
     (b"hlcd", 1, Nt7508::SCAN_SIZE),
+    (b"hfla", 1, 0),
 ];
 /// Ancillary chunks this version reads, with their least sizes; a shorter
 /// one is skipped.
@@ -196,7 +197,7 @@ impl StateWriter {
 /// A save state this version can load, its contents checked for size.
 struct Chunks<'a>(StateFile<'a>);
 impl<'a> Chunks<'a> {
-    /// Judge a file as docs/save-state.md#compatibility orders it.
+    /// Judge a file as docs/save-state.md#reading orders it.
     fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         let file = StateFile::parse(bytes)?;
         if file.version != VERSION {
@@ -309,6 +310,7 @@ impl<'a> Chunks<'a> {
 const HOSC: usize = 0;
 const HBMA: usize = 1;
 const HLCD: usize = 2;
+const HFLA: usize = 3;
 
 fn require(condition: bool, reason: &'static str) -> Result<(), Error> {
     crate::state::require(condition, reason)
@@ -396,9 +398,11 @@ impl Machine {
         let mut hidden = Hidden::default();
         b.mcu.save_state(now, &mut io, &mut hidden)?;
         let mut activities = b.mcu.save_activity(now)?;
-        let cpu = view
-            .cpu
-            .save_state(mode_byte(view.board.mcu.control.mode))?;
+        let cpu = view.cpu.save_state(
+            mode_byte(view.board.mcu.control.mode),
+            view.code_at(view.cpu.registers.pc),
+            view.board.mcu.control.sleeping(),
+        )?;
         let b = &view.board;
         let (eeprom, status, wel) = b.eeprom.save_state();
         activities.extend(b.eeprom.save_activity(now).map(|a| (*b"EEPA", a)));
@@ -465,10 +469,19 @@ impl Machine {
             c.extend_from_slice(&conditions.battery_sense_drop_millivolts.to_le_bytes());
             out.chunk(*b"cond", &c);
         }
-        for (i, model) in [Phase::encode_all(&hidden.phases), sensor_model, scan]
-            .iter()
-            .enumerate()
+        let exposure = b.mcu.flash.exposure();
+        for (i, model) in [
+            Phase::encode_all(&hidden.phases),
+            sensor_model,
+            scan,
+            exposure,
+        ]
+        .iter()
+        .enumerate()
         {
+            if i == HFLA && model.is_empty() {
+                continue;
+            }
             let (tag, revision, _) = REFINEMENTS[i];
             let mut payload = revision.to_le_bytes().to_vec();
             payload.extend_from_slice(model);
@@ -480,6 +493,24 @@ impl Machine {
 
     /// What [`Machine::save_state`] can check without copying the machine:
     /// test fixtures, faults, and work in flight on the board or in the CPU.
+    /// The word memory holds at `pc`, which a loaded CPU holds as fetched
+    /// ahead of the next instruction.
+    fn code_at(&self, pc: u16) -> Option<u16> {
+        if usize::from(pc) + 1 < crate::mcu::FLASH_SIZE {
+            let mut word = [0; 2];
+            self.board
+                .mcu
+                .read_flash(usize::from(pc), &mut word, self.board.now);
+            return Some(u16::from_be_bytes(word));
+        }
+        let at = usize::from(pc.checked_sub(crate::mcu::RAM_START)?);
+        let ram = self.board.mcu.ram();
+        Some(u16::from_be_bytes([*ram.get(at)?, *ram.get(at + 1)?]))
+    }
+    fn cpu_capturable(&self) -> bool {
+        let code = self.code_at(self.cpu.registers.pc);
+        self.cpu.capturable(code, self.board.mcu.control.sleeping())
+    }
     fn board_capturable(&self) -> Result<(), Error> {
         let inputs = self.inputs();
         if inputs.reset_pin == Some(false)
@@ -503,7 +534,7 @@ impl Machine {
         if b.pending.is_some() {
             return Err(busy("a bus access"));
         }
-        if !self.cpu.capturable() {
+        if !self.cpu_capturable() {
             return Err(busy("an instruction"));
         }
         if b.resume_after.is_some() {
@@ -535,7 +566,7 @@ impl Machine {
         *self.board.stops = None;
         if self.board.pending.is_some()
             || self.board.resume_after.is_some()
-            || !self.cpu.capturable()
+            || !self.cpu_capturable()
         {
             // An instruction at the slowest system clock ends well within this.
             let horizon = self
@@ -577,18 +608,13 @@ impl Machine {
         };
         let eepr = chunks.required(b"EEPR");
         let sens = chunks.required(b"SENS");
-        require(eepr[0x10000] & !0x8c == 0, "invalid EEPROM status")?;
         let mut images = Images::new(flash, &eepr[..0x10000])?;
-        images.eeprom_status = eepr[0x10000];
+        images.eeprom_status = eepr[0x10000] & 0x8c;
         images
             .sensor_nonvolatile
             .copy_from_slice(&sens[0x3e..0x3e + 0x13]);
         let pins = chunks.required(b"PINS");
         let i32_at = |i: usize| i32::from_le_bytes(pins[i..i + 4].try_into().expect("sized"));
-        require(
-            pins[0] < 8 && pins[1] < 2,
-            "save-state pin level out of range",
-        )?;
         let acceleration = Acceleration {
             x: i32_at(2),
             y: i32_at(6),
@@ -614,6 +640,9 @@ impl Machine {
         if let Some(phases) = chunks.refinement(HOSC) {
             hidden.phases = Phase::decode_all(phases);
         }
+        if let Some(exposure) = chunks.refinement(HFLA) {
+            m.board.mcu.flash.load_exposure(exposure)?;
+        }
         let cpu = chunks.required(b"CPU ");
         let mode = mode_from(cpu[35])?;
         let b = &mut m.board;
@@ -633,12 +662,8 @@ impl Machine {
             now,
         )?;
         b.mcu.load_activity(|tag| chunks.optional(tag), now)?;
-        let wel = match eepr[0x10001] {
-            0 => false,
-            1 => true,
-            _ => return Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
-        };
-        b.eeprom.load_state(wel, chunks.optional(b"EEPA"), now)?;
+        b.eeprom
+            .load_state(eepr[0x10001] != 0, chunks.optional(b"EEPA"), now)?;
         b.sensor = Bma150::load_state(
             sens,
             chunks.optional(b"SENA"),
@@ -653,16 +678,8 @@ impl Machine {
             chunks.refinement(HLCD),
             now,
         )?;
-        m.cpu = Cpu::load_state(
-            cpu,
-            matches!(
-                mode,
-                crate::mcu::control::Mode::Sleep
-                    | crate::mcu::control::Mode::Subsleep
-                    | crate::mcu::control::Mode::Watch
-                    | crate::mcu::control::Mode::Standby
-            ),
-        )?;
+        let code = m.code_at(u16::from_le_bytes([cpu[32], cpu[33]]));
+        m.cpu = Cpu::load_state(cpu, m.board.mcu.control.sleeping(), code)?;
         m.cpu.prepare();
         let b = &mut m.board;
         b.assume_serial_levels();

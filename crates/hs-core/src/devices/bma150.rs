@@ -923,18 +923,14 @@ impl Bma150 {
         temperature_millicelsius: i32,
         now: Time,
     ) -> Result<Self, Error> {
-        let flag = |i: usize| match b[i] {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
-        };
+        let flag = |i: usize| b[i] != 0;
         let mut s = Self::from_nonvolatile(now, &b[COUNT..COUNT + 0x13])?;
         s.registers.copy_from_slice(&b[..COUNT]);
-        s.asleep = flag(COUNT + 0x13)?;
-        s.data_ready = flag(COUNT + 0x14)?;
+        s.asleep = flag(COUNT + 0x13);
+        s.data_ready = flag(COUNT + 0x14);
         for axis in 0..3 {
             let at = COUNT + 0x15 + axis * 3;
-            s.shadows[axis] = flag(at)?.then_some([b[at + 1], b[at + 2]]);
+            s.shadows[axis] = flag(at).then_some([b[at + 1], b[at + 2]]);
             s.last_msb[axis] = b[at + 2];
         }
         s.set_temperature(temperature_millicelsius);

@@ -1,7 +1,8 @@
 //! Check that a loaded save state continues as the walker it came from.
 //!
 //! `save_state_check FIXTURES` runs every hachiware guest in a fixture
-//! directory that hachiware's `build.py` wrote, capturing at twelve points.
+//! directory that hachiware's `build.py` wrote, capturing at twelve points,
+//! then `partial_pulses`.
 //! `save_state_check FIRMWARE EEPROM` runs a 70-second retail session: menus,
 //! a walk, menus again.
 //!
@@ -12,7 +13,7 @@
 //! fixture is held or for the work `EXPECTED` names. Exits nonzero on any
 //! mismatch or other refusal.
 //!
-//! `--strip hosc,hbma,hlcd` removes those model refinements before loading,
+//! `--strip hosc,hbma,hlcd,hfla` removes those model refinements before loading,
 //! as a reader without them would see the state, and reports how each
 //! continuation diverges instead of failing.
 use hs_core::*;
@@ -151,6 +152,58 @@ fn guests(dir: &Path, tally: &mut Tally) {
     }
 }
 
+/// A RAM guest that programs flash byte 9000H in three pulses of about a
+/// third of the time a byte needs, leaving charge the byte doesn't show
+/// between them; the loader and pulse sequence follow hachiware's flash cases.
+fn partial_pulses(tally: &mut Tally) {
+    let mut body = Vec::new();
+    let write = |b: &mut Vec<u8>, address: u16, value: u8| {
+        b.extend([0xf8, value, 0x6a, 0x88]);
+        b.extend(address.to_be_bytes());
+    };
+    let delay = |b: &mut Vec<u8>, count: u16| {
+        b.extend([0x79, 0x02]);
+        b.extend(count.to_be_bytes());
+        b.extend([0x1b, 0x52, 0x46, 0xfc]);
+    };
+    for _ in 0..3 {
+        write(&mut body, 0xf02b, 0x80);
+        for (control, count) in [(0x40, 1), (0x50, 31), (0x51, 400), (0x50, 3), (0x40, 3)] {
+            write(&mut body, 0xf020, control);
+            delay(&mut body, count);
+            if count == 1 {
+                write(&mut body, 0x9000, 0);
+            }
+        }
+        write(&mut body, 0xf020, 0);
+        delay(&mut body, 0xffff);
+    }
+    body.extend([0x40, 0xfe]);
+    let mut flash = vec![0; 0xc000];
+    flash[..2].copy_from_slice(&[1, 0]);
+    let mut loader = vec![
+        0x79, 0x07, 0xff, 0x70, 0x79, 0x05, 0x04, 0x00, 0x79, 0x06, 0xf9, 0x80,
+    ];
+    loader.extend([0x79, 0x04]);
+    loader.extend((body.len() as u16).to_be_bytes());
+    loader.extend([0x7b, 0xd4, 0x59, 0x8f, 0x5a, 0x00, 0xf9, 0x80]);
+    flash[0x100..0x100 + loader.len()].copy_from_slice(&loader);
+    flash[0x400..0x400 + body.len()].copy_from_slice(&body);
+    flash[0x8f80..0x9100].fill(0xff);
+    let images = Images::new(&flash, &[0xff; 0x10000]).expect("images");
+    let base = Machine::new(&images).expect("machine");
+    for k in 1..=12 {
+        let point = Time::from_micros(400_000 * k / 13);
+        tally.check(
+            "partial flash pulses",
+            &base,
+            point,
+            Time::from_micros(400_000),
+            &[],
+        );
+    }
+}
+
 fn retail(firmware: &Path, save: &Path, tally: &mut Tally) {
     let images = Images::new(
         &std::fs::read(firmware).expect("firmware"),
@@ -227,7 +280,10 @@ fn main() -> ExitCode {
         args.drain(..2);
     }
     match &args[..] {
-        [dir] => guests(Path::new(dir), &mut tally),
+        [dir] => {
+            guests(Path::new(dir), &mut tally);
+            partial_pulses(&mut tally);
+        }
         [firmware, save] => retail(Path::new(firmware), Path::new(save), &mut tally),
         _ => {
             eprintln!("usage: save_state_check [--strip TAGS] FIXTURES | FIRMWARE EEPROM");

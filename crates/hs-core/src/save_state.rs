@@ -120,42 +120,36 @@ impl Hidden {
     }
     pub fn decode(b: &[u8]) -> Result<Self, Error> {
         let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
-        let flag = |i: usize| match b[i] {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
-        };
+        let flag = |i: usize| b[i] != 0;
         let hidden = Self {
             prescaler_s: u16_at(0),
             prescaler_w: u16_at(2),
             rtc_phase: u16_at(4),
             watchdog_divider: u16_at(6),
             aec_position: u16_at(8),
-            aec_high: flag(10)?,
+            aec_high: flag(10),
             aec_duty: u16_at(11),
             timer_b1_reload: b[13],
-            timer_w_outputs: b[14],
+            timer_w_outputs: b[14] & 0x1f,
             port_latches: b[15..19].try_into().expect("sized"),
-            ssu_sol_protected: flag(19)?,
+            ssu_sol_protected: flag(19),
             sci_counter: u16_at(20),
-            sci_level: flag(22)?,
+            sci_level: flag(22),
             sci_halves: b[23],
             seen: b[24..30].try_into().expect("sized"),
-            comparators: b[30],
+            comparators: b[30] & 0x3f,
             watch_phase: b[31],
             phases: [Phase::default(); 3],
             starting: core::array::from_fn(|i| {
                 u128::from_le_bytes(b[32 + i * 16..48 + i * 16].try_into().expect("sized"))
             }),
-            cold_main: flag(80)?,
+            cold_main: flag(80),
         };
         crate::state::require(
             hidden.prescaler_s < 8192
                 && hidden.prescaler_w < 256
                 && hidden.rtc_phase < 8192
                 && hidden.watchdog_divider < 2048
-                && hidden.timer_w_outputs < 32
-                && hidden.comparators < 64
                 && hidden.watch_phase < 4
                 && hidden.starting.iter().all(|left| *left <= 4 << 64)
                 && (1..=256).contains(&hidden.sci_counter),
@@ -231,12 +225,9 @@ impl<'a> Reader<'a> {
     pub fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.bytes(1)?[0])
     }
+    /// A flag is set when nonzero.
     pub fn flag(&mut self) -> Result<bool, Error> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Error::Corrupt("save-state flag is neither 0 nor 1")),
-        }
+        Ok(self.u8()? != 0)
     }
     pub fn u16(&mut self) -> Result<u16, Error> {
         Ok(u16::from_le_bytes(

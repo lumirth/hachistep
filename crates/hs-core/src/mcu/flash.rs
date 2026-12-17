@@ -20,6 +20,8 @@ const P: u8 = 1;
 // 7 ms of programming or 100 ms of erasing traverses the nominal charge range.
 const FULL: u64 = (100 * ((7u128 << 64) / 1000)) as u64;
 type Pulse = (bool, usize, usize, Time);
+/// One page of `Flash::exposure`.
+pub(crate) const EXPOSURE: usize = 2 + PAGE * 8 * 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChargePage {
@@ -64,14 +66,17 @@ impl Charges {
         };
         &mut self.pages[index]
     }
+    fn nominal(byte: u8, bit: usize) -> u64 {
+        if byte & (1 << bit) == 0 {
+            FULL
+        } else {
+            0
+        }
+    }
     fn charge(&self, address: usize, bit: usize, byte: u8) -> u64 {
         let index = self.indices[address / PAGE];
         if index == u16::MAX {
-            if byte & (1 << bit) == 0 {
-                FULL
-            } else {
-                0
-            }
+            Self::nominal(byte, bit)
         } else {
             self.pages[usize::from(index)].cells[(address % PAGE) * 8 + bit]
         }
@@ -603,5 +608,38 @@ impl Flash {
     pub(crate) fn load_state(&mut self, io: &crate::save_state::Io) {
         self.enabled = io.get(0xf02b) & 0x80 != 0;
         self.power_down_disabled = self.enabled && io.get(0xf022) & 0x80 != 0;
+    }
+    /// Pages whose cells hold charge their bytes don't show, as left by
+    /// pulses too short to change a byte: each page's address, then each
+    /// cell's charge, byte by byte from bit 0, in units where `FULL` is the
+    /// charge of a programmed cell.
+    pub(crate) fn exposure(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        for page in &self.charges.pages {
+            let at = usize::from(page.address);
+            let nominal = |i: usize| Charges::nominal(self.bytes[at + i / 8], i % 8);
+            if page.cells.iter().enumerate().all(|(i, q)| *q == nominal(i)) {
+                continue;
+            }
+            b.extend_from_slice(&page.address.to_le_bytes());
+            for q in page.cells {
+                b.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+        b
+    }
+    pub(crate) fn load_exposure(&mut self, b: &[u8]) -> Result<(), Error> {
+        for record in b.as_chunks::<EXPOSURE>().0 {
+            let address = usize::from(u16::from_le_bytes([record[0], record[1]]));
+            crate::state::require(
+                address % PAGE == 0 && address < FLASH_SIZE,
+                "invalid flash exposure page",
+            )?;
+            let page = self.charges.page(address, &self.bytes);
+            for (q, b) in page.cells.iter_mut().zip(record[2..].as_chunks::<8>().0) {
+                *q = u64::from_le_bytes(*b).min(FULL);
+            }
+        }
+        Ok(())
     }
 }

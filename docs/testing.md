@@ -71,7 +71,8 @@ behavioral result stays beside each speed. Every command needs a new output dire
 ## Check save states
 
 `save_state_check` captures save states at twelve points through each hachiware
-guest, loads them and runs both walkers on with the same inputs; RAM, display,
+guest, and through its own guest that programs flash in pulses too short to
+change a byte, loads them and runs both walkers on with the same inputs; RAM, display,
 registers, flash, EEPROM, sensor calibration and every event must match, and
 capturing the loaded walker must give the same bytes. CI runs it.
 Build the fixtures with `python3 build.py out/fixtures` in hachiware, then:
@@ -82,7 +83,7 @@ cargo run --release -p hs-core --example save_state_check -- firmware.bin save.b
 ```
 
 The second form does the same through a retail session with menus and a walk.
-`--strip hosc,hbma,hlcd` first removes those [model refinements](save-state.md#model-refinements),
+`--strip hosc,hbma,hlcd,hfla` first removes those [model refinements](save-state.md#model-refinements),
 as a reader without them sees the state, and reports how continuations diverge
 instead of failing. `refinement_check` measures the same on retail firmware
 through a walk of a given length, comparing steps, watts, RAM, EEPROM and display
@@ -97,10 +98,10 @@ A capture may be refused only while a guest holds a test fixture or for the work
 version 1 cannot hold (a power change, an IIC2 transfer, flash programming); any
 other refusal fails the check.
 
-`tools/pwstate.py`, written from [save-state.md](save-state.md) alone, checks that
-the specification describes the format: after changing the format, regenerate
-`tools/pwstate-fixtures` with the `pwstate_fixtures` example, then judge and
-rewrite each fixture. Every fixture must come out exact and identical:
+`tools/pwstate.py` checks that the specification describes the format: after
+changing the format, regenerate `tools/pwstate-fixtures` with the
+`pwstate_fixtures` example, then judge and rewrite each fixture. Every fixture
+must load and rewrite identically:
 
 ```sh
 for f in tools/pwstate-fixtures/*.pwstate; do

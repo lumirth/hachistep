@@ -887,7 +887,7 @@ impl Ssu {
         let flags = r.u16()?;
         let (tx, rx, edges, shifted, sampled) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?);
         crate::state::require(
-            flags < 0x80 && edges <= 16 && shifted <= 8 && sampled <= 8,
+            edges <= 16 && shifted <= 8 && sampled <= 8,
             "invalid SSU activity",
         )?;
         let has_next = r.flag()?;
