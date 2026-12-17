@@ -44,12 +44,20 @@ pub(crate) fn create(cx: &mut App) -> Option<Entity<Updater>> {
                 std::thread::spawn(move || gpui_updater_pre::install::remove_leftovers(&root));
             }
         }
+        // The feed carries the portable .exe and the tarball, which also
+        // update an installed copy in place. An AppImage or a Flatpak
+        // updates the way it was installed.
+        if std::env::var_os("APPIMAGE").is_some() || std::env::var_os("FLATPAK_ID").is_some() {
+            return None;
+        }
+        let format = if cfg!(windows) { "exe" } else { "tar.gz" };
         let version = Version::parse(env!("CARGO_PKG_VERSION")).ok()?;
         Some(cx.new(|cx| {
             Updater::new(
                 StaticManifestSource::new(ENGINE_FEED)
                     .os(std::env::consts::OS)
-                    .arch(std::env::consts::ARCH),
+                    .arch(std::env::consts::ARCH)
+                    .format(format),
                 EngineConfig::new(version)
                     .ed25519_public_key(key)
                     .verification(Verification::Strict),

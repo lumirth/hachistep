@@ -4,8 +4,10 @@
 )]
 extern crate gpui_kit as gpui;
 mod about;
+mod associations;
 mod commands;
 mod firmware;
+mod instance;
 mod instruments;
 mod lcd;
 mod macos;
@@ -423,6 +425,7 @@ fn main() {
     let mut firmware = None;
     let mut eeprom = None;
     let mut watch_firmware = false;
+    let mut files = Vec::new();
     let mut args = std::env::args_os().skip(1);
     while let Some(argument) = args.next() {
         match argument.to_str() {
@@ -430,15 +433,25 @@ fn main() {
             Some("--eeprom") => eeprom = args.next().map(PathBuf::from),
             Some("--watch-firmware") => watch_firmware = true,
             Some("--help") => {
-                println!("hachistep [--firmware FILE [--eeprom FILE]] [--watch-firmware]");
+                println!(
+                    "hachistep [FILE...]\nhachistep --firmware FILE [--eeprom FILE] [--watch-firmware]"
+                );
                 return;
             }
-            _ => {
-                eprintln!("Unknown argument: {}", argument.to_string_lossy());
+            Some(flag) if flag.starts_with("--") => {
+                eprintln!("Unknown option: {flag}");
                 std::process::exit(2);
             }
+            _ => files.push(PathBuf::from(argument)),
         }
     }
+    let listening = if cfg!(target_os = "macos") || firmware.is_some() {
+        None
+    } else if instance::hand_off(&files) {
+        return;
+    } else {
+        instance::listen()
+    };
     let launch = match (firmware, eeprom) {
         (Some(firmware), eeprom) => Some(Launch::Open {
             source: eeprom.map_or(hs_runtime::Source::Blank, hs_runtime::Source::Eeprom),
@@ -457,7 +470,7 @@ fn main() {
         }
     };
     let platform = gpui_kit::platform::current_platform(false);
-    let initial_files = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let initial_files = std::rc::Rc::new(std::cell::RefCell::new(files));
     let open_context = std::rc::Rc::new(std::cell::RefCell::new(None::<AsyncApp>));
     let application = Application::with_platform(platform.clone()).with_assets(Assets);
     let pending_files = initial_files.clone();
@@ -552,6 +565,24 @@ fn main() {
         cx.on_action(application_action);
         macos::install(cx);
         *open_context.borrow_mut() = Some(cx.to_async());
+        if let Some(launches) = listening {
+            cx.spawn(async move |cx| loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                while let Ok(paths) = launches.try_recv() {
+                    cx.update(|cx| {
+                        if paths.is_empty() {
+                            new_window(cx, None);
+                        } else {
+                            open_paths(paths, cx);
+                        }
+                        cx.activate(true);
+                    });
+                }
+            })
+            .detach();
+        }
         let paths = initial_files.take();
         let restored = restore_workspace(cx);
         if !paths.is_empty() {

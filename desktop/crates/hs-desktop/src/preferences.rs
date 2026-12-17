@@ -146,6 +146,10 @@ pub(crate) struct Settings {
     error: Option<String>,
     margin: Entity<InputState>,
     firmware_error: Option<String>,
+    /// Whether .hachi and .pwstate files open with this copy, where it can
+    /// register itself; read once as the window opens.
+    associated: Option<bool>,
+    associate_error: Option<String>,
     target: Option<WeakEntity<crate::player::PlayerView>>,
     pad_sequence: u64,
     _subscriptions: Vec<Subscription>,
@@ -240,6 +244,8 @@ impl Settings {
             error: None,
             margin,
             firmware_error: None,
+            associated: crate::associations::available().then(crate::associations::registered),
+            associate_error: None,
             target,
             pad_sequence: 0,
             _subscriptions: subscriptions,
@@ -804,6 +810,36 @@ impl Settings {
                                     })),
                             ),
                     )
+                    .when_some(self.associated, |root, associated| {
+                        root.child(
+                            h_flex()
+                                .justify_between()
+                                .gap_4()
+                                .child("Open .hachi and .pwstate files with hachistep")
+                                .child(
+                                    Switch::new("associations")
+                                        .accessibility_label(
+                                            "Open .hachi and .pwstate files with hachistep",
+                                        )
+                                        .checked(associated)
+                                        .on_change(cx.listener(|view, enabled: &bool, _, cx| {
+                                            let result = if *enabled {
+                                                crate::associations::register()
+                                            } else {
+                                                crate::associations::remove()
+                                            };
+                                            view.associate_error =
+                                                result.err().map(|error| format!("{error:#}"));
+                                            view.associated =
+                                                Some(crate::associations::registered());
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when_some(self.associate_error.clone(), |root, error| {
+                        root.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                    })
                     .child(
                         h_flex()
                             .justify_between()

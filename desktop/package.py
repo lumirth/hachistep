@@ -134,12 +134,42 @@ def main():
                 "CFBundleVersion": version.split("-")[0],
                 "LSMinimumSystemVersion": "11.0",
                 "NSHighResolutionCapable": True,
-                "CFBundleDocumentTypes": [{
-                    "CFBundleTypeName": "Pokéwalker image",
-                    "CFBundleTypeRole": "Editor",
-                    "LSHandlerRank": "Alternate",
-                    "CFBundleTypeExtensions": ["bin", "rom", "eeprom"],
-                }],
+                # .hachi and .pwstate are hachistep's own; raw images are
+                # opened by whatever else the user picks for them.
+                "UTExportedTypeDeclarations": [
+                    {
+                        "UTTypeIdentifier": "me.kukas.hachistep.hachi",
+                        "UTTypeDescription": "hachistep file",
+                        "UTTypeConformsTo": ["public.data"],
+                        "UTTypeTagSpecification": {"public.filename-extension": ["hachi"]},
+                    },
+                    {
+                        "UTTypeIdentifier": "me.kukas.hachistep.pwstate",
+                        "UTTypeDescription": "Pokéwalker save state",
+                        "UTTypeConformsTo": ["public.data"],
+                        "UTTypeTagSpecification": {"public.filename-extension": ["pwstate"]},
+                    },
+                ],
+                "CFBundleDocumentTypes": [
+                    {
+                        "CFBundleTypeName": "hachistep file",
+                        "CFBundleTypeRole": "Editor",
+                        "LSHandlerRank": "Owner",
+                        "LSItemContentTypes": ["me.kukas.hachistep.hachi"],
+                    },
+                    {
+                        "CFBundleTypeName": "Pokéwalker save state",
+                        "CFBundleTypeRole": "Editor",
+                        "LSHandlerRank": "Owner",
+                        "LSItemContentTypes": ["me.kukas.hachistep.pwstate"],
+                    },
+                    {
+                        "CFBundleTypeName": "Pokéwalker image",
+                        "CFBundleTypeRole": "Editor",
+                        "LSHandlerRank": "Alternate",
+                        "CFBundleTypeExtensions": ["bin", "rom", "eeprom"],
+                    },
+                ],
             }, file)
         if args.sign:
             sign_mac_app(app)
