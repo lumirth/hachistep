@@ -1,6 +1,6 @@
 <img src="assets/logo.svg" alt="hachistep" width="250">
 
-hachistep is an alpha Pokéwalker emulator core written in Rust. It aims to be accurate enough to facilitate custom firmware development, and performant enough for everyday use.
+hachistep is an alpha Pokéwalker emulator core written in Rust. It aims to be accurate enough for custom firmware development, yet performant enough for everyday use.
 
 [Download for macOS, Windows or Linux](https://github.com/lumirth/hachistep/releases/latest)
 
