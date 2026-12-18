@@ -1,16 +1,16 @@
 # Save-state fixtures
 
-Save states in [format](../../docs/save-state.md) version 1, captured from
-[hachiware](https://github.com/lumirth/hachiware) guests with a blank EEPROM, so
-they hold no private firmware or save.
+These [version 1 states](../../docs/save-state.md) use [hachiware](https://github.com/lumirth/hachiware)
+guest programs and a blank EEPROM. They contain no private firmware or save data.
 
-| File | Holds |
+| File | What it tests |
 | --- | --- |
-| `idle.pwstate` | Every required chunk, `FLSH`, the refinements and `time`, with nothing under way |
-| `idle-without-flash.pwstate` | The same without `FLSH`; `timer-b1-live-load-and-mode.bin` is its firmware |
-| `eeprom-write.pwstate` | `EEPA` during a page write cycle, and `SENA` during sensor start-up |
-| `display-command.pwstate` | `SSUA`, `LCDA` and `SENA` |
-| `infrared.pwstate` | `SCIA` during an infrared transmission, and `SENA` |
+| `idle.pwstate` | Required chunks, `FLSH`, refinements, and `time` with no active operation |
+| `idle-without-flash.pwstate` | A reader supplies `timer-b1-live-load-and-mode.bin` in place of `FLSH` |
+| `eeprom-write.pwstate` | `EEPA` during a page write and `SENA` during sensor startup |
+| `display-command.pwstate` | `SSUA`, `LCDA`, and `SENA` during a display command |
+| `infrared.pwstate` | `SCIA` during transmission and `SENA` |
 
-`crates/hs-core/examples/pwstate_fixtures.rs` wrote them. Regenerate them when
-the draft format changes; once a release writes it, keep old ones as well.
+The [fixture generator](../../crates/hs-core/examples/pwstate_fixtures.rs)
+captures each guest while the relevant operation is active. Released
+fixtures stay available for [compatibility checks](../../docs/testing.md#check-the-file-format-independently).

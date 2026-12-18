@@ -1,77 +1,104 @@
 # Pokéwalker save states
 
-A save state holds one running Pokéwalker: CPU registers, RAM, peripheral
-registers, the counters the datasheets describe, the flash, the EEPROM, the
-sensor, the display, the levels on its inputs, and any transfer or write under
-way, whatever firmware runs. This document specifies the format for writers and
-readers. `tools/pwstate.py` implements it separately from hachistep: it checks,
-shows, rewrites, strips and recovers save states.
+Version 1 of `.pwstate` describes one running Pokéwalker. A `.hachi` document
+uses the same container and adds desktop options. The same rules apply to
+retail and custom firmware.
 
-Format version 1 is a draft until a hachistep release writes it. Files written
-before then may not load.
+- [Writing](#writing) defines the capture boundary.
+- [Reading](#reading) distinguishes corruption, unsupported data, and recovery.
+- [Container](#container) defines the header, checksum, and field encodings.
+- [Critical chunks](#critical-chunks) hold device state. [Activity chunks](#activity-chunks)
+  describe work in progress.
+- [Model refinements](#model-refinements) preserve timing and analog details.
+  [Ancillary chunks](#ancillary-chunks) carry optional context.
+
+The [Python reader](../tools/pwstate.py) implements the format independently.
+The [fixtures](../tools/pwstate-fixtures/README.md) include unfinished writes
+and transfers.
 
 ## Writing
 
-A writer captures between CPU instructions, or while the CPU sleeps (sleep,
-subsleep, watch or standby mode). An instruction begun without an access yet
-counts as between instructions and is captured as it began. Pending interrupts
-are their flag bits in `IO  ` and `HIDN`. A reader fetches the word at PC from
-memory, so a writer whose CPU already fetched a different word, because the
-code changed under it, captures after the next instruction.
+### Capture boundary
 
-The nine required chunks hold the whole walker. Everything else is written only
-when it applies:
+A writer captures between instructions or while the CPU is in sleep,
+subsleep, watch, or standby mode. An instruction that hasn't accessed the
+bus yet counts as unstarted. Pending interrupts survive as flags in `IO  `
+and `HIDN`.
 
-- `FLSH` unless the flash still matches the firmware `INFO` names; a reader of
-  a file without it needs that firmware.
-- An [activity chunk](#activity-chunks) for each operation under way.
-- [Refinements](#model-refinements) for a writer that models what they hold.
-- [Ancillary chunks](#ancillary-chunks) as the writer likes.
+A reader fetches the next instruction from memory at the saved PC. If code
+changed after the CPU fetched that word, the writer waits until the CPU
+executes the prefetched instruction. Otherwise the reader would execute
+different code.
 
-Integers are little-endian unless a field says otherwise; a field with no stated
-width is one byte. A flag is set when nonzero. A writer writes 0 in bits and
-bytes a field doesn't name, and a reader ignores them. Times without a unit are
-in 2⁻⁶⁴ s.
+`Machine::capture` finishes the current instruction. Version 1 cannot
+represent a supply or reset transition, flash programming, or an IIC2 transfer.
+hachistep returns `Busy` in those cases. Retail firmware never programs
+flash, and the board has no IIC2 device.
 
-hachistep's `Machine::capture` finishes the instruction under way, then captures.
-It refuses with `Busy` during a supply or reset transition, flash programming or
-an IIC2 transfer, which this version can't hold. Retail firmware never programs
-its flash, and the board has no IIC2 device.
+### Chunk selection
+
+Every file contains the nine required chunks listed [below](#chunk-classes).
+Additional chunks depend on the device at capture.
+
+- `FLSH` is mandatory when current flash differs from the original firmware.
+  Otherwise a writer may omit it. The reader then needs that firmware.
+- Each operation in progress requires its activity chunk.
+- A writer includes refinements for the details it models.
+- Other ancillary chunks are optional.
+
+Writers replace files atomically so a crash leaves the previous file intact.
 
 ## Reading
 
-A reader judges a file in three steps:
+### Validation order
 
-1. The container: the header's magic, the chunks' framing and the checksum,
-   the same in every format version. A failure is corrupt.
-2. Support: the format version, the header flags, the tag of every critical
-   chunk, and `INFO`'s hardware. One the reader doesn't know is unsupported.
-3. The contents: every required chunk present, at least as long as this
-   document says, with every field in its stated range. A failure is corrupt.
+The first failed check determines the result.
 
-A reader refuses a corrupt or unsupported file. It loads any other, starting
-each refinement it lacks, or whose revision it doesn't know, as
-[Model refinements](#model-refinements) says. Missing refinements leave the
-firmware a walker the hardware could have been, with timing that can differ
-from the original.
+| Order | Check | Failure |
+| --- | --- | --- |
+| 1. Container | Magic, framing, unique tags, and final checksum | Corrupt |
+| 2. Support | Version, flags, critical tags, and hardware in `INFO` | Unsupported |
+| 3. Contents | Required chunks, minimum lengths, and field ranges | Corrupt |
 
-From a file that passes step 1 with a whole `EEPR` and `SENS`, a reader may
-offer recovery, as an explicit user choice: it takes the EEPROM, its status
-bits, the sensor calibration, and `FLSH` or the firmware, and starts the walker
-from power-on. Steps since the last hourly save, today's steps, RAM and the
-clock are lost.
+A reader refuses both corrupt and unsupported files. An unknown refinement
+revision uses the [fallback for that refinement](#model-refinements).
+The restored machine can then differ in timing from the original.
 
-A reader sets each chip to the chunks' values and continues from there, on a
-clock that starts wherever it likes. hachistep continues from `time`, or starts
-at one second without it, so each oscillator's last edge before capture still
-has a time. The supply rail, the analog comparators and the A/D converter start
-settled; serial lines start at their captured levels without an edge. A reader
-refuses a firmware image given with a state unless it matches `INFO`'s hash,
-even when `FLSH` makes it unnecessary.
+If the caller supplies firmware, its SHA-256 must match `INFO` even when
+`FLSH` is present. Flash in `FLSH` can differ from the original firmware
+after the walker programs itself.
+
+### Resumption
+
+A reader restores the recorded chip state. The supply rail, comparators,
+and ADC start settled. Serial lines start at their saved levels without
+generating an edge.
+
+The reader chooses the origin of its emulated clock. hachistep resumes at
+`time` if present. Otherwise it starts at one second so the last oscillator
+edge before capture still has a representable timestamp.
+
+### Recovery
+
+A valid container with complete `EEPR` and `SENS` chunks can support recovery
+even if the reader can't resume execution. Recovery requires an explicit user
+choice. It starts a fresh walker with the EEPROM, persistent status bits,
+sensor calibration, and either `FLSH` or the original firmware.
+
+**Recovery loses RAM, the clock, today's steps, and progress since the last
+hourly save.** Recovery requires a successful container check.
 
 ## Container
 
-The file starts with a 12-byte header:
+### Field encodings
+
+Integers are little-endian unless a field specifies otherwise. Fields without
+a width occupy one byte. Any nonzero flag is set. Unspecified bits and bytes
+are zero on write and ignored on read. Times without a unit count 2⁻⁶⁴ seconds.
+
+### Header
+
+The first 12 bytes identify the format.
 
 | Bytes | Field |
 | --- | --- |
@@ -79,17 +106,24 @@ The file starts with a 12-byte header:
 | 8–9 | Format version, 1 |
 | 10–11 | Flags, 0; any other value is unsupported |
 
-Chunks follow. Each is a four-byte tag of printable ASCII, a `u32` payload
-length, and the payload. A chunk appears at most once, in any order, and may grow
-at its end in a later version: a reader ignores bytes past the fields it knows. A
-critical chunk, or a refinement in a revision the reader knows, shorter than
-this document's length is corrupt; a reader skips a shorter ancillary chunk. The
-last chunk is `SUM `, 32 bytes: the SHA-256 of every byte before its tag. A file
-whose sum is missing or differs, or that continues past it, is corrupt. A writer
-replaces a file atomically, so a crash leaves the previous file whole.
+### Chunk framing
 
-An uppercase first byte marks a critical chunk, which a reader must know; any
-other marks an ancillary one, which a reader may skip:
+Each chunk starts with a four-byte printable ASCII tag, then a `u32` payload
+length and that many payload bytes. Spaces in tags are significant. Tags
+are unique. Chunks may appear in any order except for the checksum.
+
+`SUM ` must come last. Its 32-byte payload is the SHA-256 of all bytes
+before the `SUM ` tag. A missing checksum, a mismatch, or any trailing data
+makes the file corrupt.
+
+Readers ignore extra bytes at the end of a known payload. A short critical
+chunk or a short refinement of a known revision makes the file corrupt.
+Readers skip other short ancillary chunks.
+
+### Chunk classes
+
+An uppercase first byte marks a critical tag. A reader must understand
+every critical tag. All other tags are ancillary and may be skipped.
 
 | Kind | Tags | A reader without it |
 | --- | --- | --- |
@@ -98,8 +132,8 @@ other marks an ancillary one, which a reader may skip:
 | Refinement | `hosc`, `hbma`, `hlcd`, `hfla` | Starts that part afresh |
 | Ancillary | `wall`, `cond`, `time` | Skips it |
 
-Other writers may add ancillary chunks of their own: hachistep's desktop keeps
-its window options in `desk`.
+Applications can define their own ancillary chunks. For example, the
+desktop stores window options in `desk`.
 
 ## Critical chunks
 
@@ -112,10 +146,9 @@ its window options in `desk`.
 
 ### `FLSH`, 49,152 bytes
 
-The flash as it is now. Writers include it by default, so a save state alone is
-a whole walker. A writer may leave it out only when the flash still matches
-`INFO`'s hash; a reader of such a file needs that firmware from elsewhere. A
-frontend omits it to share a state without the firmware.
+This chunk holds the flash at capture. Writers include it by default so the
+file can load on its own. [Chunk selection](#chunk-selection) defines when
+it can be omitted.
 
 ### `CPU `, 37 bytes
 
@@ -136,11 +169,13 @@ On-chip RAM, 0xF780–0xFF7F, in address order.
 
 ### `IO  `, 384 bytes
 
-The register cells at 0xF000–0xF0FF, then 0xFF80–0xFFFF, each as the CPU reads
-it, without the read's side effects. A reader assigns these values rather than
-replaying them as writes. Each bit means what the H8/38606F hardware manual
-says it means. What a read cannot show, such as output latches behind port data
-registers and flags waiting for their clearing write, is in `HIDN`.
+The first 256 bytes cover 0xF000–0xF0FF. The next 128 cover 0xFF80–0xFFFF.
+The values match side-effect-free CPU reads. Each bit has the meaning given
+in the H8/38606F hardware manual.
+
+Readers assign the cells directly. Replaying register writes could trigger
+side effects. `HIDN` holds values that reads can't reveal, such as port
+output latches and flags that await a clearing write.
 
 ### `HIDN`, 81 bytes
 
@@ -168,8 +203,8 @@ State the hardware manual describes that no register shows.
 | 32–79 | Oscillators main, watch, on-chip: each `u128` time until a starting one oscillates, in 2⁻⁶⁴ s; 0 unless starting | 0–4 s |
 | 80 | The main crystal's next start is from cold, after the supply fell | |
 
-A crystal takes up to a few seconds to start after power returns; a state
-captured meanwhile records how long it has left.
+Crystals can take several seconds to start after power returns. Bytes 32–79
+preserve the remaining startup time.
 
 ### `EEPR`, 65,538 bytes
 
@@ -257,18 +292,26 @@ capture doesn't stay held.
 
 ## Activity chunks
 
-An activity chunk is present only while its operation is under way. Absent, the
-part is idle: deselected, nothing shifted, no cycle running. Times use three
-encodings:
+An activity chunk exists only during its operation. An absent chunk means
+the part is idle, with no selection, shift, or write cycle in progress.
+
+### Time encodings
 
 | Encoding | Bytes | Meaning |
 | --- | --- | --- |
-| Later instant | 17 | A flag, set when there is one, then a `u128` time after capture in 2⁻⁶⁴ s |
-| Earlier instant | 16 | A `u128` time before capture in 2⁻⁶⁴ s |
-| Clock wait | 22 | The clock: 0 φ (system clock), 1 the CPU clock, 2 φw, 3 the on-chip oscillator, 4 the main oscillator, 5 φsub; a `u32` divider; then 0 waiting for edges, 1 gated off with edges left, or 2 due at a time; then a `u128`: the edges left, or the time after capture in 2⁻⁶⁴ s |
+| Later instant | 17 | Presence flag followed by a `u128` interval after capture |
+| Earlier instant | 16 | `u128` interval before capture |
+| Clock wait | 22 | Clock and divider, wait mode, and remaining edges or time |
 
-A clock wait counts the edges of its divided clock still to come, so it follows a
-clock switch or gate as the hardware does.
+A clock wait counts edges of the divided clock. If the clock stops or changes,
+the wait follows that change. Its fields appear in this order.
+
+| Bytes | Field |
+| --- | --- |
+| 0 | Clock. 0 φ (system), 1 CPU, 2 φw, 3 on-chip oscillator, 4 main oscillator, 5 φsub |
+| 1–4 | Divider, `u32` |
+| 5 | Mode. 0 waiting for edges, 1 gated with edges left, 2 due at a time |
+| 6–21 | `u128` remaining edges for modes 0 and 1, or interval after capture for mode 2 |
 
 ### `EEPA`, 195 bytes: M95512 command or write cycle
 
@@ -293,8 +336,9 @@ clock switch or gate as the hardware does.
 | 51–178 | Page latch, by address within the page |
 | 179–194 | Bytes of the page written: bit *i* of two `u64`s is byte *i* |
 
-A reader may model cells part-way through a cycle as it likes; hachistep's are
-described in `crates/hs-core/src/devices/nv.rs`.
+The format leaves partially programmed cell values to the reader.
+The [hardware notes](hardware.md#nonvolatile-programming) explain the
+assumptions behind [hachistep's cell model](../crates/hs-core/src/devices/nv.rs).
 
 ### `SSUA`, 30 bytes: SSU frame
 
@@ -311,12 +355,24 @@ described in `crates/hs-core/src/devices/nv.rs`.
 
 ### `SCIA`, 133 bytes: SCI3 character or infrared pulse
 
-Steps count basic-clock halves, the BRC's output edges, from the present half;
-offsets wrap as `u64`. A character is 9 bytes: a flag, set when present; its
-format as six bytes: synchronous, data bits (5, 7 or 8), parity, odd, stop bits
-(1 or 2), and a bit's length in steps (32, or 16 with SEMR's ABCS); then its frame
-as `u16`, start bit first in bit 0. A reader ignores an absent character's
-format, and the receiver's when not receiving.
+One step is half a basic clock cycle, measured at the BRC output. Offsets
+start at the current half-cycle and wrap as `u64`.
+
+Each character occupies nine bytes. Readers ignore the format of an absent
+character. They also ignore the receiver format while the receiver is idle.
+
+| Character byte | Field |
+| --- | --- |
+| 0 | Present flag |
+| 1 | Synchronous flag |
+| 2 | Data bits, 5, 7, or 8 |
+| 3 | Parity enabled |
+| 4 | Odd parity |
+| 5 | Stop bits, 1 or 2 |
+| 6 | Steps per bit, 32 or 16 with SEMR's ABCS |
+| 7–8 | Frame, `u16`, with the start bit at bit 0 |
+
+The following offsets refer to the whole `SCIA` payload.
 
 | Bytes | Field |
 | --- | --- |
@@ -381,34 +437,76 @@ format, and the receiver's when not receiving.
 
 ## Model refinements
 
-Lowercase chunks hold state that hachistep's models keep where the datasheets
-leave the mechanism open. Each is independent of the others and starts with a
-`u16` revision, which changes only when the chunk's contents change meaning; a
-writer whose model changes writes a new revision rather than translating. A
-reader that lacks a refinement, or doesn't know its revision, starts that part
-as the table says.
+Refinements preserve details the datasheets leave open. Each starts with
+an independent `u16` revision. The fields below follow that prefix in
+revision 1. A missing chunk and an unknown revision have the same fallback.
 
-| Tag | Revision 1 contents | Without it |
-| --- | --- | --- |
-| `hosc` | Oscillators main, watch, on-chip: each `u64` time to its next edge in 2⁻⁶⁴ s, then `u64` the remainder of that time in 1/frequency parts of 2⁻⁶⁴ s; 0 while stopped | Each running oscillator's next edge is a whole period after loading |
-| `hbma` | Sensor conversion cycle: `u64` time to its next step, `u64` remainder, then the step within each millisecond's 12 (0 while asleep). Analog front end, for x, y and z in turn: `u64` age (at most 16 ms), `i64` output and `i64` rate of change in 2⁻²⁴ µg. Bandwidth filter, for x, y and z in turn: samples held (up to 64), then the last 64 ADC codes, oldest first, `i16` each | The front end settles at `PINS`' acceleration, every recent sample equals the latest filtered code in the data registers, and the cycle starts at its first step |
-| `hlcd` | Display scan: 1 while running; `u64` time to its next PWM step and `u64` remainder (0 while stopped); the step rate as `u64` numerator and denominator in hertz; duty, icons enabled, initial COM, common reverse, start line and FRC frame count latched at the frame's start; PWM steps per row; row, step and FRC frame; inversion lines in effect, lines counted, 1 while inverted; the segment output latch, two `u64` | The scan starts a frame with the current settings |
-| `hfla` | Flash cells holding charge their bytes don't show, left by programming pulses too short to change a byte: for each such 128-byte page, its address as `u16`, then each cell's charge as `u64`, byte by byte from bit 0, where 0xB333333333333314 is a programmed cell's charge. Written only when some page holds such charge | Every cell holds the charge its byte shows |
+Remainders express fractions of a 2⁻⁶⁴ s tick. A writer without that precision
+writes zero.
 
-The remainders are finer than any hardware measures: a writer without one
-writes 0.
+### `hosc` oscillator phase
+
+For the main, watch, and on-chip oscillators, in that order, each entry has
+two `u64` values. The first is the time to the next edge. The second is its
+remainder in units of 1/frequency of a tick. A stopped oscillator stores zeros.
+
+**Fallback.** Each running oscillator's next edge occurs one period after loading.
+
+### `hbma` sensor history
+
+The payload has three parts in order. Each group of axis records runs from
+x to y to z.
+
+| Part | Fields in order |
+| --- | --- |
+| Conversion cycle | `u64` time to the next step, `u64` remainder, step within the 12 steps per millisecond (0 asleep) |
+| Analog front end, per axis | `u64` age up to 16 ms, `i64` output, `i64` rate of change. The latter two use 2⁻²⁴ µg. |
+| Bandwidth filter, per axis | Sample count up to 64, then 64 `i16` ADC codes, oldest first |
+
+**Fallback.** The analog front end settles at the acceleration in `PINS`.
+Every recent sample equals the latest filtered code in the data registers.
+The cycle starts at its first step.
+
+### `hlcd` display scan
+
+Revision 1 records these groups in order. Each field occupies one byte
+unless a width appears below.
+
+| Group | Fields in order |
+| --- | --- |
+| Clock | Running flag, `u64` time to next PWM step, `u64` remainder. Both time fields are zero while stopped. |
+| Step rate in hertz | `u64` numerator, `u64` denominator |
+| Values latched at frame start | Duty, icons enabled, initial COM, common reverse, start line, FRC frame count |
+| Position | PWM steps per row, row, step, FRC frame |
+| Inversion | Lines in effect, lines counted, inverted flag |
+| Segment output latch | Two `u64` values |
+
+**Fallback.** The scan starts a new frame with the current settings.
+
+### `hfla` residual flash charge
+
+A short programming pulse can change a cell's charge without changing the
+stored bit. This chunk appears only when at least one page has residual charge.
+
+Each affected 128-byte page starts with its `u16` address. Each cell then
+has a `u64` charge, in byte order starting at bit 0 of each byte.
+A programmed cell has charge `0xB333333333333314`.
+
+**Fallback.** Each cell holds the charge implied by its stored bit.
 
 ## Ancillary chunks
 
-| Tag | Contents |
-| --- | --- |
-| `wall` | When the state was captured: `i64` Unix milliseconds, then `i16` minutes east of UTC, so a loader can tell how much real time has passed |
-| `cond` | The board as built, when it differs from a Pokéwalker's: crystal frequencies in hertz, `u64` each for main, watch and on-chip oscillator, then the battery-sensing drop in millivolts, `u16` |
-| `time` | The writer's emulated time at capture, `u128` in 2⁻⁶⁴ s since its walker was powered, so a reader can keep one timeline across a save and load |
+| Tag | Fields in order | Purpose |
+| --- | --- | --- |
+| `wall` | `i64` Unix milliseconds, `i16` minutes east of UTC | Elapsed real time since capture |
+| `cond` | Main, watch, and on-chip oscillator frequencies in hertz as three `u64` values, then `u16` battery-sense drop in millivolts | Board conditions that differ from a Pokéwalker |
+| `time` | `u128` emulated time since power-on in 2⁻⁶⁴ s | One device timeline across capture and resume |
 
 ## Changing the format
 
-A change that only adds fields at a chunk's end, or adds an ancillary chunk,
-keeps the version. A new kind of activity is a new critical chunk, which older
-readers refuse as unsupported rather than misread. A change to a refinement
-takes a new revision. Anything else takes a new format version.
+| Change | Compatibility rule |
+| --- | --- |
+| Append fields or add an ancillary chunk | Keep the format version. Older readers skip the additions. |
+| Add a kind of device activity | Add a critical chunk. Older readers reject states that contain it as unsupported. |
+| Change the meaning of a refinement | Increment that chunk's revision. Older readers use its fallback. |
+| Any other change | Increment the format version. |

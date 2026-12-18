@@ -1,125 +1,133 @@
-# Check hachistep with hachiware
+# Check a change to hachistep
 
-[hachiware](https://github.com/lumirth/hachiware) checks hardware behavior through
-guest programs and complete firmware sessions. `tools/hachiware_adapter.py` connects
-hachistep to it. Reuse existing coverage; add a check for a bug fix only when it
-exposes a genuine behavioral gap.
-
-CI runs the full diagnostic suite from a pinned hachiware revision when core or
-adapter code changes. Each run retains its results in the `hachiware` artifact.
-Desktop changes get native builds and runtime session tests on macOS, Windows, and
-Linux.
+Choose the smallest check that can expose the failure. Reuse completed
+checks unless the change or a new observation invalidates them.
 
 ## Check desktop sessions
 
-Run the runtime session tests without retail firmware:
+Run the desktop tests without retail firmware from the hachistep checkout.
 
 ```sh
 cargo test --manifest-path desktop/Cargo.toml --workspace --locked
 ```
 
-They run small H8/300H programs through `hs-runtime`, the session layer the desktop
-uses: an imported EEPROM left untouched while the session document carries the
-work through a firmware rebuild, an earlier version's `.hachistep` file applied on
-import, every session kept at quit and reopened without firmware, a current
-document kept as a link, a document changed elsewhere never overwritten by a kept
-copy or autosave, a quick-look launch keeping nothing, nothing held after opening,
-a failed save leaving the walker open, a faulted walker still closing, slots
-with undo that leaves a linked peer alone and refuses other firmware, an undoable
-firmware reload, and a file without firmware opening with the firmware it names or
-the firmware the user picks. Desktop tests beside the code cover screenshot scaling,
-finding a file's palette in the library, and a second launch handing its files to
-the running app. Check windows, menus, audio output, file opening, installers and
-melonDS links by hand on each platform.
+Use these tests for save and recovery behavior, firmware changes, linked
+walkers, slots, and undo. The runtime tests run small H8 programs. They
+don't drive native windows.
+
+For a change to file opening, use copies of two saved walkers on each
+affected platform.
+
+1. Open the first `.hachi` file from the file manager. Check that the walker runs.
+2. Reopen it from **File → Open Recent**. Check that the same window comes
+   forward without a second walker or an empty launcher.
+3. Open the second file. Check that both walkers remain open.
+4. Close both walkers. From a new window, select the first file under **Recent**.
+   Check that the launcher becomes the walker.
+
+Check native menus, audio, installers, and melonDS links on the platforms
+a change affects. CI builds and tests the desktop on macOS, Windows, and Linux.
 
 ## Check hardware behavior
 
-Build hachistep in release mode using the [build guide](build.md). From the parent of
-that checkout, clone hachiware beside it and run the diagnostics:
+[Build the release CLI](build.md#build-the-core-and-cli).
+From the parent of the hachistep checkout, clone [hachiware](https://github.com/lumirth/hachiware)
+beside it. Use Python 3.10 or newer. `uv run` selects the configured version.
 
 ```sh
 git clone https://github.com/lumirth/hachiware.git
 cd hachiware
 uv run bench.py run --skip-workloads --out out/diagnostics \
-  --target hachistep ../hachistep/tools/hachiware_adapter.py ../hachistep/target/release/hachistep
+	--target hachistep ../hachistep/tools/hachiware_adapter.py ../hachistep/target/release/hachistep
 ```
 
-hachiware needs Python 3.10 or newer; `uv run` selects its configured version.
-The report groups results by hardware block. For a narrower investigation, the
-[diagnostic guide](https://github.com/lumirth/hachiware/blob/main/docs/diagnostics.md)
-shows how to select a case and inspect its observations.
+Find the affected hardware block in the report. To isolate a case, follow
+the [diagnostic guide](https://github.com/lumirth/hachiware/blob/main/docs/diagnostics.md).
+For changes to the core or adapter, CI runs a pinned revision of hachiware.
+Download the `hachiware` artifact for the results.
 
 ## Check a continuation
 
-A session captured while the firmware saves has to continue exactly: the capture
-holds the EEPROM transaction and write cycle under way, and the resumed walker has
-to match one that never stopped. From the hachiware directory:
+From the hachiware directory, compare a resumed walker with an uninterrupted
+run. For example, saving during an EEPROM write must preserve the transaction
+and the remaining write time.
 
 ```sh
 uv run session.py --firmware /path/to/firmware.bin --eeprom /path/to/eeprom.bin \
-  --quick --chunk-us 1000 --out out/sessions \
-  --target hachistep ../hachistep/tools/hachiware_adapter.py ../hachistep/target/release/hachistep
+	--quick --chunk-us 1000 --out out/sessions \
+	--target hachistep ../hachistep/tools/hachiware_adapter.py ../hachistep/target/release/hachistep
 ```
 
-The runner compares state and event history with uninterrupted execution. The
-[session guide](https://github.com/lumirth/hachiware/blob/main/docs/sessions.md)
-covers image requirements and gameplay checks.
+Compare both state and event history. See the [session guide](https://github.com/lumirth/hachiware/blob/main/docs/sessions.md)
+for image requirements and gameplay checks.
 
-## Measure the affected work
+## Measure performance
 
-The [benchmark guide](https://github.com/lumirth/hachiware/blob/main/docs/benchmark.md)
-compares individual workload speeds with PocketWalker. Keep the whole table when
-reporting a result, so a gain in one workload doesn't hide a cost in another. The
-behavioral result stays beside each speed. Every command needs a new output directory.
+Follow the [benchmark guide](https://github.com/lumirth/hachiware/blob/main/docs/benchmark.md).
+Use a new output directory for each run. Report the complete table with
+each workload's speed relative to PocketWalker and its behavioral result.
+A faster workload can hide a regression elsewhere.
 
 ## Check save states
 
-`save_state_check` captures save states at twelve points through each hachiware
-guest, and through its own guest that programs flash in pulses too short to
-change a byte, loads them and runs both walkers on with the same inputs; RAM, display,
-registers, flash, EEPROM, sensor calibration and every event must match, and
-capturing the loaded walker must give the same bytes. CI runs it.
-Build the fixtures with `python3 build.py out/fixtures` in hachiware, then:
+In hachiware, run `python3 build.py out/fixtures`. Return to the hachistep
+checkout and run the guest comparison. For a retail walk with menus, use
+the second command with your own images.
 
 ```sh
 cargo run --release -p hs-core --example save_state_check -- ../hachiware/out/fixtures
 cargo run --release -p hs-core --example save_state_check -- firmware.bin save.bin
 ```
 
-The second form does the same through a retail session with menus and a walk.
-`--strip hosc,hbma,hlcd,hfla` first removes those [model refinements](save-state.md#model-refinements),
-as a reader without them sees the state, and reports how continuations diverge
-instead of failing.
+The guest check captures at twelve points per guest. It also covers short
+flash pulses that leave charge without changing a byte. CI runs this check.
 
-A capture may be refused only while a guest holds a test fixture or for the work
-version 1 cannot hold (a power change, an IIC2 transfer, flash programming); any
-other refusal fails the check.
+After loading, the original and restored walkers must agree on RAM, display
+RAM, registers, flash, EEPROM, sensor data, and every event. A second capture
+must reproduce the same bytes. Only an active test fixture, power change,
+IIC2 transfer, or flash operation can excuse a refused capture.
 
-`tools/pwstate.py` checks that the specification describes the format: after
-changing the format, regenerate `tools/pwstate-fixtures` with the
-`pwstate_fixtures` example, then judge and rewrite each fixture. Every fixture
-must load and rewrite identically:
+To check a reader that skips [model refinements](save-state.md#model-refinements),
+insert `--strip hosc,hbma,hlcd,hfla` after `--` and before the file paths.
+This mode reports divergence instead of failing on it.
+
+### Check the file format independently
+
+After a format change, generate new fixtures in a fresh directory. Keep
+[released fixtures](../tools/pwstate-fixtures/README.md) for compatibility checks.
 
 ```sh
-for f in tools/pwstate-fixtures/*.pwstate; do
-  python3 tools/pwstate.py check "$f" && python3 tools/pwstate.py rewrite "$f" /tmp/out.pwstate
+mkdir -p out/new-fixtures
+cargo run --release -p hs-core --example pwstate_fixtures -- ../hachiware/out/fixtures out/new-fixtures
+```
+
+Check both sets with the independent Python reader. Each file must pass
+validation and reproduce the input byte for byte.
+
+```sh
+mkdir -p out
+for f in tools/pwstate-fixtures/*.pwstate out/new-fixtures/*.pwstate; do
+	python3 tools/pwstate.py check "$f" || exit 1
+	python3 tools/pwstate.py rewrite "$f" out/rewrite.pwstate || exit 1
 done
 ```
 
 ## Check retail catch-up, infrared bytes and the C interface
 
-These run the retail firmware from your own images:
+Use your own retail images. For the infrared and C examples, use a save
+with a Pokémon on a stroll. Each check exits nonzero on a mismatch.
 
 ```sh
-cargo run --release -p hs-retail --example rom_check -- firmware.bin save.bin...
+cargo run --release -p hs-retail --example rom_check -- firmware.bin save.bin
 cargo run --release -p hs-ir --example peer_bytes -- firmware.bin save-with-pokemon.bin 3
 cargo build --release -p hs-ffi
 cc -std=c11 -I crates/hs-ffi/include crates/hs-ffi/examples/walker.c \
-  target/release/libhachistep.a -o walker && ./walker firmware.bin save-with-pokemon.bin
+	target/release/libhachistep.a -o walker
+./walker firmware.bin save-with-pokemon.bin
 ```
 
-`rom_check` compares instant catch-up with the firmware running through the same
-hours. `peer_bytes` carries peer play over bytes, then plays again replacing both
-walkers by their loaded save states every 3 ms, mid-transfer included. `walker` is a frontend loop
-over the C interface: peer play over bytes, a save state loaded and run beside the
-original, and catch-up. Each exits nonzero on a mismatch.
+- `rom_check` compares catch-up with the firmware running through the same hours.
+- `peer_bytes` compares peer play with a run that reloads both walkers every
+  3 ms, including during a transfer.
+- `walker` exercises peer play, a restored walker alongside its original,
+  and catch-up through the C interface.

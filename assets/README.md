@@ -1,5 +1,15 @@
 # Artwork
 
-`glyph.svg`, `logo.svg`, and `logo-stacked.svg` are the current brand artwork. The other logo SVGs retain alternate compositions and colors.
+The current brand assets are [the glyph](glyph.svg), [the wordmark](logo.svg),
+and [the stacked logo](logo-stacked.svg). Other SVGs preserve alternate
+layouts and colors.
 
-`icons/` contains platform artwork, Apple editing layers, and native resources. Desktop builds use `macos/icon.png`, `macos/icon.icns`, and `windows/icon.ico`. The other platform and appearance resources are retained for future use.
+The desktop build uses these files under [icons](icons/).
+
+| Platform | Files |
+| --- | --- |
+| macOS | `macos/icon.png` and `macos/icon.icns` |
+| Windows | `windows/icon.ico` |
+
+The directory also holds editable Apple layers and alternate platform
+and appearance resources.
