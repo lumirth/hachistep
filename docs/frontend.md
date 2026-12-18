@@ -176,8 +176,7 @@ and tarball are built on Ubuntu 24.04 and need its glibc or newer.
 The update feed lists the DMG, the portable EXE, the AppImage and the tarball. An
 update replaces the running program with the same kind of download; an installed
 Windows copy takes the portable EXE. Earlier builds choose by file extension, so the
-feed must not list the installer. A Flatpak build turns off updates and file type
-registration, since its store and manifest handle both.
+feed must not list the installer.
 
 The Release workflow builds downloads for version tags. Tagged releases sign and
 notarize the macOS app and publish update feeds with the downloads. Run the workflow

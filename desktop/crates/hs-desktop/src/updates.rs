@@ -46,10 +46,7 @@ pub(crate) fn create(cx: &mut App) -> Option<Entity<Updater>> {
         }
         // An update replaces the program in place: on Windows with the
         // portable .exe, installed or not, and on Linux with the same kind
-        // of download. A Flatpak updates through its store.
-        if std::env::var_os("FLATPAK_ID").is_some() {
-            return None;
-        }
+        // of download.
         let format = if cfg!(windows) {
             "exe"
         } else if std::env::var_os("APPIMAGE").is_some() {

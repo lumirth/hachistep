@@ -1,6 +1,6 @@
 //! Opening .hachi and .pwstate files with hachistep on Windows and Linux,
 //! made only when the user asks in Settings. macOS reads the types from the
-//! app bundle, and a Flatpak declares them in its manifest.
+//! app bundle.
 
 use anyhow::Result;
 
@@ -14,7 +14,7 @@ const TYPES: [&str; 2] = ["application/x-hachistep", "application/x-pwstate"];
 
 /// Whether this copy of hachistep can register itself.
 pub(crate) fn available() -> bool {
-    cfg!(any(windows, target_os = "linux")) && std::env::var_os("FLATPAK_ID").is_none()
+    cfg!(any(windows, target_os = "linux"))
 }
 
 /// The program the system should run: on Linux the AppImage file rather
