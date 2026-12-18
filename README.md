@@ -1,6 +1,6 @@
 <img src="assets/logo.svg" alt="hachistep" width="250">
 
-hachistep is an alpha Pokéwalker emulator core written in Rust. It aims to be accurate enough for custom firmware development, yet performant enough for everyday use.
+hachistep is a Pokéwalker emulator written in Rust.[^1] It aims to be accurate enough for custom firmware development, yet performant enough for everyday use.
 
 [Download for macOS, Windows or Linux](https://github.com/lumirth/hachistep/releases/latest)
 
@@ -9,7 +9,7 @@ hachistep is an alpha Pokéwalker emulator core written in Rust. It aims to be a
 ### Features
 
 - Simulate walking at an adjustable pace
-- Connect to HeartGold and SoulSilver in melonDS[^1]
+- Connect to HeartGold and SoulSilver in melonDS[^2]
 - Connect two Pokéwalkers locally
 - Import and export Pokéwalker EEPROM dumps
 - Save states, autosave and fast-forward
@@ -62,4 +62,6 @@ hachistep is an alpha Pokéwalker emulator core written in Rust. It aims to be a
 
 Because the Pokéwalker's chip uses the H8 architecture. "Hachi" is Japanese for 8. Thus, hachistep.
 
-[^1]: hachistep supports both stock melonDS and melonDS-IR.
+[^1]: hachistep is still in alpha, but it should hold up to a fair bit of use and abuse.
+
+[^2]: hachistep supports both stock melonDS and melonDS-IR.
