@@ -62,6 +62,6 @@ hachistep is a Pokéwalker emulator written in Rust.[^1] It aims to be accurate 
 
 Because the Pokéwalker's chip uses the H8 architecture. "Hachi" is Japanese for 8. Thus, hachistep.
 
-[^1]: hachistep is still in alpha, but it should hold up to a fair bit of use and abuse.
+[^1]: hachistep is in alpha. Or beta, I guess? The point is: it's pre-release software. But it's *good* pre-release software and should be more than suitable for all sorts of use and abuse.
 
 [^2]: hachistep supports both stock melonDS and melonDS-IR.
