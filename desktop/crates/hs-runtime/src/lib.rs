@@ -930,10 +930,17 @@ impl Worker {
         }
     }
     fn command(&mut self, id: Id, command: Command) -> Result<()> {
+        // Controls pressed in a window without a walker do nothing.
         if !self.sessions.contains_key(&id)
             && matches!(
                 command,
-                Command::Release | Command::Buttons(_) | Command::Turbo(false)
+                Command::Release
+                    | Command::Buttons(_)
+                    | Command::Turbo(_)
+                    | Command::ToggleTurbo
+                    | Command::Pause
+                    | Command::Reset
+                    | Command::Walking(_)
             )
         {
             return Ok(());

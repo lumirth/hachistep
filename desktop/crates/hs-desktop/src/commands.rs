@@ -79,7 +79,8 @@ pub(crate) fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
         "ctrl"
     };
     let mut bindings: Vec<_> = [
-        ("n", Intent::NewWindow),
+        ("n", Intent::NewWalker),
+        ("shift-n", Intent::NewWindow),
         ("o", Intent::Open),
         ("shift-o", Intent::OpenFirmware),
         ("s", Intent::Save),
@@ -129,7 +130,6 @@ pub(crate) fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
             KeyBinding::new("cmd-h", Intent::Hide, None),
             KeyBinding::new("alt-cmd-h", Intent::HideOthers, None),
             KeyBinding::new("cmd-m", Intent::Minimize, None),
-            KeyBinding::new("ctrl-cmd-f", Intent::Fullscreen, None),
         ]);
     }
     bindings
@@ -642,9 +642,10 @@ impl MenuState {
     fn menus(&self) -> Vec<Menu> {
         use gpui_kit::component::input;
         let recent = self.recents();
+        // Undoing a firmware reload is Edit → Undo.
         let mut files = vec![
-            item("New Window", Intent::NewWindow),
             item("New Pokéwalker", Intent::NewWalker),
+            item("New Window", Intent::NewWindow),
             item("Open…", Intent::Open),
             item("Open Firmware…", Intent::OpenFirmware),
             MenuItem::submenu(
@@ -653,25 +654,24 @@ impl MenuState {
                     .items(recent),
             ),
             MenuItem::separator(),
+            self.active("Save", Intent::Save)
+                .disabled(!self.ready || !self.modified),
+            self.active("Save As…", Intent::SaveAs),
+            self.active("Revert to Saved…", Intent::Revert)
+                .disabled(!self.ready || !self.has_document || !self.modified || self.autosave),
+            MenuItem::separator(),
+            self.active("Export EEPROM…", Intent::ExportEeprom),
+            self.active("Export Without Firmware…", Intent::ExportWithoutFirmware)
+                .disabled(!self.ready || self.rewritten),
+            self.active("Save Screenshot…", Intent::Screenshot),
+            MenuItem::separator(),
             item("Reload Firmware", Intent::ReloadFirmware)
                 .disabled(!self.ready || !self.has_firmware),
             self.active("Change Firmware…", Intent::ChangeFirmware),
             item("Auto-Reload Firmware", Intent::AutoReloadFirmware)
                 .checked(self.auto_reload)
                 .disabled(!self.ready || !self.has_firmware),
-            self.active("Undo Reload Firmware", Intent::UndoLoadState)
-                .disabled(self.undo != Some(hs_runtime::Undoable::ReloadFirmware)),
             MenuItem::separator(),
-            self.active("Save", Intent::Save)
-                .disabled(!self.ready || !self.modified),
-            self.active("Save As…", Intent::SaveAs),
-            self.active("Revert to Saved…", Intent::Revert)
-                .disabled(!self.ready || !self.has_document || !self.modified || self.autosave),
-            self.active("Export EEPROM…", Intent::ExportEeprom),
-            self.active("Export Without Firmware…", Intent::ExportWithoutFirmware)
-                .disabled(!self.ready || self.rewritten),
-            MenuItem::separator(),
-            self.active("Save Screenshot…", Intent::Screenshot),
             item("Close Window", Intent::Close),
         ];
         let mut tools = vec![
@@ -722,20 +722,26 @@ impl MenuState {
         }
         menus.extend([
             Menu::new("System").items(system),
-            Menu::new("View").items([
-                self.scale_menu(),
-                self.active("Fit Window", Intent::Fit),
-                MenuItem::separator(),
-                self.palette_menu(),
-                item("Palettes…", Intent::Palettes),
-                self.active("Apply LCD Contrast", Intent::Raw)
-                    .checked(!self.raw),
-                MenuItem::separator(),
-                self.active("Copy Screen", Intent::CopyScreen),
-                self.active("Status Bar", Intent::Status)
-                    .checked(self.status),
-                item("Full Screen", Intent::Fullscreen),
-            ]),
+            Menu::new("View").items(
+                [
+                    self.scale_menu(),
+                    self.active("Fit Window", Intent::Fit),
+                    MenuItem::separator(),
+                    self.palette_menu(),
+                    item("Palettes…", Intent::Palettes),
+                    self.active("Apply LCD Contrast", Intent::Raw)
+                        .checked(!self.raw),
+                    MenuItem::separator(),
+                    self.active("Copy Screen", Intent::CopyScreen),
+                    self.active("Status Bar", Intent::Status)
+                        .checked(self.status),
+                ]
+                .into_iter()
+                // macOS adds its own Enter Full Screen to the View menu.
+                .chain(
+                    (!cfg!(target_os = "macos")).then(|| item("Full Screen", Intent::Fullscreen)),
+                ),
+            ),
             Menu::new("Tools").items(tools),
             Menu::new("Help").items([
                 item("Documentation", Intent::Documentation),

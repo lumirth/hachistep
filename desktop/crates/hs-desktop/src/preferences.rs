@@ -796,19 +796,15 @@ impl Settings {
                 v_flex()
                     .gap_3()
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_4()
-                            .child("Save changes automatically")
-                            .child(
-                                Switch::new("autosave")
-                                    .accessibility_label("Save changes automatically")
-                                    .checked(p.autosave)
-                                    .on_change(cx.listener(|view, enabled: &bool, _, cx| {
-                                        view.update(|p| p.autosave = *enabled, cx);
-                                        cx.global::<Desktop>().runtime.autosave(*enabled);
-                                    })),
-                            ),
+                        h_flex().justify_between().gap_4().child("Auto-save").child(
+                            Switch::new("autosave")
+                                .accessibility_label("Auto-save")
+                                .checked(p.autosave)
+                                .on_change(cx.listener(|view, enabled: &bool, _, cx| {
+                                    view.update(|p| p.autosave = *enabled, cx);
+                                    cx.global::<Desktop>().runtime.autosave(*enabled);
+                                })),
+                        ),
                     )
                     .when_some(self.associated, |root, associated| {
                         root.child(
@@ -844,12 +840,13 @@ impl Settings {
                         h_flex()
                             .justify_between()
                             .gap_4()
-                            .child("Firmware in save states")
+                            .child("Firmware in exported states")
                             .child({
                                 use crate::settings::FirmwareInStates::*;
-                                let choices = [Ask, Include, LeaveOut];
+                                let choices = [Ask, Include, Exclude];
                                 RadioGroup::horizontal("firmware-in-states")
-                                    .children(["Ask", "Include", "Leave Out"])
+                                    .flex_none()
+                                    .children(["Ask", "Include", "Exclude"])
                                     .selected_index(
                                         choices.iter().position(|&c| c == p.firmware_in_states),
                                     )
@@ -857,15 +854,35 @@ impl Settings {
                                         view.update(|p| p.firmware_in_states = choices[*value], cx);
                                     }))
                             }),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_4()
+                            .child("Show when the clock is behind")
+                            .child(
+                                Switch::new("catch-up-notice")
+                                    .accessibility_label("Show when the clock is behind")
+                                    .checked(p.catch_up_notice)
+                                    .on_change(cx.listener(|view, show: &bool, _, cx| {
+                                        view.update(|p| p.catch_up_notice = *show, cx)
+                                    })),
+                            ),
                     ),
             )
             .child(component::separator::Separator::horizontal())
             .child(
                 v_flex()
                     .gap_3()
-                    .child(crate::theme::settings_heading("New windows", cx))
+                    .child(crate::theme::settings_heading("New Pokéwalkers", cx))
                     .child(self.speed_choice("default-speed", "Speed", p.speed, false, cx))
-                    .child(self.speed_choice("turbo-speed", "Fast-forward rate", p.turbo, true, cx))
+                    .child(self.speed_choice(
+                        "turbo-speed",
+                        "Fast-forward speed",
+                        p.turbo,
+                        true,
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .justify_between()
@@ -899,7 +916,7 @@ impl Settings {
                             .child("Start muted")
                             .child(
                                 Switch::new("start-muted")
-                                    .accessibility_label("Start new windows muted")
+                                    .accessibility_label("Start new Pokéwalkers muted")
                                     .checked(p.mute)
                                     .on_change(cx.listener(|view, muted: &bool, _, cx| {
                                         view.update(|p| p.mute = *muted, cx)
@@ -975,6 +992,7 @@ impl Settings {
                     .child("Appearance")
                     .child(
                         RadioGroup::horizontal("appearance")
+                            .flex_none()
                             .children(["System", "Light", "Dark"])
                             .selected_index(Some(p.appearance))
                             .on_change(cx.listener(|view, value, _, cx| {
@@ -990,6 +1008,7 @@ impl Settings {
                     .child("Screenshot size")
                     .child(
                         RadioGroup::horizontal("screenshot-size")
+                            .flex_none()
                             .children(["As Shown", "96 × 64"])
                             .selected_index(Some(usize::from(p.screenshot_native)))
                             .on_change(cx.listener(|view, value: &usize, _, cx| {
@@ -1016,10 +1035,10 @@ impl Settings {
                         h_flex()
                             .justify_between()
                             .gap_4()
-                            .child("Wake sleeping screen")
+                            .child("Wake screen automatically")
                             .child(
                                 Switch::new("wake-on-interact")
-                                    .accessibility_label("Wake sleeping screen automatically")
+                                    .accessibility_label("Wake screen automatically")
                                     .checked(p.wake_on_interact)
                                     .on_change(cx.listener(|view, wake: &bool, _, cx| {
                                         view.update(|p| p.wake_on_interact = *wake, cx);
@@ -1030,9 +1049,7 @@ impl Settings {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(
-                            "Wakes the Pokéwalker when you click the screen or change palettes.",
-                        ),
+                            .child("When clicking the screen or changing palettes."),
                     ),
             )
             .child(component::separator::Separator::horizontal())

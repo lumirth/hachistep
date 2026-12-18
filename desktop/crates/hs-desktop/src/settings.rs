@@ -190,6 +190,8 @@ pub(crate) struct Preferences {
     pub firmware_in_states: FirmwareInStates,
     /// Screenshots at the LCD's 96 × 64 rather than its size on screen.
     pub screenshot_native: bool,
+    /// Show a notice, with Catch Up Clock, when a file opens behind.
+    pub catch_up_notice: bool,
     /// Where each walker's window was last closed, by its metadata id: x,
     /// y, width and height without the status bar. Most recent first.
     pub walker_bounds: Vec<(String, [f32; 4])>,
@@ -200,7 +202,7 @@ pub(crate) enum FirmwareInStates {
     #[default]
     Ask,
     Include,
-    LeaveOut,
+    Exclude,
 }
 
 impl Default for Preferences {
@@ -235,6 +237,7 @@ impl Default for Preferences {
             auto_reload_firmware: Vec::new(),
             firmware_in_states: FirmwareInStates::Ask,
             screenshot_native: false,
+            catch_up_notice: true,
             walker_bounds: Vec::new(),
         }
     }

@@ -114,6 +114,9 @@ struct Pending {
     recovered: Option<PathBuf>,
 }
 
+/// A notice's button: its label and what it does.
+type NoticeAction = (&'static str, Intent);
+
 pub(crate) struct PlayerView {
     entity_id: EntityId,
     player: Player,
@@ -138,7 +141,9 @@ pub(crate) struct PlayerView {
     /// The next walker opened keeps nothing for the next launch until saved.
     pub(crate) scratch: bool,
     walk_held: Option<bool>,
-    notice: Option<(String, Instant, bool)>,
+    /// Text, when it goes, whether it reports an error, and the action it
+    /// offers.
+    notice: Option<(String, Instant, bool, Option<NoticeAction>)>,
     /// A walker being opened, with its firmware and title.
     /// A walker opening to replace this one.
     pending: Option<Pending>,
@@ -378,7 +383,7 @@ impl PlayerView {
                 self.player.send(Command::Focus(window.is_window_active()));
                 self.error = None;
                 self.last_error = None;
-                if self.notice.as_ref().is_some_and(|(_, _, err)| *err) {
+                if self.notice.as_ref().is_some_and(|(_, _, err, _)| *err) {
                     self.notice = None;
                 }
                 if let Some(document) = &view.detached {
@@ -390,10 +395,10 @@ impl PlayerView {
                         true,
                         cx,
                     );
-                } else if let Some(behind) = view.behind {
-                    if self.metadata.options.catch_up && view.retail() {
+                } else if let Some(behind) = view.behind.filter(|_| view.retail()) {
+                    if self.metadata.options.catch_up {
                         self.player.send(Command::CatchUp);
-                    } else {
+                    } else if cx.global::<Desktop>().preferences.catch_up_notice {
                         self.offer_catch_up(behind, cx);
                     }
                 } else if let Some(path) = self.firmware.clone() {
@@ -553,7 +558,7 @@ impl PlayerView {
         if self
             .notice
             .as_ref()
-            .is_some_and(|(_, until, _)| Instant::now() >= *until)
+            .is_some_and(|(_, until, _, _)| Instant::now() >= *until)
         {
             self.notice = None;
             cx.notify();
@@ -881,15 +886,15 @@ impl PlayerView {
         }
     }
     /// A retail walker's clock stopped while it was closed. Catching up is
-    /// the user's choice, left in the System menu.
+    /// the user's choice, offered here and in the System menu; the notice
+    /// stays until it is closed or taken up.
     fn offer_catch_up(&mut self, behind: u64, cx: &mut Context<Self>) {
         self.notice = Some((
-            format!(
-                "Saved {} ago. System → Catch Up Clock brings the clock to now.",
-                settings::span(behind)
-            ),
-            Instant::now() + Duration::from_secs(8),
+            format!("Last saved {} ago.", settings::span(behind)),
+            // Until closed or taken up.
+            Instant::now() + Duration::from_secs(365 * 24 * 60 * 60),
             false,
+            Some(("Catch Up Clock", Intent::CatchUp)),
         ));
         cx.notify();
     }
@@ -947,6 +952,7 @@ impl PlayerView {
             text,
             Instant::now() + Duration::from_secs(if error { 8 } else { 3 }),
             error,
+            None,
         ));
         cx.notify();
     }
@@ -1218,14 +1224,16 @@ impl PlayerView {
                     .as_ref()
                     .filter(|_| self.firmware.is_none())
                     .map(crate::firmware::Firmware::name)
-                    .map(|name| format!("Couldn't find {name}."));
+                    .map(|name| {
+                        format!("Couldn't find {name}. Choose a firmware file to continue.")
+                    });
                 window.prompt(
                     PromptLevel::Info,
-                    "No firmware chosen",
+                    "Firmware Required",
                     Some(
                         missing
                             .as_deref()
-                            .unwrap_or("Choose the 48 KiB firmware dumped from a Pokéwalker."),
+                            .unwrap_or("Choose a firmware file to continue."),
                     ),
                     &["Choose Firmware…", "Cancel"],
                     cx,
@@ -1273,7 +1281,7 @@ impl PlayerView {
                             cx.global_mut::<Desktop>().preferences.firmware_in_states = if flash {
                                 FirmwareInStates::Include
                             } else {
-                                FirmwareInStates::LeaveOut
+                                FirmwareInStates::Exclude
                             };
                             crate::save_preferences(cx);
                         }
@@ -1290,12 +1298,12 @@ impl PlayerView {
                     v_flex()
                         .gap_3()
                         .text_sm()
-                        .child("Without firmware, whoever opens the file needs their own copy.")
-                        .when(retail, |body| {
-                            body.child(
-                                "The Pokéwalker's original firmware is Nintendo's copyrighted \
-                                 code, so it's best left out of files you post publicly.",
-                            )
+                        .child(if retail {
+                            "Including it lets anyone open the file right away. Excluding it \
+                             avoids distributing Nintendo's copyrighted firmware."
+                        } else {
+                            "Including it lets anyone open the file right away. If excluded, \
+                             anyone opening the file will need the matching firmware."
                         })
                         .child(
                             Checkbox::new("remember-firmware-choice")
@@ -1313,7 +1321,7 @@ impl PlayerView {
                         .w_full()
                         .justify_end()
                         .child(answer("firmware-cancel", "Cancel", None))
-                        .child(answer("firmware-leave-out", "Leave Out", Some(false)))
+                        .child(answer("firmware-exclude", "Exclude", Some(false)))
                         .child(answer("firmware-include", "Include", Some(true)).primary()),
                 )
         });
@@ -2008,18 +2016,9 @@ impl PlayerView {
                     .when(self.pending.is_none() && firmware_name.is_none(), |root| {
                         root.child(
                             v_flex()
-                                .mt_5()
+                                .mt_8()
                                 .gap_3()
                                 .items_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_center()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(
-                                            "Choose the 48 KiB firmware dumped from a Pokéwalker.",
-                                        ),
-                                )
                                 .child(
                                     Button::new("firmware")
                                         .primary()
@@ -2029,13 +2028,52 @@ impl PlayerView {
                                             view.execute(Intent::OpenFirmware, window, cx)
                                         })),
                                 )
-                                .child(
-                                    Button::new("open").ghost().small().label("Open…").on_click(
-                                        cx.listener(|view, _, window, cx| {
-                                            view.execute(Intent::Open, window, cx)
-                                        }),
-                                    ),
-                                ),
+                                // The info icon hangs outside the centering, so
+                                // Open File… lines up under Choose Firmware….
+                                .child({
+                                    const ABOUT: &str = "Opens .hachi, .pwstate, or EEPROM \
+                                        files. If a file includes firmware, you don't need to \
+                                        choose one first.";
+                                    div()
+                                        .relative()
+                                        .child(Button::new("open").label("Open File…").on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.execute(Intent::Open, window, cx)
+                                            }),
+                                        ))
+                                        .child(
+                                            h_flex()
+                                                .absolute()
+                                                .left_full()
+                                                .top_0()
+                                                .bottom_0()
+                                                .ml_2()
+                                                .items_center()
+                                                .child(
+                                                    component::popover::Popover::new("open-info")
+                                                        .anchor(Anchor::TopCenter)
+                                                        .trigger(
+                                                            Button::new("open-info-button")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(
+                                                                    gpui_kit::assets::IconName::Info,
+                                                                )
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .accessibility_label(ABOUT),
+                                                        )
+                                                        .p_2()
+                                                        .child(
+                                                            div()
+                                                                .w(px(264.))
+                                                                .text_xs()
+                                                                .child(ABOUT),
+                                                        ),
+                                                ),
+                                        )
+                                }),
                         )
                     })
                     .when(self.pending.is_none() && firmware_name.is_some(), |root| {
@@ -2059,6 +2097,15 @@ impl PlayerView {
                                     }),
                                 )),
                         )
+                        .when(recent.is_empty() && !compact, |root| {
+                            root.child(
+                                div()
+                                    .mt_4()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Drop a .hachi, .pwstate, or EEPROM file here."),
+                            )
+                        })
                         .when(!recent.is_empty() && !compact, |root| {
                             root.child(
                                 v_flex()
@@ -2291,10 +2338,11 @@ impl Render for PlayerView {
                         view.key(&event.keystroke.key, false, window, cx)
                     }))
                     .child(content)
-                    .when_some(self.notice.as_ref(), |root, (message, _, error)| {
+                    .when_some(self.notice.as_ref(), |root, (message, _, error, action)| {
                         root.child(
-                            div()
+                            h_flex()
                                 .id("screen-feedback")
+                                .gap_3()
                                 .role(Role::Status)
                                 .aria_label(message.clone())
                                 .absolute()
@@ -2310,7 +2358,32 @@ impl Render for PlayerView {
                                 } else {
                                     cx.theme().popover_foreground
                                 })
-                                .child(message.clone()),
+                                .child(message.clone())
+                                .when_some(action.clone(), |notice, (label, intent)| {
+                                    notice
+                                        .child(
+                                            Button::new("notice-action")
+                                                .small()
+                                                .label(label)
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.notice = None;
+                                                        view.execute(intent.clone(), window, cx);
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("notice-close")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(gpui_kit::assets::IconName::Close)
+                                                .accessibility_label("Close")
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.notice = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                }),
                         )
                     }),
             )

@@ -33,14 +33,14 @@ and leaves it as it was. State slots from 0.7 don't load.
 
 **File → Save** keeps the session as a `.hachi` document: a save state with the
 firmware and the window's options, which any save-state reader can load. With
-**Settings → General → Save changes automatically** on (the default), a saved
+**Settings → General → Auto-save** on (the default), a saved
 session writes itself every 30 seconds and when its window closes, unless the file
 changed on disk since; then it stops and asks, and **Save** replaces the file.
 Otherwise, closing a session with changes offers Save, Don't Save, or Cancel, and
 **File → Revert to Saved…** returns to the last save. Untitled sessions always ask.
 
 **System → Save States → Save to File…** asks whether to include the firmware, unless
-**Settings → General → Firmware in save states** says. **File → Export Without
+**Settings → General → Firmware in exported states** says. **File → Export Without
 Firmware…** writes a copy of the session without it, as a new walker. Firmware that
 rewrote its own flash always goes in, since the file couldn't be loaded without it.
 
@@ -54,16 +54,18 @@ say, offers to start the walker from its EEPROM, losing the clock and today's
 progress, or to set the copy aside in the recovery folder.
 
 A reopened session's clock resumes where it stopped. When a retail walker stopped
-more than a minute ago, **System → Catch Up Clock** brings the clock to now, as the
-firmware would have counted the time, once the walker is at rest. **System → Catch Up
-When Opened** does so each time that walker's session or save state opens. Loading a
-slot never makes the clock owe time.
+more than a minute ago, a notice says how long ago, with a **Catch Up Clock** button
+and a close button; **Settings → General → Show when the clock is behind** turns the
+notice off. Catching up, from the notice or **System → Catch Up Clock**, sets the clock
+to now once the walker is at rest, counting the time as the firmware would have. With
+**System → Catch Up When Opened** checked, that walker catches up each time its
+session or save state opens. Loading a slot never puts the clock behind.
 
 **File → Reload Firmware** (`Cmd/Ctrl+R`) reads the firmware file again and cold-boots
 the walker with its current EEPROM, M95512 status and sensor calibration. **File →
 Change Firmware…** loads different firmware the same way. **File → Auto-Reload
 Firmware** or `--watch-firmware` reloads whenever the file changes; otherwise a
-change shows a notice. **File → Undo Reload Firmware** returns the walker as it was.
+change shows a notice. **Edit → Undo** returns the walker as it was.
 When the firmware has rewritten its own flash, reloading asks first.
 `hachistep --firmware FILE [--eeprom FILE]` starts a walker from those files.
 
