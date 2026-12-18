@@ -14,8 +14,11 @@
 //! walking in what the motion session leaves behind. Both copies must then
 //! agree an hour later. Catching up again to the same clock with no new steps
 //! must change nothing.
+//!
+//! Before that, a walker 950 ms into an RTC second must reach rest through
+//! `run_to_rest`, where checking once a second never finds it at rest.
 use hs_core::{Acceleration, Calendar, Domain, Duration, Images, Input, Machine, Time, TimedInput};
-use hs_retail::{at_rest, catch_up, walk, Error, HourSteps};
+use hs_retail::{at_rest, catch_up, run_to_rest, walk, Error, HourSteps};
 use std::time::Instant;
 
 const STATE: usize = 0x44;
@@ -43,6 +46,9 @@ fn main() {
 fn check(images: &Images) -> bool {
     let mut m = Machine::new(images).unwrap();
     rest(&mut m, Duration::seconds(400));
+    if !rests_from_late_in_a_second(&m) {
+        return false;
+    }
     let since = m.rtc().1;
     set_clock(&mut m, 21 * 3600 + 58 * 60 + 20, since);
     run_for(&mut m, Duration::seconds(3));
@@ -190,12 +196,37 @@ fn set_clock(m: &mut Machine, tod: u32, since: Duration) {
     };
     m.set_rtc(calendar, since).unwrap();
 }
+/// From 950 ms into an RTC second, where the walker is busy until after the
+/// tick, a whole-second step keeps landing in the busy window.
+fn rests_from_late_in_a_second(rested: &Machine) -> bool {
+    let mut m = rested.clone();
+    let late = Duration::from_micros(950_000)..Duration::from_micros(955_000);
+    while !late.contains(&m.rtc().1) {
+        run_for(&mut m, Duration::from_micros(1_000));
+    }
+    let mut stepped = m.clone();
+    let whole_seconds = (0..10).all(|_| {
+        run_for(&mut stepped, Duration::seconds(1));
+        at_rest(&stepped).is_err()
+    });
+    let end = m.now().checked_add(Duration::seconds(2)).unwrap();
+    let rests = at_rest(&m).is_err() && run_to_rest(&mut m, end).is_ok();
+    println!(
+        "  from 950 ms into a second: {}; checking once a second {}",
+        if rests { "rests" } else { "DOES NOT REST" },
+        if whole_seconds {
+            "never rests"
+        } else {
+            "rests too"
+        },
+    );
+    rests && whole_seconds
+}
 /// Run without input until the walker rests.
 fn rest(m: &mut Machine, limit: Duration) {
     let end = m.now().checked_add(limit).unwrap();
-    while let Err(why) = at_rest(m) {
-        assert!(m.now() < end, "the walker did not rest: {why}");
-        run_for(m, Duration::from_millis(100));
+    if let Err(why) = run_to_rest(m, end) {
+        panic!("the walker did not rest: {why}");
     }
 }
 fn run_for(m: &mut Machine, d: Duration) {

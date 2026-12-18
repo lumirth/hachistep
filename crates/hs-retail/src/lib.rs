@@ -9,7 +9,7 @@
 mod firmware;
 
 use firmware::{eeprom, ram, save};
-use hs_core::{Calendar, Domain, Duration, Machine};
+use hs_core::{Calendar, Domain, Duration, Machine, Time};
 use std::collections::BTreeMap;
 
 /// SHA-256 of the retail flash image whose layouts this crate knows.
@@ -21,7 +21,7 @@ pub const FIRMWARE_SHA256: [u8; 32] = [
 pub enum Error {
     /// The machine runs firmware other than [`FIRMWARE_SHA256`].
     Firmware,
-    /// The walker is not at rest. Run it without input until it is.
+    /// The walker is not at rest. [`run_to_rest`] runs it until it is.
     Busy(&'static str),
     /// The requested clock is earlier than the walker's.
     Past,
@@ -114,6 +114,29 @@ pub struct CatchUp {
 pub fn at_rest(machine: &Machine) -> Result<(), Error> {
     identify(machine)?;
     Rest::read(machine).map(|_| ())
+}
+
+/// Run without input until the walker rests, or until `end`, and report
+/// [`at_rest`] then. Events from the run are discarded.
+///
+/// The walker is busy for the last 62.5 ms of each RTC second and until the
+/// firmware reads the new time after it, so it checks every 100 ms: a step of
+/// whole seconds can land in those windows every time.
+pub fn run_to_rest(machine: &mut Machine, end: Time) -> Result<(), Error> {
+    identify(machine)?;
+    loop {
+        let rest = at_rest(machine);
+        let now = machine.now();
+        if rest.is_ok() || now >= end {
+            return rest;
+        }
+        let step = now
+            .checked_add(Duration::from_millis(100))
+            .map_or(end, |next| next.min(end));
+        while machine.now() < step {
+            machine.run_until(step, &[], &mut ())?;
+        }
+    }
 }
 
 /// Bring a resting walker to `clock`, adding `steps` as the firmware would

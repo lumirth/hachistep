@@ -200,7 +200,12 @@ after `clock` is refused, and an unregistered walker counts none.
 
 A walker is at rest when its screen is off, it isn't sampling motion and nothing is
 pending, which is where it spends nearly all of its life. `catch_up` refuses a busy
-walker with `Error::Busy`; run it on and try again.
+walker with `Error::Busy`. `run_to_rest(&mut machine, end)` runs it without input
+until it rests, or until `end` if a held button or open menu keeps it awake. It
+checks every 100 ms, since the walker is busy late in each RTC second and just after
+it: a loop that checks once a second can land there every time. A frontend showing
+the walker live may prefer to keep running it at normal speed until `at_rest`
+passes, so the screen doesn't jump to sleep.
 
 ## Use hachistep from other languages
 

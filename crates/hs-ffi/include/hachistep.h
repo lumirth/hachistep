@@ -236,6 +236,9 @@ void hs_ir_encoder_free(HsIrEncoder *encoder);
 int32_t hs_walk(const HsMachine *machine, HsWalk *out);
 /* HS_OK when the walker rests: asleep, display off, nothing under way. */
 int32_t hs_at_rest(const HsMachine *machine);
+/* Run without input until the walker rests (HS_OK) or end_ns passes (HS_BUSY),
+ * discarding events. A held button or an open menu keeps it from resting. */
+int32_t hs_run_to_rest(HsMachine *machine, uint64_t end_ns);
 /* Bring a resting walker to clock, adding steps it hasn't seen, as the
  * firmware would have kept them. Calling again with the same steps adds them
  * again. out may be NULL. */

@@ -896,6 +896,13 @@ pub unsafe extern "C" fn hs_at_rest(machine: *const HsMachine) -> i32 {
     guard(|| hs_retail::at_rest(&unsafe { shared(machine)? }.0).map_err(retail))
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn hs_run_to_rest(machine: *mut HsMachine, end_ns: u64) -> i32 {
+    guard(|| {
+        hs_retail::run_to_rest(&mut unsafe { handle(machine)? }.0, time(end_ns)).map_err(retail)
+    })
+}
+
 #[repr(C)]
 pub struct HsHourSteps {
     pub hour: u32,

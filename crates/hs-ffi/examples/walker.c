@@ -244,10 +244,7 @@ int main(int argc, char **argv) {
   close_frontend(&b);
 
   /* Rest, then catch up three days of a phone's counts. */
-  uint64_t start = hs_now_ns(a->machine);
-  while (hs_at_rest(a->machine) == HS_BUSY && hs_now_ns(a->machine) < start + 400000 * MS)
-    frame(a, hs_now_ns(a->machine) + 100 * MS);
-  check(hs_at_rest(a->machine), "rest");
+  check(hs_run_to_rest(a->machine, hs_now_ns(a->machine) + 400000 * MS), "rest");
   HsWalk before, after, again;
   check(hs_walk(a->machine, &before), "walk");
   uint32_t hour = before.clock / 3600;
