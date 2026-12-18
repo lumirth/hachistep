@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "hs-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "blip_buf",
  "sha2 0.10.9",
@@ -2999,7 +2999,7 @@ dependencies = [
 
 [[package]]
 name = "hs-desktop"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3022,21 +3022,21 @@ dependencies = [
 
 [[package]]
 name = "hs-ir"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "hs-core",
 ]
 
 [[package]]
 name = "hs-retail"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "hs-core",
 ]
 
 [[package]]
 name = "hs-runtime"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "chrono",
