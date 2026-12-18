@@ -1344,6 +1344,35 @@ impl PlayerView {
         }
     }
 
+    /// Reuse the owner even while its document is still loading.
+    pub(crate) fn activate_document(
+        path: &std::path::Path,
+        current: Option<&Self>,
+        cx: &mut App,
+    ) -> bool {
+        let Ok(path) = path.canonicalize() else {
+            return false;
+        };
+        let owns = |view: &Self| {
+            let opening = view.pending.as_ref().and_then(|p| p.document.as_ref());
+            let open = view.presentation.document.as_ref().or(opening);
+            open.and_then(|p| p.canonicalize().ok()).as_ref() == Some(&path)
+        };
+        // The current view is already borrowed by the open action.
+        if current.is_some_and(owns) {
+            return true;
+        }
+        let existing = cx.global::<Desktop>().windows.iter().find(|w| {
+            current.is_none_or(|view| view.entity_id != w.view.entity_id())
+                && w.view.upgrade().is_some_and(|view| owns(view.read(cx)))
+        });
+        let Some(handle) = existing.map(|w| w.handle) else {
+            return false;
+        };
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        true
+    }
+
     /// Open a walker in this window, or in a new one when this window
     /// already has one. A document open elsewhere comes to the front.
     pub fn open(&mut self, source: Source, firmware: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -1372,27 +1401,9 @@ impl PlayerView {
             Source::Recovered(path) => (None, Some(path.clone())),
             _ => (None, None),
         };
-        // A recovered snapshot holds its own work: it opens even beside its
-        // document.
-        if let Source::Document(path) = &source {
-            let canonical = path.canonicalize().ok();
-            let existing: Vec<_> = cx
-                .global::<Desktop>()
-                .windows
-                .iter()
-                .map(|w| (w.handle, w.view.clone()))
-                .collect();
-            for (handle, view) in existing {
-                if let Some(view) = view.upgrade() {
-                    let view = view.read(cx);
-                    let opening = view.pending.as_ref().and_then(|p| p.document.as_ref());
-                    let open = view.presentation.document.as_ref().or(opening);
-                    if canonical.is_some() && open.and_then(|p| p.canonicalize().ok()) == canonical
-                    {
-                        let _ = handle.update(cx, |_, window, _| window.activate_window());
-                        return;
-                    }
-                }
+        if let Some(path) = &document {
+            if Self::activate_document(path, Some(self), cx) {
+                return;
             }
         }
         if self.presentation.ready {

@@ -284,6 +284,11 @@ fn opening_window(cx: &mut App) -> Option<(AnyWindowHandle, WeakEntity<PlayerVie
 }
 fn open_paths(paths: Vec<PathBuf>, cx: &mut App) {
     for path in paths {
+        if matches!(player::kind(&path), Ok(player::FileKind::Document))
+            && PlayerView::activate_document(&path, None, cx)
+        {
+            continue;
+        }
         let (handle, view) = opening_window(cx).unwrap_or_else(|| {
             create_window(cx, None);
             let window = cx.global::<Desktop>().windows.last().unwrap();
@@ -328,6 +333,7 @@ pub(crate) fn application_action(intent: &commands::Intent, cx: &mut App) {
         Intent::HideOthers => cx.hide_other_apps(),
         Intent::ShowAll => cx.unhide_other_apps(),
         Intent::BringAll => macos::bring_all(),
+        Intent::RecentDocument(path) if PlayerView::activate_document(path, None, cx) => {}
         Intent::OpenFirmware
         | Intent::Open
         | Intent::NewWalker
