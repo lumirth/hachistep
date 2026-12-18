@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=hachistep
+Comment=Pokéwalker emulator
+Exec=hachistep %F
+Icon=me.kukas.hachistep
+Terminal=false
+Categories=Game;Emulator;
+MimeType=application/x-hachistep;application/x-pwstate;
+StartupWMClass=me.kukas.hachistep

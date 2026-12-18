@@ -4,11 +4,13 @@
 
 use anyhow::Result;
 
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
-const TYPES: [(&str, &str, &str); 2] = [
-    ("hachi", "application/x-hachistep", "hachistep file"),
-    ("pwstate", "application/x-pwstate", "Pokéwalker save state"),
+#[cfg(windows)]
+const TYPES: [(&str, &str); 2] = [
+    ("hachi", "hachistep file"),
+    ("pwstate", "Pokéwalker save state"),
 ];
+#[cfg(target_os = "linux")]
+const TYPES: [&str; 2] = ["application/x-hachistep", "application/x-pwstate"];
 
 /// Whether this copy of hachistep can register itself.
 pub(crate) fn available() -> bool {
@@ -75,7 +77,7 @@ mod platform {
 
     pub(crate) fn register() -> Result<()> {
         let program = program()?.to_string_lossy().into_owned();
-        for (extension, _, name) in TYPES {
+        for (extension, name) in TYPES {
             let class = class(extension);
             let command = format!("\"{program}\" \"%1\"");
             let icon = format!("\"{program}\",0");
@@ -99,7 +101,7 @@ mod platform {
     }
 
     pub(crate) fn remove() -> Result<()> {
-        for (extension, _, _) in TYPES {
+        for (extension, _) in TYPES {
             reg(&["delete", &format!(r"{CLASSES}\{}", class(extension)), "/f"])?;
             reg(&["delete", &format!(r"{CLASSES}\.{extension}"), "/f"])?;
         }
@@ -157,31 +159,17 @@ mod platform {
 
     pub(crate) fn register() -> Result<()> {
         let [desktop, mime, icon] = files()?;
-        let program = program()?;
-        let types: String = TYPES
-            .iter()
-            .map(|(_, mime, _)| format!("{mime};"))
-            .collect();
-        let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=hachistep\nComment=Pokéwalker emulator\n\
-             Exec=\"{}\" %F\nIcon={ID}\nTerminal=false\nCategories=Game;Emulator;\nMimeType={types}\n",
-            program.display()
+        let entry = include_str!("../../../linux/me.kukas.hachistep.desktop").replace(
+            "Exec=hachistep ",
+            &format!("Exec=\"{}\" ", program()?.display()),
         );
-        let mut package = String::from(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-             <mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n",
-        );
-        for (extension, mime, name) in TYPES {
-            package.push_str(&format!(
-                "  <mime-type type=\"{mime}\">\n    <comment>{name}</comment>\n    \
-                 <glob pattern=\"*.{extension}\"/>\n  </mime-type>\n"
-            ));
-        }
-        package.push_str("</mime-info>\n");
         for (path, contents) in [
             (&desktop, entry.as_bytes()),
-            (&mime, package.as_bytes()),
-            (&icon, &include_bytes!("../../../../assets/glyph.svg")[..]),
+            (
+                &mime,
+                include_bytes!("../../../linux/me.kukas.hachistep.xml"),
+            ),
+            (&icon, include_bytes!("../../../../assets/glyph.svg")),
         ] {
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, contents)?;
@@ -189,7 +177,7 @@ mod platform {
         refresh()?;
         let mut default = Command::new("xdg-mime");
         default.arg("default").arg(format!("{ID}.desktop"));
-        default.args(TYPES.iter().map(|(_, mime, _)| mime));
+        default.args(TYPES);
         let _ = default.status();
         Ok(())
     }

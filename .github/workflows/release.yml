@@ -79,15 +79,19 @@ jobs:
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test "$TAG" = "v$version"
           cargo install gpui-updater-release --version 0.4.4 --features cli --locked
+          # The feed offers the files an update puts in place of the program,
+          # not the installer.
+          mkdir out/feed
+          cp out/release/*.dmg "out/release/hachistep-$version-windows-x86_64.exe" out/release/*.tar.gz out/release/*.AppImage out/feed
           gpui-updater-release manifest \
             --base-url https://github.com/lumirth/hachistep/releases/download \
-            --release-dir 'v{version}' --tag "v$version" --dist out/release \
+            --release-dir 'v{version}' --tag "v$version" --dist out/feed \
             --out out/release/latest.json --app-id me.kukas.hachistep \
             --signatures ignore --ed25519-key-env SPARKLE_PRIVATE_KEY \
             --require macos --require windows --require linux
           gpui-updater-release appcast \
             --base-url https://github.com/lumirth/hachistep/releases/download \
-            --release-dir 'v{version}' --tag "v$version" --dist out/release \
+            --release-dir 'v{version}' --tag "v$version" --dist out/feed \
             --out-dir out/release --title hachistep \
             --minimum-system-version 11.0 --no-deltas \
             --appcast-name 'appcast-{arch}.xml'
@@ -95,5 +99,8 @@ jobs:
           grep -F "hachistep-$version-macos-arm64.dmg" out/release/appcast-arm64.xml
           grep -F "hachistep-$version-windows-x86_64.exe" out/release/latest.json
           grep -F "hachistep-$version-linux-x86_64.tar.gz" out/release/latest.json
-          (cd out/release && sha256sum -- *.dmg *.exe *.tar.gz > SHA256SUMS)
+          grep -F "hachistep-$version-linux-x86_64.AppImage" out/release/latest.json
+          if grep -F setup.exe out/release/latest.json; then exit 1; fi
+          test -f "out/release/hachistep-$version-windows-x86_64-setup.exe"
+          (cd out/release && sha256sum -- *.dmg *.exe *.tar.gz *.AppImage > SHA256SUMS)
           gh release create "$TAG" out/release/* --verify-tag --title "hachistep $version" --notes-file docs/release.md --latest

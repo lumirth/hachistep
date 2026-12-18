@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-hachistep">
+    <comment>hachistep file</comment>
+    <glob pattern="*.hachi"/>
+  </mime-type>
+  <mime-type type="application/x-pwstate">
+    <comment>Pokéwalker save state</comment>
+    <glob pattern="*.pwstate"/>
+  </mime-type>
+</mime-info>

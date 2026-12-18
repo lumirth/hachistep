@@ -138,10 +138,23 @@ python3 -m venv .venv
 .venv/bin/python desktop/package.py --out out/desktop
 ```
 
-On Windows and Linux, run `python3 desktop/package.py --out out/desktop`.
-The downloads are a macOS DMG, a Windows EXE, and a Linux tarball. To install on
-macOS, open the DMG and drag hachistep to Applications. Linux needs an X11 or
-Wayland session and a Vulkan driver.
+On Windows and Linux, run `python3 desktop/package.py --out out/desktop`. Windows
+packaging needs [Inno Setup 6](https://jrsoftware.org/isinfo.php); Linux packaging
+needs `HACHISTEP_LINUXDEPLOY` set to a
+[linuxdeploy](https://github.com/linuxdeploy/linuxdeploy) AppImage.
+
+The downloads are a macOS DMG; for Windows, a per-user installer and a portable EXE;
+for Linux, an AppImage and a tarball. To install on macOS, open the DMG and drag
+hachistep to Applications. The Windows installer needs no administrator account and
+can make hachistep open `.hachi` and `.pwstate` files; elsewhere Settings → General
+does that. Linux needs an X11 or Wayland session and a Vulkan driver. The AppImage
+and tarball are built on Ubuntu 24.04 and need its glibc or newer.
+
+The update feed lists the DMG, the portable EXE, the AppImage and the tarball. An
+update replaces the running program with the same kind of download; an installed
+Windows copy takes the portable EXE. Earlier builds choose by file extension, so the
+feed must not list the installer. A Flatpak build turns off updates and file type
+registration, since its store and manifest handle both.
 
 The Release workflow builds downloads for version tags. Tagged releases sign and
 notarize the macOS app and publish update feeds with the downloads. Run the workflow

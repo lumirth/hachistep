@@ -197,14 +197,48 @@ def main():
             if os.environ.get("HACHISTEP_SKIP_NOTARIZE") != "1":
                 run(["xcrun", "stapler", "staple", archive])
     elif sys.platform == "win32":
-        archive = Path(f"{archive}.exe")
-        shutil.copy2(binary, archive)
+        portable = Path(f"{archive}.exe")
+        shutil.copy2(binary, portable)
+        iscc = shutil.which("iscc") or r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+        run([
+            iscc, "/Q", f"/DVersion={version}", f"/DBinary={binary.resolve()}",
+            f"/DIcon={assets / 'windows/icon.ico'}", f"/DOutputDir={out}",
+            f"/DOutputBaseFilename={archive.name}-setup", ROOT / "windows/hachistep.iss",
+        ])
+        print(portable)
+        archive = Path(f"{archive}-setup.exe")
     else:
         shutil.copy2(binary, stage / "hachistep")
         shutil.copy2(ROOT.parent / "LICENSE", stage / "LICENSE")
         shutil.copy2(ROOT.parent / "assets/glyph.svg", stage / "hachistep.svg")
-        archive = shutil.make_archive(str(archive), "gztar", out, stage.name)
+        tarball = shutil.make_archive(str(archive), "gztar", out, stage.name)
+        print(tarball)
+        archive = Path(f"{archive}.AppImage")
+        appimage(binary, archive, out, {"arm64": "aarch64"}.get(arch, arch))
     print(archive)
+
+
+def appimage(binary, archive, out, arch):
+    """Bundle the libraries the binary links, apart from those every desktop
+    has, with linuxdeploy (HACHISTEP_LINUXDEPLOY)."""
+    linux = ROOT / "linux"
+    appdir = out / "AppDir"
+    with tempfile.TemporaryDirectory() as temporary:
+        icon = Path(temporary) / "me.kukas.hachistep.svg"
+        shutil.copy2(ROOT.parent / "assets/glyph.svg", icon)
+        binary_copy = Path(temporary) / "hachistep"
+        shutil.copy2(binary, binary_copy)
+        mime = appdir / "usr/share/mime/packages"
+        mime.mkdir(parents=True)
+        shutil.copy2(linux / "me.kukas.hachistep.xml", mime)
+        run([
+            os.environ["HACHISTEP_LINUXDEPLOY"], "--appdir", appdir,
+            "--executable", binary_copy,
+            "--desktop-file", linux / "me.kukas.hachistep.desktop",
+            "--icon-file", icon, "--output", "appimage",
+        ], cwd=out, env={**os.environ, "ARCH": arch, "LDAI_OUTPUT": str(archive),
+            "APPIMAGE_EXTRACT_AND_RUN": "1"})
+    shutil.rmtree(appdir)
 
 
 if __name__ == "__main__":
