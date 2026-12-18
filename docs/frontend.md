@@ -15,22 +15,34 @@ Then build:
 cargo run --manifest-path desktop/Cargo.toml -p hs-desktop --release --locked
 ```
 
-Each window holds one walker session. **File → New Walker** starts one with a blank
-EEPROM from the default firmware, set in **Settings → General**. **File → Open…**
+Each window holds one walker session. **File → New Pokéwalker** starts one with a
+blank EEPROM from the default firmware, set in **Settings → General**. **File → Open…**
 takes a session (`.hachi`), a [save state](save-state.md) (`.pwstate`), a
-65,536-byte EEPROM image or 49,152-byte firmware, and so does dropping a file on a
-window. An imported EEPROM is read, never written: **File → Export EEPROM…** writes
+65,536-byte EEPROM image or 49,152-byte firmware, and so do dropping a file on a
+window and `hachistep FILE…`. On Windows and Linux a second launch hands its files to
+the hachistep already running. On Windows and Linux, **Settings → General** can make
+`.hachi` and `.pwstate` files open with hachistep; the macOS app declares them itself.
+
+A session or save state may leave the firmware out. Opening one looks for firmware
+with the SHA-256 the file names among the default firmware, recent firmware and the
+firmware each walker last ran, and otherwise asks for it. Choosing other firmware
+asks first, since a walker may crash on firmware it didn't save with. An imported EEPROM is read, never written: **File → Export EEPROM…** writes
 the walker's EEPROM to a new image. hachistep 0.7 kept flash, M95512 status bits and
 sensor calibration in a `.hachistep` file beside the EEPROM; importing applies it
 and leaves it as it was. State slots from 0.7 don't load.
 
 **File → Save** keeps the session as a `.hachi` document: a save state with the
 firmware and the window's options, which any save-state reader can load. With
-**Settings → General → Save sessions automatically** on (the default), a saved
+**Settings → General → Save changes automatically** on (the default), a saved
 session writes itself every 30 seconds and when its window closes, unless the file
 changed on disk since; then it stops and asks, and **Save** replaces the file.
 Otherwise, closing a session with changes offers Save, Don't Save, or Cancel, and
 **File → Revert to Saved…** returns to the last save. Untitled sessions always ask.
+
+**System → Save States → Save to File…** asks whether to include the firmware, unless
+**Settings → General → Firmware in save states** says. **File → Export Without
+Firmware…** writes a copy of the session without it, as a new walker. Firmware that
+rewrote its own flash always goes in, since the file couldn't be loaded without it.
 
 Every 30 seconds hachistep notes each open session in its data folder: the
 document's name when the document holds the walker, otherwise a copy of the walker.
@@ -43,13 +55,16 @@ progress, or to set the copy aside in the recovery folder.
 
 A reopened session's clock resumes where it stopped. When a retail walker stopped
 more than a minute ago, **System → Catch Up Clock** brings the clock to now, as the
-firmware would have counted the time. Opening a save state or loading a slot never
-makes the clock owe time.
+firmware would have counted the time, once the walker is at rest. **System → Catch Up
+When Opened** does so each time that walker's session or save state opens. Loading a
+slot never makes the clock owe time.
 
 **File → Reload Firmware** (`Cmd/Ctrl+R`) reads the firmware file again and cold-boots
 the walker with its current EEPROM, M95512 status and sensor calibration. **File →
 Change Firmware…** loads different firmware the same way. **File → Auto-Reload
-Firmware** or `--watch-firmware` reloads whenever the file changes.
+Firmware** or `--watch-firmware` reloads whenever the file changes; otherwise a
+change shows a notice. **File → Undo Reload Firmware** returns the walker as it was.
+When the firmware has rewritten its own flash, reloading asks first.
 `hachistep --firmware FILE [--eeprom FILE]` starts a walker from those files.
 
 State slots 1–10 belong to a session's document and live in hachistep's data
@@ -75,7 +90,13 @@ files and clipboard text, and sets whether this session follows the default pale
 keeps its own. Import and export use one record per line, background to foreground:
 `Name|PANEL|INK` blends the midtones and `Name|PANEL|LIGHT|DARK|INK` sets them.
 stickwalker uses the same format.
+A session keeps its palette's name and colors. Where the library lacks it, the
+Palettes window lists it as the file's palette and offers **Add to Palettes**.
 **Settings → Display** sets appearance, LCD margin, default palette, and screen wake.
+
+**View → Copy Screen** and **File → Save Screenshot…** repeat each LCD pixel as many
+logical pixels as the window shows it; **Settings → Display → Screenshot size** can
+switch to 96 × 64. A walker's window reopens where it last closed.
 
 **View → Apply LCD Contrast** applies the firmware's contrast setting. Turn it off
 to see the palette colors directly. The Palettes window offers the same toggle for

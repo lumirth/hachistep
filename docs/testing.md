@@ -24,9 +24,13 @@ work through a firmware rebuild, an earlier version's `.hachistep` file applied 
 import, every session kept at quit and reopened without firmware, a current
 document kept as a link, a document changed elsewhere never overwritten by a kept
 copy or autosave, a quick-look launch keeping nothing, nothing held after opening,
-a failed save leaving the walker open, a faulted walker still closing, and slots
-with undo that leaves a linked peer alone and refuses other firmware.
-Check windows, menus, audio output, and melonDS links by hand on each platform.
+a failed save leaving the walker open, a faulted walker still closing, slots
+with undo that leaves a linked peer alone and refuses other firmware, an undoable
+firmware reload, and a file without firmware opening with the firmware it names or
+the firmware the user picks. Desktop tests beside the code cover screenshot scaling,
+finding a file's palette in the library, and a second launch handing its files to
+the running app. Check windows, menus, audio output, file opening, installers and
+melonDS links by hand on each platform.
 
 ## Check hardware behavior
 
