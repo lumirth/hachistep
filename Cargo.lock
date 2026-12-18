@@ -114,7 +114,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hs-cli"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "clap",
  "hs-core",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "hs-core"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "blip_buf",
  "serde_json",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "hs-ffi"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "hs-core",
  "hs-ir",
@@ -142,14 +142,14 @@ dependencies = [
 
 [[package]]
 name = "hs-ir"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "hs-core",
 ]
 
 [[package]]
 name = "hs-retail"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "hs-core",
 ]
