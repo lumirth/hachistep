@@ -1,18 +1,13 @@
-- Applications can inspect and change the device without forking the core: read and edit every memory, read back inputs and outputs, and set the clock to any point in a second.
-- A debugger runs to breakpoints and watched addresses without slowing ordinary runs.
-- Save states keep a walker as its chips define it, transfers and writes under way included, in a documented format ([save-state.md](https://github.com/lumirth/hachistep/blob/main/docs/save-state.md)). A loaded walker continues as the original would have. `Machine::capture`, `save_state` and `from_save_state` write and load them; `StateFile` and `StateWriter` read and write the container; errors tell a damaged file from one this version can't load, and `Images::recover` reads an intact state's EEPROM and flash for a fresh start.
-- Save states replace `Snapshot`. For undo or lookahead within one run, clone the `Machine`. The CLI's `--load-state` and `--save-state` read and write save states, and `--out` no longer writes `state.bin`.
-- The desktop keeps each window as a session document (`.hachi`), a save state with the firmware and window options. Sessions save themselves when **Auto-save** is on, never over a file changed elsewhere, and quitting or a crash reopens every window where it stopped. EEPROM images are imported, never written; **Export EEPROM…** writes a new image. A 0.7 `.hachistep` file beside an EEPROM still applies on import. Slots belong to a session's document and live in hachistep's data folder; 0.7 slots and per-EEPROM options don't carry over.
-- Save states can leave out the firmware. With **Save to File…** you choose whether to include it, or set a default in **Settings → General → Firmware in exported states**; **File → Export Without Firmware…** always leaves it out. You can open such a file with your firmware that has the matching hash, or with firmware you choose.
-- When a walker was last saved more than a minute ago, a notice says how long ago, with **Catch Up Clock** to set its clock to now as the firmware would have counted the time. With **System → Catch Up When Opened** checked, the walker catches up each time it opens.
-- You can open `.hachi`, `.pwstate` and EEPROM files from the command line or the file manager, in the copy of hachistep already running if there is one. On Windows and Linux, a switch in **Settings → General** sets hachistep as the app for `.hachi` and `.pwstate` files.
-- Windows gets a per-user installer beside the portable EXE, and Linux an AppImage beside the tarball. Each updates in place.
-- Screenshots save at the size shown, or at 96 × 64 with **Settings → Display → Screenshot size**. Each walker's window reopens where it was.
-- `hs-retail` reads a retail walker's steps and brings a resting walker up to date at once, given step counts from a phone it hasn't seen yet, with the saves, diary, history and clock the firmware would have kept. `run_to_rest` runs a walker until it rests.
-- `hs-ir` turns the walker's infrared light into bytes and back; the desktop's network link uses it.
-- `hs-ffi` gives native frontends a C interface (`crates/hs-ffi/include/hachistep.h`).
-- The CLI gains `--edit`, `--rtc`, `--break`, `--watch` and `--continue`. `--edit ram:OFFSET:HEX` replaces `--write-ram ADDRESS:HEX`.
+- Each Pokéwalker is now kept in a .hachi file with its full state, palette, and window options, instead of an EEPROM file. With Auto-save on, saved .hachi files are updated automatically, and open windows reopen where they stopped after quitting or a crash.
+- Imported EEPROM files are never modified; a new EEPROM image can be saved with File → Export EEPROM… instead. Existing 0.7 .hachistep files still apply on import, while 0.7 state slots and per-EEPROM options don't carry over.
+- Save states and .hachi files can be exported without firmware through Save to File… or File → Export Without Firmware…, with a default in Settings → General → Firmware in exported states. When one is opened, matching firmware is looked up from your default, recent, or previously used firmware, or you can choose one.
+- When a Pokéwalker reopens, its clock resumes where it stopped. If it is more than a minute behind, a notice appears with Catch Up Clock to advance the clock to the current time; automatic catch-up on open is under System → Catch Up When Opened.
+- Pokéwalker (.hachi), save state (.pwstate), and EEPROM files can be opened from the file manager or command line, in the running copy of hachistep if one is open. On Windows and Linux, hachistep can be set as the app for .hachi and .pwstate files in Settings → General.
+- Screenshots are now saved at the displayed window size, or at 96 × 64 under Settings → Display → Screenshot size. Each Pokéwalker window reopens where it last closed.
+- Windows now has a per-user installer alongside the portable EXE, and Linux has an AppImage alongside the tarball. Each updates in place.
 
-For embedders: `Images` owns its contents, with `Images::new(firmware, eeprom)` and `Machine::images()` to read them back. `read` and `edit` by `Domain` replace `write_ram`, `write_eeprom` and the copying getters, while `ram` and `lcd_ram` still borrow; `NvDomain` becomes `Domain`, and nonvolatile events give offsets within it. Executor counters moved to `diagnostic::Internals`, and `RunResult` no longer carries `retired`.
+Fixed Settings window sizing across pages and start window layout when no firmware is set.
 
-[Embedding guide](https://github.com/lumirth/hachistep/blob/main/docs/api.md).
+For developers: memory inspection and editing, breakpoints, a C interface, and new CLI options are covered in the [Embedding guide](https://github.com/lumirth/hachistep/blob/v0.8.0/docs/api.md).
+
+[Desktop guide](https://github.com/lumirth/hachistep/blob/v0.8.0/docs/frontend.md).
