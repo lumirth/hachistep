@@ -7,7 +7,7 @@ use hs_core::{
     Output, Piezo, RunResult, SaveOptions, SaveStateInfo, StopReason, Time, TimedInput, WallClock,
 };
 use hs_ir::{Decoder, Encoder};
-use hs_retail::HourSteps;
+use hs_retail::{HourSteps, LiveButtons};
 use std::{
     cell::RefCell,
     ffi::{c_char, c_void},
@@ -152,7 +152,8 @@ pub unsafe extern "C" fn hs_bytes_free(bytes: HsBytes) {
 
 // Machines.
 
-pub struct HsMachine(Machine);
+#[derive(Clone)]
+pub struct HsMachine(Machine, LiveButtons);
 
 #[no_mangle]
 pub unsafe extern "C" fn hs_machine_new(
@@ -165,7 +166,10 @@ pub unsafe extern "C" fn hs_machine_new(
     guard(|| {
         let firmware = unsafe { bytes(firmware, firmware_len)? };
         let images = Images::new(firmware, unsafe { bytes(eeprom, eeprom_len)? })?;
-        new_handle(HsMachine(Machine::new(&images)?), out)
+        new_handle(
+            HsMachine(Machine::new(&images)?, LiveButtons::default()),
+            out,
+        )
     })
 }
 
@@ -184,7 +188,10 @@ pub unsafe extern "C" fn hs_machine_load(
             false => Some(unsafe { bytes(firmware, firmware_len)? }),
         };
         new_handle(
-            HsMachine(Machine::from_save_state(state, firmware).map_err(core)?),
+            HsMachine(
+                Machine::from_save_state(state, firmware).map_err(core)?,
+                LiveButtons::default(),
+            ),
             out,
         )
     })
@@ -197,7 +204,7 @@ pub unsafe extern "C" fn hs_machine_clone(
 ) -> i32 {
     guard(|| {
         let machine = unsafe { shared(machine)? };
-        new_handle(HsMachine(machine.0.clone()), out)
+        new_handle(machine.clone(), out)
     })
 }
 
@@ -371,6 +378,7 @@ fn event(event: &Event) -> Option<HsEvent> {
 pub type HsEventFn =
     Option<unsafe extern "C" fn(context: *mut c_void, event: *const HsEvent) -> i32>;
 const RUN_STOPS: u32 = 1;
+const RUN_LIVE_BUTTONS: u32 = 2;
 
 struct Callback {
     f: HsEventFn,
@@ -431,10 +439,16 @@ pub unsafe extern "C" fn hs_run_until(
         let machine = unsafe { handle(machine)? };
         let inputs = unsafe { inputs(input, count)? };
         let mut callback = Callback::new(on_event, context, flags);
-        let result = machine
-            .0
-            .run_until(time(end_ns), &inputs, &mut callback)
-            .map_err(core)?;
+        let end = time(end_ns);
+        let result = if flags & RUN_LIVE_BUTTONS != 0 {
+            machine
+                .1
+                .run_until(&mut machine.0, end, &inputs, &mut callback)
+        } else {
+            machine.1 = LiveButtons::default();
+            machine.0.run_until(end, &inputs, &mut callback)
+        }
+        .map_err(core)?;
         if !out.is_null() {
             unsafe { out.write(run_result(result)) };
         }

@@ -82,6 +82,17 @@ Each value stays in effect until another input changes it.
 The endpoint is exclusive. An input at exactly eleven seconds belongs to
 the next call. Pass only `remaining` to that call, even if the run stopped early.
 
+For keyboard or touch input, keep one `hs_retail::LiveButtons` per walker
+and call its `run_until` with the machine as the first argument. In C, pass
+`HS_RUN_LIVE_BUTTONS` on every `hs_run_until` during play. The adapter lets
+the retail firmware sample a short press or release before the next one.
+It can hold one more tap for up to three scan periods. Chords, wake holds
+and other firmware use the supplied levels directly.
+
+On focus loss, discard the adapter and send released buttons through a raw
+run. Use raw runs for recordings of the physical pins. A clone can keep
+pending taps in memory. Save files contain only the device state.
+
 ## Save states
 
 Choose what you need to keep.

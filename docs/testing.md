@@ -119,6 +119,7 @@ with a Pokémon on a stroll. Each check exits nonzero on a mismatch.
 
 ```sh
 cargo run --release -p hs-retail --example rom_check -- firmware.bin save.bin
+cargo run --release -p hs-retail --example input_check -- firmware.bin save-with-pokemon.bin
 cargo run --release -p hs-ir --example peer_bytes -- firmware.bin save-with-pokemon.bin 3
 cargo build --release -p hs-ffi
 cc -std=c11 -I crates/hs-ffi/include crates/hs-ffi/examples/walker.c \
@@ -127,6 +128,9 @@ cc -std=c11 -I crates/hs-ffi/include crates/hs-ffi/examples/walker.c \
 ```
 
 - `rom_check` compares catch-up with the firmware running through the same hours.
+- `input_check` needs a registered walker with sound on. It checks the
+  menu selections after short taps and short releases across a full redraw
+  period, then compares the device output across host call intervals.
 - `peer_bytes` compares peer play with a run that reloads both walkers every
   3 ms, including during a transfer.
 - `walker` exercises peer play, a restored walker alongside its original,

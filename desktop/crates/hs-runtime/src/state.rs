@@ -1,6 +1,6 @@
 use crate::{motion::Motion, Id, Session, Undoable, Worker};
 use anyhow::{ensure, Context, Result};
-use hs_core::{Buttons, Machine};
+use hs_core::Machine;
 
 /// A walker as it was before a state or firmware loaded, for undoing the
 /// load. It stays in memory.
@@ -29,8 +29,6 @@ impl Session {
         self.fast = false;
         self.turbo_toggle = false;
         self.inputs.clear();
-        self.keyboard = Buttons::RELEASED;
-        self.gamepads.clear();
         self.release_held();
         self.behind = None;
         self.revision += 1;

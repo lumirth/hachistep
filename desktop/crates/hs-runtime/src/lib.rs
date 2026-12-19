@@ -1,5 +1,7 @@
 mod document;
 mod files;
+#[cfg(test)]
+mod input_tests;
 mod melonds;
 mod motion;
 mod optical;
@@ -35,7 +37,7 @@ pub type Id = u64;
 #[derive(Clone)]
 pub struct Player {
     id: Id,
-    commands: Sender<(Id, Command)>,
+    commands: Sender<(Id, Command, Instant)>,
     worker: thread::Thread,
     presentation: Arc<Mutex<Presentation>>,
 }
@@ -45,7 +47,7 @@ impl Player {
         self.id
     }
     pub fn send(&self, command: Command) {
-        let _ = self.commands.send((self.id, command));
+        let _ = self.commands.send((self.id, command, Instant::now()));
         self.worker.unpark();
     }
     pub fn presentation(&self) -> Presentation {
@@ -56,7 +58,7 @@ impl Player {
 #[derive(Clone)]
 pub struct Runtime {
     next: Arc<AtomicU64>,
-    commands: Sender<(Id, Command)>,
+    commands: Sender<(Id, Command, Instant)>,
     worker: thread::Thread,
     gamepad_press: Arc<Mutex<Option<(u64, GamepadButton)>>>,
 }
@@ -94,15 +96,19 @@ impl Runtime {
     }
     /// Whether sessions with a document save it as they run.
     pub fn autosave(&self, enabled: bool) {
-        let _ = self.commands.send((0, Command::Autosave(enabled)));
+        let _ = self
+            .commands
+            .send((0, Command::Autosave(enabled), Instant::now()));
         self.worker.unpark();
     }
     pub fn retry_audio(&self) {
-        let _ = self.commands.send((0, Command::RetryAudio));
+        let _ = self.commands.send((0, Command::RetryAudio, Instant::now()));
         self.worker.unpark();
     }
     pub fn gamepad_mapping(&self, mapping: [GamepadButton; 3]) {
-        let _ = self.commands.send((0, Command::GamepadMapping(mapping)));
+        let _ = self
+            .commands
+            .send((0, Command::GamepadMapping(mapping), Instant::now()));
         self.worker.unpark();
     }
     pub fn gamepad_press(&self) -> Option<(u64, GamepadButton)> {
@@ -347,6 +353,8 @@ struct Session {
     next_motion: Time,
     reset_release: Option<Time>,
     keyboard: Buttons,
+    live: hs_retail::LiveButtons,
+    last_button: Option<(Time, Time, Buttons)>,
     gamepads: BTreeMap<usize, Buttons>,
     inputs: VecDeque<TimedInput>,
     paused: bool,
@@ -407,6 +415,8 @@ impl Session {
             next_motion: now,
             reset_release: None,
             keyboard: Buttons::RELEASED,
+            live: Default::default(),
+            last_button: None,
             gamepads: BTreeMap::new(),
             inputs: VecDeque::new(),
             paused: false,
@@ -450,15 +460,9 @@ impl Session {
     }
     /// Release what the walker holds, since no key or peer holds it now.
     fn release_held(&mut self) {
-        let held = self.machine.inputs();
-        let at = self.machine.now();
-        if held.buttons != Buttons::RELEASED {
-            self.inputs.push_back(TimedInput {
-                at,
-                input: Input::Buttons(Buttons::RELEASED),
-            });
-        }
-        if held.infrared {
+        self.release();
+        if self.machine.inputs().infrared {
+            let at = self.machine.now();
             self.inputs.push_back(TimedInput {
                 at,
                 input: Input::InfraredLevel(false),
@@ -480,37 +484,52 @@ impl Session {
     fn release(&mut self) {
         self.keyboard = Buttons::RELEASED;
         self.gamepads.clear();
-        self.queue_buttons();
-    }
-    /// Buttons as the last queued input leaves them.
-    fn applied_buttons(&self) -> Buttons {
+        self.last_button = None;
+        self.live = Default::default();
         self.inputs
-            .iter()
-            .rev()
-            .find_map(|input| match input.input {
-                Input::Buttons(buttons) => Some(buttons),
-                _ => None,
-            })
-            .unwrap_or_else(|| self.machine.inputs().buttons)
-    }
-    fn queue_buttons(&mut self) {
-        let buttons = self.buttons();
-        if buttons != self.applied_buttons() {
-            let now = self.machine.now();
-            let mut at = self.target().max(now).min(Time::from_raw(
-                now.raw() + hs_core::Duration::from_micros(4000).raw(),
-            ));
-            if let Some(last) = self.inputs.back() {
-                at = at.max(Time::from_raw(last.at.raw() + 1));
-            }
-            self.inputs.push_back(TimedInput {
-                at,
-                input: Input::Buttons(buttons),
+            .retain(|i| !matches!(i.input, Input::Buttons(_)));
+        if self.machine.inputs().buttons != Buttons::RELEASED {
+            self.inputs.push_front(TimedInput {
+                at: self.machine.now(),
+                input: Input::Buttons(Buttons::RELEASED),
             });
         }
     }
+
+    fn queue_buttons(&mut self, sent: Instant) {
+        let buttons = self.buttons();
+        let stamp = self.device_time(sent);
+        let mut at = self.machine.now().max(stamp);
+        if let Some((previous, due, last)) = self.last_button {
+            if buttons == last {
+                return;
+            }
+            // Preserve both halves of a burst delivered late. A fresh tap
+            // after a quiet quarter second can use the original clock again.
+            let gap = stamp.raw().saturating_sub(previous.raw());
+            if last != Buttons::RELEASED || gap < hs_core::Duration::from_millis(250).raw() {
+                at = at.max(Time::from_raw(due.raw() + gap));
+            }
+        } else if buttons == Buttons::RELEASED {
+            return;
+        }
+        if let Some(last) = self.inputs.back() {
+            at = at.max(Time::from_raw(last.at.raw() + 1));
+        }
+        self.last_button = Some((stamp, at, buttons));
+        self.inputs.push_back(TimedInput {
+            at,
+            input: Input::Buttons(buttons),
+        });
+    }
     fn target(&self) -> Time {
-        let micros = self.anchor.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.device_time(Instant::now())
+    }
+    fn device_time(&self, when: Instant) -> Time {
+        let micros = when
+            .saturating_duration_since(self.anchor)
+            .as_micros()
+            .min(u64::MAX as u128) as u64;
         Time::from_raw(
             self.anchor_time.raw()
                 + hs_core::Duration::from_micros(micros).raw()
@@ -567,7 +586,8 @@ impl Session {
             stop_on_ir,
         };
         self.revision += 1;
-        self.machine.run_until(end, &inputs, &mut sink)?;
+        self.live
+            .run_until(&mut self.machine, end, &inputs, &mut sink)?;
         if let Some(error) = sink.error {
             return Err(error);
         }
@@ -770,7 +790,7 @@ impl Output for Sink<'_> {
 }
 
 struct Worker {
-    receive: Receiver<(Id, Command)>,
+    receive: Receiver<(Id, Command, Instant)>,
     views: BTreeMap<Id, Arc<Mutex<Presentation>>>,
     sessions: BTreeMap<Id, Session>,
     links: Vec<Link>,
@@ -787,7 +807,7 @@ struct Worker {
 
 impl Worker {
     fn new(
-        receive: Receiver<(Id, Command)>,
+        receive: Receiver<(Id, Command, Instant)>,
         gamepad_press: Arc<Mutex<Option<(u64, GamepadButton)>>>,
         recovery: PathBuf,
     ) -> Self {
@@ -861,7 +881,7 @@ impl Worker {
             }
             for _ in 0..256 {
                 match self.receive.try_recv() {
-                    Ok((id, command)) => self.dispatch(id, command),
+                    Ok((id, command, sent)) => self.dispatch(id, command, sent),
                     Err(mpsc::TryRecvError::Disconnected) => return,
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
@@ -921,15 +941,15 @@ impl Worker {
         Ok(())
     }
 
-    fn dispatch(&mut self, id: Id, command: Command) {
+    fn dispatch(&mut self, id: Id, command: Command, sent: Instant) {
         for link in &mut self.links {
             link.prediction = [None, None];
         }
-        if let Err(error) = self.command(id, command) {
+        if let Err(error) = self.command(id, command, sent) {
             self.view(id, |view| view.error = Some(format!("{error:#}")));
         }
     }
-    fn command(&mut self, id: Id, command: Command) -> Result<()> {
+    fn command(&mut self, id: Id, command: Command, sent: Instant) -> Result<()> {
         // Controls pressed in a window without a walker do nothing.
         if !self.sessions.contains_key(&id)
             && matches!(
@@ -1073,7 +1093,7 @@ impl Worker {
                 if let Some(session) = self.sessions.get_mut(&id) {
                     if !session.paused {
                         session.keyboard = buttons;
-                        session.queue_buttons();
+                        session.queue_buttons(sent);
                     }
                 }
                 return Ok(());
@@ -1499,6 +1519,7 @@ impl Worker {
                         let inputs = session.planned_inputs(horizon, link.inputs(first, end));
                         self.links[ix].prediction[first] = Some(Box::new(optical::predict(
                             &session.machine,
+                            session.live.clone(),
                             horizon,
                             &inputs,
                         )?));
@@ -1864,6 +1885,10 @@ impl Worker {
             return;
         };
         while let Some(event) = gamepads.next_event() {
+            let now = Instant::now();
+            let sent = now
+                .checked_sub(event.time.elapsed().unwrap_or_default())
+                .unwrap_or(now);
             for link in &mut self.links {
                 link.prediction = [None, None];
             }
@@ -1871,7 +1896,7 @@ impl Worker {
                 gilrs::EventType::Disconnected => {
                     for session in self.sessions.values_mut() {
                         session.gamepads.remove(&usize::from(event.id));
-                        session.queue_buttons();
+                        session.queue_buttons(sent);
                     }
                 }
                 gilrs::EventType::ButtonPressed(button, _)
@@ -1896,7 +1921,7 @@ impl Worker {
                         if button == self.mapping[2] {
                             buttons.right = pressed;
                         }
-                        session.queue_buttons();
+                        session.queue_buttons(sent);
                     }
                 }
                 _ => (),

@@ -16,6 +16,8 @@ pub const HOUR_24: u8 = 0x40;
 /// start of RAM. Offsets are within RAM.
 pub mod ram {
     pub const STATE_BYTES: usize = 0x44;
+    /// InputScan finishes each scan here (src/application/pw_player_input.c).
+    pub const PREVIOUS_BUTTONS: usize = 0x19;
     pub const DAILY_STEPS: usize = 0x1c;
     pub const HOUR_STEPS: usize = 0x20;
     pub const SOCIAL_SECONDS: usize = 0x22;
@@ -34,6 +36,7 @@ pub mod ram {
     pub const HAS_POKEMON: u8 = 0x04;
     /// `SYSTEM_MODE_MASK`; zero is `SYSTEM_MODE_INACTIVE` (`include/flags.h`).
     pub const MODE: u8 = 0x18;
+    pub const INTERACTIVE: u8 = 0x10;
 }
 
 /// `SaveData` (`include/save.h`), big-endian, at the start of `g_state` and in

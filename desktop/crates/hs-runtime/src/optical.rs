@@ -84,7 +84,12 @@ impl Link {
     }
 }
 
-pub(crate) fn predict(machine: &Machine, end: Time, inputs: &[TimedInput]) -> Result<Prediction> {
+pub(crate) fn predict(
+    machine: &Machine,
+    mut live: hs_retail::LiveButtons,
+    end: Time,
+    inputs: &[TimedInput],
+) -> Result<Prediction> {
     struct Emissions(VecDeque<Edge>);
     impl Output for Emissions {
         fn exact_stops(&self) -> bool {
@@ -99,7 +104,7 @@ pub(crate) fn predict(machine: &Machine, end: Time, inputs: &[TimedInput]) -> Re
     }
     let mut preview = machine.clone();
     let mut emissions = Emissions(VecDeque::new());
-    preview.run_until(end, inputs, &mut emissions)?;
+    live.run_until(&mut preview, end, inputs, &mut emissions)?;
     Ok(Prediction {
         end,
         edges: emissions.0,

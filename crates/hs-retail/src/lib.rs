@@ -7,6 +7,8 @@
 //! reproduces what the firmware would keep or show after the same time and
 //! steps, and nothing a resting walker never looks at again.
 mod firmware;
+mod input;
+pub use input::LiveButtons;
 
 use firmware::{eeprom, ram, save};
 use hs_core::{Calendar, Domain, Duration, Machine, Time};

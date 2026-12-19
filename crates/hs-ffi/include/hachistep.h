@@ -88,6 +88,10 @@ typedef struct {
  * ends the run once the event's instant is complete. */
 typedef int32_t (*HsEventFn)(void *context, const HsEvent *event);
 #define HS_RUN_STOPS 1
+/* Set on every hs_run_until call during live retail play. A short tap or
+ * gap can stay on the pins until sampled. A raw run cancels pending taps.
+ * To release on focus loss, send zero buttons in a raw run. */
+#define HS_RUN_LIVE_BUTTONS 2
 
 typedef struct {
   uint64_t now_ns;
