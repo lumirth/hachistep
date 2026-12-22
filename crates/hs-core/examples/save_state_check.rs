@@ -4,7 +4,7 @@
 //! directory that hachiware's `build.py` wrote, capturing at twelve points,
 //! then `partial_pulses`.
 //! `save_state_check FIRMWARE EEPROM` runs a 70-second retail session: menus,
-//! a walk, menus again.
+//! a walk, menus again. It captures every few seconds, then every 10.007 ms.
 //!
 //! Each case captures with `capture`, loads the state, and runs both machines
 //! on with the same inputs. RAM, display RAM, registers, the flash, EEPROM and
@@ -101,6 +101,13 @@ impl Tally {
         let end = end.max(original.now());
         run(&mut original, end, inputs, &mut a);
         run(&mut loaded, end, inputs, &mut b);
+        // Device settings appear in none of the images below. Activity chunks
+        // can keep a finished transfer's counters, which a load clears.
+        let settled = |m: &Machine| {
+            let (_, state) = m.clone().capture(&[], &mut (), &options)?;
+            Ok::<_, Error>(without(&state, &[*b"SSUA", *b"EEPA", *b"SENA"]))
+        };
+        let state = stripped || settled(&original) == settled(&loaded);
         let first = (0..a.0.len().max(b.0.len())).find(|&i| a.0.get(i) != b.0.get(i));
         let checks = [
             ("RAM", original.ram() == loaded.ram()),
@@ -109,6 +116,7 @@ impl Tally {
             ("registers", original.registers() == loaded.registers()),
             ("events", first.is_none()),
             ("recapture", again),
+            ("state", state),
         ];
         if checks.iter().all(|c| c.1) {
             self.matched += 1;
@@ -262,6 +270,15 @@ fn retail(firmware: &Path, save: &Path, tally: &mut Tally) {
         let point = Time::from_micros(s * 1_000_000 + 7_000);
         let end = Time::from_micros(s * 1_000_000 + 3_007_000);
         tally.check("retail", &base, point, end, &inputs);
+    }
+    // The firmware draws and samples at fixed phases of each second. An odd
+    // step reaches transfers under way that the points above always miss.
+    let mut base = base;
+    for i in 1..70_000_000 / 10_007 {
+        let point = Time::from_micros(i * 10_007);
+        run(&mut base, point, &inputs, &mut ());
+        let end = Time::from_micros(i * 10_007 + 5_000);
+        tally.check("retail, dense", &base, point, end, &inputs);
     }
 }
 
