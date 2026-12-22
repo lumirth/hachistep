@@ -694,5 +694,7 @@ impl Board {
         let pins = self.mcu.ssu.pins();
         let route = gpio.serial_route(pins);
         self.serial = gpio.resolve_serial_route(&route, pins, self.serial_data());
+        self.lcd
+            .assume_select(self.serial.lcd_selected, self.serial.data);
     }
 }

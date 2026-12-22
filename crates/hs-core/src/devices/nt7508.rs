@@ -169,6 +169,12 @@ impl Nt7508 {
         }
         self.selected = selected;
     }
+    /// Take the select and command/data levels as long settled. An edge on
+    /// select would drop the byte that a loaded state holds partway.
+    pub(crate) fn assume_select(&mut self, selected: bool, data: bool) {
+        self.selected = selected;
+        self.data = data;
+    }
     pub fn command_data(&mut self, data: bool) {
         self.data = data;
     }
