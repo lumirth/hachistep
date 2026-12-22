@@ -59,6 +59,10 @@ pub(crate) struct Hidden {
     /// edge, or zero while it is stopped or its phase is unknown. Recorded
     /// in the `hosc` refinement, not in `HIDN`.
     pub phases: [Phase; 3],
+    /// Edges since the last one that every divider of a clock counts from:
+    /// φosc modulo 64, φw modulo 8 and φrosc modulo 32. Recorded after the
+    /// phases in `hosc`.
+    pub dividers: [u8; 3],
     /// Main, watch and on-chip oscillators: the time until each starting one
     /// oscillates, or zero.
     pub starting: [u128; 3],
@@ -140,6 +144,7 @@ impl Hidden {
             comparators: b[30] & 0x3f,
             watch_phase: b[31],
             phases: [Phase::default(); 3],
+            dividers: [0; 3],
             starting: core::array::from_fn(|i| {
                 u128::from_le_bytes(b[32 + i * 16..48 + i * 16].try_into().expect("sized"))
             }),

@@ -900,8 +900,11 @@ impl ClockWait {
 }
 
 impl Clocks {
-    /// Prescaler S and W counts, and the watch clock's cycles since its last
-    /// φw/4 edge.
+    /// The edges the longest divider of each source counts, in the order of
+    /// `Hidden::dividers`; the shorter ones divide them.
+    const DIVIDERS: [u8; 3] = [64, 8, 32];
+    /// Prescaler S and W counts, the watch clock's cycles since its last φw/4
+    /// edge, and each oscillator's phase and divider position.
     pub(crate) fn save_state(&self, now: Time, hidden: &mut crate::save_state::Hidden) {
         let watch = self.raw_ticks(now, Source::Watch);
         hidden.prescaler_s = self
@@ -909,6 +912,13 @@ impl Clocks {
             .position(self.raw_ticks(now, Source::System));
         hidden.prescaler_w = self.prescaler_w.position(watch / 4);
         hidden.watch_phase = (watch % 4) as u8;
+        // Dividers count from the first edge of the clock they divide.
+        let sources = [&self.oscillator, &self.watch, &self.on_chip];
+        for ((position, domain), longest) in
+            hidden.dividers.iter_mut().zip(sources).zip(Self::DIVIDERS)
+        {
+            *position = ((domain.ticks(now) - domain.clock.ordinal()) % u64::from(longest)) as u8;
+        }
         let domains = [&self.oscillator, &self.watch_crystal, &self.on_chip];
         for (phase, domain) in hidden.phases.iter_mut().zip(domains) {
             *phase = match domain.running.then(|| domain.clock.next_after(now)) {
@@ -926,12 +936,23 @@ impl Clocks {
         now: Time,
         hidden: &crate::save_state::Hidden,
     ) -> Result<(), Error> {
+        crate::save_state::require(
+            hidden
+                .dividers
+                .iter()
+                .zip(Self::DIVIDERS)
+                .all(|(position, longest)| *position < longest),
+            "save-state clock divider past its cycle",
+        )?;
+        // The watch clock may yet change source, so its divider is placed
+        // by `place_subclock`.
+        let positions = [hidden.dividers[0], 0, hidden.dividers[2]];
         let domains = [
             &mut self.oscillator,
             &mut self.watch_crystal,
             &mut self.on_chip,
         ];
-        for (phase, domain) in hidden.phases.iter().zip(domains) {
+        for ((phase, position), domain) in hidden.phases.iter().zip(positions).zip(domains) {
             if phase.ahead == 0 {
                 continue;
             }
@@ -941,10 +962,14 @@ impl Clocks {
                 u128::from(phase.ahead) <= domain.clock.whole + 1,
                 "save-state oscillator phase exceeds its period",
             )?;
+            let position = u64::from(position);
             domain.clock = domain.clock.ending_before(next, phase.fraction)?;
+            domain.clock.ordinal = position;
+            domain.clock = domain.clock.rewound(position)?;
         }
         self.watch = Self::divided(&self.watch_crystal, now, 1, 0)?;
-        self.watch.clock.ordinal += u64::from(hidden.watch_phase);
+        // Room for `place_subclock`, in whole φw/4 cycles.
+        self.watch.clock.ordinal += u64::from(Self::DIVIDERS[1]) + u64::from(hidden.watch_phase);
         self.revision = Revision(fresh_revision());
         let s = self.raw_ticks(now, Source::System);
         let w = self.raw_ticks(now, Source::Watch) / 4;
@@ -952,5 +977,15 @@ impl Clocks {
         self.prescaler_w.place(w, hidden.prescaler_w);
         self.revision = Revision(fresh_revision());
         Ok(())
+    }
+    /// Give the subclock divider its position, once the watch clock runs
+    /// from the source it had at capture.
+    pub(crate) fn place_subclock(
+        &mut self,
+        now: Time,
+        hidden: &crate::save_state::Hidden,
+    ) -> Result<(), Error> {
+        self.watch.clock = self.watch.clock.rewound(u64::from(hidden.dividers[1]))?;
+        self.select_subclock(now, self.subclock_divide)
     }
 }

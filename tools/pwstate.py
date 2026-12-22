@@ -220,8 +220,11 @@ def _age_post(v):
 
 
 REFINEMENTS = {
+    # States written before the dividers were recorded lack them.
     b"hosc": rec(*[(o, rec(("time", u(8), None), ("remainder", u(8), None)), None)
-                   for o in OSC3]),
+                   for o in OSC3],
+                 ("dividers", rest(rec(("main", u(1), rng(0, 63)), ("watch", u(1), rng(0, 7)),
+                                       ("on_chip", u(1), rng(0, 31)))), None)),
     b"hbma": rec(
         ("cycle_time", u(8), None), ("cycle_remainder", u(8), None),
         ("cycle_step", u(1), rng(0, 11)),

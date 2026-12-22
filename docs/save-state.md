@@ -450,7 +450,19 @@ For the main, watch, and on-chip oscillators, in that order, each entry has
 two `u64` values. The first is the time to the next edge. The second is its
 remainder in units of 1/frequency of a tick. A stopped oscillator stores zeros.
 
-**Fallback.** Each running oscillator's next edge occurs one period after loading.
+Three bytes follow for the dividers that no register shows. Each counts the
+edges since the last one where every divider of that clock starts a cycle.
+
+| Byte | Clock | Range | Divided by |
+| --- | --- | --- | --- |
+| 0 | Main oscillator | 0–63 | 8, 16, 32 or 64 for medium speed |
+| 1 | Watch clock | 0–7 | 2, 4 or 8 for the subclock |
+| 2 | On-chip oscillator | 0–31 | 32 for the watch clock |
+
+Files from hachistep 0.8.1 and earlier omit these bytes. Readers treat them as zero.
+
+**Fallback.** Each running oscillator's next edge occurs one period after
+loading, and each divider starts a cycle.
 
 ### `hbma` sensor history
 

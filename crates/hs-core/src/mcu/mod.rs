@@ -519,6 +519,7 @@ impl Mcu {
         self.startup
             .load_state(hidden.starting, hidden.cold_main, now)?;
         self.apply_gates(now, &mut ())?;
+        self.clocks.place_subclock(now, hidden)?;
         self.adc.settle();
         Ok(())
     }

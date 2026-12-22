@@ -245,19 +245,28 @@ impl Clock {
         if fraction >= self.denominator {
             return Err(TimeError::Overflow);
         }
-        let borrow = fraction < self.remainder;
-        let previous = next
-            .0
-            .checked_sub(self.whole + u128::from(borrow))
-            .ok_or(TimeError::Reversed)?;
+        Self {
+            at: next,
+            fraction,
+            ordinal: 1,
+            ..*self
+        }
+        .rewound(1)
+    }
+    /// The same edges at the same ordinals, counted from `edges` before this
+    /// clock's own first one. A divider keeps its position that way.
+    pub(crate) fn rewound(&self, edges: u64) -> Result<Self, TimeError> {
+        let denominator = u128::from(self.denominator);
+        let back = u128::from(edges) * u128::from(self.remainder);
+        let fraction = u128::from(self.fraction);
+        let borrow = back.saturating_sub(fraction).div_ceil(denominator);
+        let at = widening_mul(self.whole, edges)
+            .and_then(|v| v.checked_add(borrow))
+            .ok_or(TimeError::Overflow)?;
         Ok(Self {
-            at: Time(previous),
-            fraction: if borrow {
-                fraction + self.denominator - self.remainder
-            } else {
-                fraction - self.remainder
-            },
-            ordinal: 0,
+            at: Time(self.at.0.checked_sub(at).ok_or(TimeError::Reversed)?),
+            fraction: (fraction + borrow * denominator - back) as u64,
+            ordinal: self.ordinal.checked_sub(edges).ok_or(TimeError::Reversed)?,
             ..*self
         })
     }

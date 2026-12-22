@@ -470,14 +470,11 @@ impl Machine {
             out.chunk(*b"cond", &c);
         }
         let exposure = b.mcu.flash.exposure();
-        for (i, model) in [
-            Phase::encode_all(&hidden.phases),
-            sensor_model,
-            scan,
-            exposure,
-        ]
-        .iter()
-        .enumerate()
+        let mut oscillators = Phase::encode_all(&hidden.phases);
+        oscillators.extend_from_slice(&hidden.dividers);
+        for (i, model) in [oscillators, sensor_model, scan, exposure]
+            .iter()
+            .enumerate()
         {
             if i == HFLA && model.is_empty() {
                 continue;
@@ -632,6 +629,10 @@ impl Machine {
         let mut hidden = Hidden::decode(chunks.required(b"HIDN"))?;
         if let Some(phases) = chunks.refinement(HOSC) {
             hidden.phases = Phase::decode_all(phases);
+            // States written before the dividers were recorded end here.
+            if let Some(dividers) = phases[Phase::OSCILLATORS..].first_chunk() {
+                hidden.dividers = *dividers;
+            }
         }
         if let Some(exposure) = chunks.refinement(HFLA) {
             m.board.mcu.flash.load_exposure(exposure)?;
