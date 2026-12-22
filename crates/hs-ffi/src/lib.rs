@@ -4,7 +4,8 @@
 #![allow(clippy::missing_safety_doc)]
 use hs_core::{
     Acceleration, Audio, Buttons, Calendar, Domain, Duration, Error, Event, Images, Input, Machine,
-    Output, Piezo, RunResult, SaveOptions, SaveStateInfo, StopReason, Time, TimedInput, WallClock,
+    Output, Piezo, RunResult, SaveOptions, SaveStateInfo, StateFile, StopReason, Time, TimedInput,
+    WallClock,
 };
 use hs_ir::{Decoder, Encoder};
 use hs_retail::{HourSteps, LiveButtons};
@@ -557,6 +558,47 @@ pub unsafe extern "C" fn hs_save_state_inspect(
     })
 }
 
+/// A tag for an application's own chunk: device state isn't editable here.
+unsafe fn tag(tag: *const u8) -> Result<[u8; 4], Failure> {
+    let tag: [u8; 4] = unsafe { bytes(tag, 4)? }.try_into().expect("sized");
+    if tag.iter().all(u8::is_ascii_lowercase) {
+        Ok(tag)
+    } else {
+        Err(fail("an application's chunk has four lowercase letters"))
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_state_chunk(
+    state: *const u8,
+    len: usize,
+    name: *const u8,
+    out: *mut HsBytes,
+) -> i32 {
+    guard(|| {
+        let file = StateFile::parse(unsafe { bytes(state, len)? }).map_err(core)?;
+        let payload = file.get(&unsafe { tag(name)? }).unwrap_or_default();
+        unsafe { store(out, HsBytes::from(payload.to_vec())) }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_state_with_chunk(
+    state: *const u8,
+    len: usize,
+    name: *const u8,
+    payload: *const u8,
+    payload_len: usize,
+    out: *mut HsBytes,
+) -> i32 {
+    guard(|| {
+        let file = StateFile::parse(unsafe { bytes(state, len)? }).map_err(core)?;
+        let payload = unsafe { bytes(payload, payload_len)? };
+        let state = file.with(&[(unsafe { tag(name)? }, payload)]);
+        unsafe { store(out, HsBytes::from(state)) }
+    })
+}
+
 // The device.
 
 #[no_mangle]
@@ -963,4 +1005,9 @@ pub unsafe extern "C" fn hs_catch_up(
         }
         Ok(())
     })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hs_set_clock(machine: *mut HsMachine, clock: u32) -> i32 {
+    guard(|| hs_retail::set_clock(&mut unsafe { handle(machine)? }.0, clock).map_err(retail))
 }

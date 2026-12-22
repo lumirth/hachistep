@@ -2,7 +2,7 @@
 //! save state with the desktop's metadata in a private `desk` chunk, which
 //! other readers skip. Imported EEPROM images are read, never written.
 use anyhow::{ensure, Context, Result};
-use hs_core::{Images, Machine, StateFile, StateWriter};
+use hs_core::{Images, Machine, StateFile};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -43,19 +43,7 @@ pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// `state` with `chunks` in place of any it holds with those tags; an empty
 /// payload removes its tag.
 pub(crate) fn compose(state: &[u8], chunks: &[([u8; 4], &[u8])]) -> Result<Vec<u8>> {
-    let file = StateFile::parse(state)?;
-    let mut out = StateWriter::new();
-    for (tag, payload) in file.chunks() {
-        if !chunks.iter().any(|(t, _)| t == tag) {
-            out.chunk(*tag, payload);
-        }
-    }
-    for (tag, payload) in chunks {
-        if !payload.is_empty() {
-            out.chunk(*tag, payload);
-        }
-    }
-    Ok(out.finish())
+    Ok(StateFile::parse(state)?.with(chunks))
 }
 
 /// A chunk of a save state, empty when it has none.

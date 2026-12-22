@@ -145,7 +145,9 @@ pub fn run_to_rest(machine: &mut Machine, end: Time) -> Result<(), Error> {
 /// have kept them had it counted them through the hours between. Each entry is
 /// steps the walker has not seen yet; the frontend tracks which counts it has
 /// already given, so a repeated call adds them again. Steps for hours the
-/// walker has already finished count toward its current hour.
+/// walker has already finished count toward its current hour, or toward the
+/// day they were taken once that day has ended. Past the seven days it keeps,
+/// they count only toward the total and watts.
 ///
 /// Like a walker that slept through those hours, the result carries each
 /// hour's save and diary entry, each day's history and peer-record clearing,
@@ -164,15 +166,21 @@ pub fn catch_up(machine: &mut Machine, clock: u32, steps: &[HourSteps]) -> Resul
     if steps.iter().any(|s| s.hour > last) {
         return Err(Error::Future);
     }
+    let mut result = CatchUp::default();
     let mut credits = BTreeMap::<u32, u32>::new();
     if walker.state.byte(ram::FLAGS) & ram::REGISTERED != 0 {
         for s in steps {
+            let days = walker.day(first) - walker.day(s.hour.min(first));
+            if days > 0 {
+                walker.credit_past(days, s.steps);
+                result.steps = result.steps.saturating_add(s.steps);
+                continue;
+            }
             let credit = credits.entry(s.hour.max(first)).or_default();
             *credit = credit.saturating_add(s.steps);
         }
     }
 
-    let mut result = CatchUp::default();
     let mut minute = start / 60;
     for hour in first..=last {
         let steps = credits.get(&hour).copied().unwrap_or(0);
@@ -227,6 +235,28 @@ pub fn catch_up(machine: &mut Machine, clock: u32, steps: &[HourSteps]) -> Resul
     caught_up.set_rtc(calendar, rest.since_second)?;
     *machine = caught_up;
     Ok(result)
+}
+
+/// Set a resting walker's clock, forward or back, as a link with the game does
+/// (`StatusApplyTime`, `src/startup/h8_resetprg.c`): its seconds counter and the RTC take the new
+/// time, and no hours or days pass. Going back over midnight ends that day
+/// again when midnight returns.
+pub fn set_clock(machine: &mut Machine, clock: u32) -> Result<(), Error> {
+    identify(machine)?;
+    let rest = Rest::read(machine)?;
+    let mut state = rest.state;
+    state.set_u32(save::RTC_SECONDS, clock);
+    let time = time_of_day(clock);
+    state.0[ram::TIME..ram::TIME + 3].copy_from_slice(&[time.seconds, time.minutes, time.hours]);
+    let calendar = Calendar {
+        day_of_week: rest.calendar.day_of_week,
+        ..time
+    };
+    let mut moved = machine.clone();
+    moved.edit(Domain::Ram, 0, &state.0)?;
+    moved.set_rtc(calendar, rest.since_second)?;
+    *machine = moved;
+    Ok(())
 }
 
 fn identify(machine: &Machine) -> Result<(), Error> {
@@ -354,6 +384,7 @@ struct Walker {
     history: [u8; eeprom::HISTORY_BYTES],
     /// The save as last written, if catch-up writes one.
     saved: Option<[u8; save::BYTES]>,
+    history_changed: bool,
     rolled_over: bool,
 }
 impl Walker {
@@ -367,6 +398,7 @@ impl Walker {
             diary_written: [false; eeprom::DIARY_ENTRIES],
             history: [0; eeprom::HISTORY_BYTES],
             saved: None,
+            history_changed: false,
             rolled_over: false,
         };
         machine.read(Domain::Eeprom, eeprom::COURSE, &mut walker.course)?;
@@ -393,6 +425,30 @@ impl Walker {
         s.set_u16(ram::HOUR_STEPS, hour.min(save::HOUR_STEPS_MAX) as u16);
         let today = s.u32(ram::DAILY_STEPS).saturating_add(steps);
         s.set_u32(ram::DAILY_STEPS, today.min(save::DAILY_STEPS_MAX));
+        self.credit_walk(steps);
+    }
+
+    /// The day an hour of the walker's clock belongs to, by its rollover hour.
+    fn day(&self, hour: u32) -> u32 {
+        let rollover = self.state.byte(ram::ROLLOVER_HOUR);
+        let rollover = u32::from(rollover >> 4) * 10 + u32::from(rollover & 15);
+        (hour + 24 - rollover.min(23)) / 24
+    }
+
+    /// Steps the walker never got from a day it has already ended. They earn
+    /// the same watts, and belong to that day's history.
+    fn credit_past(&mut self, days_ago: u32, steps: u32) {
+        let at = (days_ago as usize - 1) * 4;
+        if at < eeprom::HISTORY_BYTES {
+            let day = be32(&self.history[at..]).saturating_add(steps);
+            self.history[at..at + 4].copy_from_slice(&day.min(save::DAILY_STEPS_MAX).to_be_bytes());
+            self.history_changed = true;
+        }
+        self.credit_walk(steps);
+    }
+
+    fn credit_walk(&mut self, steps: u32) {
+        let s = &mut self.state;
         let total = s.u32(save::TOTAL_STEPS).saturating_add(steps);
         s.set_u32(save::TOTAL_STEPS, total.min(save::TOTAL_STEPS_MAX));
         // Whole watts and the remainder, without summing past u32::MAX.
@@ -445,6 +501,7 @@ impl Walker {
         self.history.copy_within(..eeprom::HISTORY_BYTES - 4, 4);
         self.history[..4].copy_from_slice(&self.state.0[ram::DAILY_STEPS..ram::DAILY_STEPS + 4]);
         self.state.set_u32(ram::DAILY_STEPS, 0);
+        self.history_changed = true;
         self.rolled_over = true;
         true
     }
@@ -502,8 +559,10 @@ impl Walker {
                 machine.edit(Domain::Eeprom, eeprom::DIARY + slot * entry.len(), entry)?;
             }
         }
-        if self.rolled_over {
+        if self.history_changed {
             machine.edit(Domain::Eeprom, eeprom::HISTORY, &self.history)?;
+        }
+        if self.rolled_over {
             for record in 1..=eeprom::PEER_HISTORY_SLOTS {
                 let id = eeprom::PEER_RECORDS
                     + record * eeprom::PEER_RECORD_BYTES

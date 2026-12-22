@@ -149,6 +149,22 @@ impl<'a> StateFile<'a> {
     pub fn get(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
         self.chunks.iter().find(|(t, _)| t == tag).map(|c| c.1)
     }
+    /// The file with `chunks` in place of any it holds with those tags; an
+    /// empty payload removes its tag.
+    pub fn with(&self, chunks: &[([u8; 4], &[u8])]) -> Vec<u8> {
+        let mut out = StateWriter::new();
+        for (tag, payload) in &self.chunks {
+            if !chunks.iter().any(|(t, _)| t == tag) {
+                out.chunk(*tag, payload);
+            }
+        }
+        for (tag, payload) in chunks {
+            if !payload.is_empty() {
+                out.chunk(*tag, payload);
+            }
+        }
+        out.finish()
+    }
 }
 
 /// Writes a save-state container of this format version: chunks in order,

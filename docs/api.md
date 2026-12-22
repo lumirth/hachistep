@@ -238,6 +238,10 @@ Use the walker's clock in seconds. Catch-up advances the retail clock without
 advancing `machine.now()`. A target earlier than the current clock returns
 `Error::Past`. A failed call leaves the walker unchanged.
 
+To move the clock back, or forward without passing time, call `set_clock`.
+It does what a link with the game does: the clock and RTC change, and no
+hours or days pass.
+
 ### Wait for a safe time
 
 A dark screen alone doesn't mean the walker is idle. The walker must be
@@ -258,7 +262,8 @@ around each RTC second boundary. `run_to_rest` checks every 100 ms instead.
 Group new steps by hour on the walker's clock (`clock / 3600`). Keep a record of which counts
 you sent. Sending the same hour twice adds its steps twice.
 
-Steps for a completed hour count toward the current hour. An hour after
+Steps for a completed hour count toward the current hour. If that day has
+ended, they count toward it in the history. An hour after
 the target hour returns `Error::Future`. An unregistered walker counts no steps.
 
 ## Use the C interface

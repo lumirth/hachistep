@@ -193,6 +193,12 @@ int32_t hs_capture(HsMachine *machine, const HsInput *inputs, size_t count,
                    HsEventFn on_event, void *context, uint32_t flags,
                    const HsSaveOptions *options, HsRunResult *result, HsBytes *out);
 int32_t hs_save_state_inspect(const uint8_t *state, size_t len, HsSaveStateInfo *out);
+/* Read an application's own chunk, empty when the state has none. A tag is four
+ * lowercase letters, such as the desktop's "desk". */
+int32_t hs_state_chunk(const uint8_t *state, size_t len, const char *tag, HsBytes *out);
+/* Copy a state with that chunk replaced; an empty payload removes it. */
+int32_t hs_state_with_chunk(const uint8_t *state, size_t len, const char *tag,
+                            const uint8_t *payload, size_t payload_len, HsBytes *out);
 
 int32_t hs_read(const HsMachine *machine, uint32_t domain, size_t offset,
                 uint8_t *buf, size_t len);
@@ -244,9 +250,12 @@ int32_t hs_at_rest(const HsMachine *machine);
  * discarding events. A held button or an open menu keeps it from resting. */
 int32_t hs_run_to_rest(HsMachine *machine, uint64_t end_ns);
 /* Bring a resting walker to clock, adding steps it hasn't seen, as the
- * firmware would have kept them. Calling again with the same steps adds them
- * again. out may be NULL. */
+ * firmware would have kept them. Late steps go to the day they were taken.
+ * Calling again with the same steps adds them again. out may be NULL. */
 int32_t hs_catch_up(HsMachine *machine, uint32_t clock, const HsHourSteps *steps,
                     size_t count, HsCatchUp *out);
+/* Set a resting walker's clock, forward or back, as a link with the game does.
+ * No hours or days pass. */
+int32_t hs_set_clock(HsMachine *machine, uint32_t clock);
 
 #endif

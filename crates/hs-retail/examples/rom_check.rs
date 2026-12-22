@@ -13,12 +13,13 @@
 //! only in its scratch pointer, which it resets before each use, and after
 //! walking in what the motion session leaves behind. Both copies must then
 //! agree an hour later. Catching up again to the same clock with no new steps
-//! must change nothing.
+//! must change nothing. Late steps must reach the day they were taken, and
+//! setting the clock back must keep it running from there.
 //!
 //! Before that, a walker 950 ms into an RTC second must reach rest through
 //! `run_to_rest`, where checking once a second never finds it at rest.
 use hs_core::{Acceleration, Calendar, Domain, Duration, Images, Input, Machine, Time, TimedInput};
-use hs_retail::{at_rest, catch_up, run_to_rest, walk, Error, HourSteps};
+use hs_retail::{at_rest, catch_up, run_to_rest, set_clock as set, walk, Error, HourSteps};
 use std::time::Instant;
 
 const STATE: usize = 0x44;
@@ -53,7 +54,7 @@ fn check(images: &Images) -> bool {
     set_clock(&mut m, 21 * 3600 + 58 * 60 + 20, since);
     run_for(&mut m, Duration::seconds(3));
     rest(&mut m, Duration::seconds(5));
-    let mut ok = true;
+    let mut ok = late_steps_and_clock(&m);
     for (behind, walking) in [(0, false), (0, true), (37, false), (37, true)] {
         let mut a = m.clone();
         let counter = u32::from_be_bytes(a.ram()[8..12].try_into().unwrap());
@@ -195,6 +196,36 @@ fn set_clock(m: &mut Machine, tod: u32, since: Duration) {
         ..calendar
     };
     m.set_rtc(calendar, since).unwrap();
+}
+fn late_steps_and_clock(rested: &Machine) -> bool {
+    let mut m = rested.clone();
+    let (before, now) = (walk(&m).unwrap(), clock(&m));
+    let midnight = (now / 86_400 + 1) * 86_400;
+    catch_up(&mut m, midnight + 3600, &[]).unwrap();
+    let day = walk(&m).unwrap();
+    // A minute before midnight, two days earlier, and an hour ago.
+    let late = [(1, 100), (48, 40), (0, 7)].map(|(ago, steps)| HourSteps {
+        hour: midnight / 3600 - ago,
+        steps,
+    });
+    catch_up(&mut m, midnight + 3600, &late).unwrap();
+    let after = walk(&m).unwrap();
+    let credited = if before.registered {
+        [100, 40, 7]
+    } else {
+        [0; 3]
+    };
+    let days = after.history[0] == day.history[0] + credited[0]
+        && after.history[1] == day.history[1] + credited[1]
+        && after.today_steps == day.today_steps + credited[2]
+        && after.total_steps == day.total_steps + credited.iter().sum::<u32>();
+    set(&mut m, now).unwrap();
+    let moved = walk(&m).unwrap();
+    let back = at_rest(&m).is_ok() && moved.clock == now && moved.history == after.history;
+    run_for(&mut m, Duration::seconds(60));
+    let runs = clock(&m).abs_diff(now + 60) <= 1;
+    println!("  late steps: {days}; clock set back: {back}; then runs: {runs}");
+    days && back && runs
 }
 /// From 950 ms into an RTC second, where the walker is busy until after the
 /// tick, a whole-second step keeps landing in the busy window.
