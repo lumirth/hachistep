@@ -373,13 +373,12 @@ impl Cpu {
             State::Busy(Work::Copy { .. }) => "eepmov",
         }
     }
-    /// Replace the registers between instructions: at a boundary, sleeping,
-    /// or after admission began an instruction that has not accessed the bus.
-    pub(crate) fn direct_transition(&mut self) -> Result<(), Error> {
+    /// Leave SLEEP for an exception, after the power-down mode has ended.
+    pub(crate) fn wake(&mut self, vector: u8) -> Result<(), Error> {
         if !self.sleeping() {
-            return Err(Error::Internal("direct transition outside SLEEP"));
+            return Err(Error::Internal("wake outside SLEEP"));
         }
-        self.enter_exception(13, Entry::Sleep);
+        self.enter_exception(vector, Entry::Sleep);
         Ok(())
     }
 
@@ -445,25 +444,22 @@ impl Cpu {
         self.retired = self.retired.wrapping_add(1);
         self.end_work(State::Boundary)
     }
-    /// Sample the offered request at an admission point; otherwise begin the
-    /// next instruction. `interrupt` is consulted only when admission is open.
+    /// Sample the offered request at an instruction boundary; otherwise begin
+    /// the next instruction. `interrupt` is consulted only when admission is
+    /// open. An executed SLEEP always enters its power-down mode, so a request
+    /// arriving during it waits for `wake`.
     #[inline(always)]
     fn admit(&mut self, interrupt: impl FnOnce() -> Option<u8>) {
+        if self.sleeping() {
+            return;
+        }
         if self.interrupt_delay == 0 {
             if let Some(vector) = interrupt() {
                 if vector == 7 || self.registers.ccr & I == 0 {
-                    let entry = if self.sleeping() {
-                        Entry::Sleep
-                    } else {
-                        Entry::Fetch
-                    };
-                    self.enter_exception(vector, entry);
+                    self.enter_exception(vector, Entry::Fetch);
                     return;
                 }
             }
-        }
-        if self.sleeping() {
-            return;
         }
         self.interrupt_delay = self.interrupt_delay.saturating_sub(1);
         self.instruction_pc = self.registers.pc;

@@ -1229,6 +1229,15 @@ impl Board {
         self.resume_after
             .map_or(Ok(None), |r| r.wait().deadline(&self.mcu.clocks))
     }
+    /// Take the interrupt that ended a power-down mode.
+    fn wake_cpu(&mut self, cpu: &mut Cpu) -> Result<(), Error> {
+        let interrupt = self.mcu.interrupt();
+        self.mcu.instruction_boundary();
+        match interrupt {
+            Some(vector) if vector == 7 || cpu.registers.ccr & I == 0 => cpu.wake(vector),
+            _ => Ok(()),
+        }
+    }
     fn enter_sleep(&mut self, cpu: &mut Cpu, out: &mut dyn Output) -> Result<(), Error> {
         self.sync_serial(out)?;
         // A clock transition is itself an effect boundary. Peripherals which
@@ -1249,7 +1258,7 @@ impl Board {
             if let Some(wait) = wait {
                 self.resume_after = Some(Resume::Wake { wait, direct: true });
             } else {
-                cpu.direct_transition()?;
+                cpu.wake(13)?;
             }
         }
         self.refresh_deadline()

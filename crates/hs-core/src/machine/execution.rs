@@ -184,7 +184,9 @@ impl Machine {
                         board.resolve_board(out)?;
                         board.refresh_deadline()?;
                         if direct {
-                            cpu.direct_transition()?;
+                            cpu.wake(13)?;
+                        } else {
+                            board.wake_cpu(cpu)?;
                         }
                     }
                 }
@@ -213,6 +215,7 @@ impl Machine {
                 });
                 return Ok(());
             }
+            board.wake_cpu(cpu)?;
         }
         loop {
             if board.stops.as_ref().is_some_and(|s| s.hit.is_some()) && cpu.boundary() {
@@ -275,10 +278,11 @@ impl Machine {
                     Tap::cpu(),
                     &board.mcu.clocks,
                 )?));
-            } else {
-                board.enter_sleep(cpu, out)?;
+                return Ok(());
             }
-            return Ok(());
+            board.enter_sleep(cpu, out)?;
+            // A request that arrived during SLEEP ends the mode at once.
+            return self.queue_cpu(clock, out);
         }
     }
     /// Run the CPU from its pending access through every access that completes

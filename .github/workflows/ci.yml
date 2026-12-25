@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: lumirth/hachiware
-          ref: 511428eab9365041cc207be45398f94a6cf198fb
+          ref: d29047ebda881e423007a778f121b18501a85be3
           path: out/hachiware
           persist-credentials: false
       - name: Run Hachiware diagnostics
