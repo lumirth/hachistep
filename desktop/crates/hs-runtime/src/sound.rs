@@ -46,6 +46,8 @@ impl Sound {
     }
 
     fn stream(channels: Mixer, error: Arc<Mutex<Option<String>>>) -> Result<(cpal::Stream, u32)> {
+        #[cfg(windows)]
+        keep_com();
         let device = cpal::default_host()
             .default_output_device()
             .context("No output device")?;
@@ -77,6 +79,18 @@ impl Sound {
     pub fn remove(&mut self, id: u64) {
         self.channels.lock().unwrap().remove(&id);
     }
+}
+
+/// cpal keeps one device enumerator for the whole process, but lets COM shut
+/// down with the thread that made it. The next thread to ask for a device would
+/// use freed memory, so COM stays up until the process ends.
+#[cfg(windows)]
+fn keep_com() {
+    static KEPT: std::sync::Once = std::sync::Once::new();
+    KEPT.call_once(|| {
+        // SAFETY: takes no arguments, and the reference is never given back.
+        let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+    });
 }
 
 fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
