@@ -2,7 +2,7 @@
 //! save state with the desktop's metadata in a private `desk` chunk, which
 //! other readers skip. Imported EEPROM images are read, never written.
 use anyhow::{ensure, Context, Result};
-use hs_core::{Images, Machine, StateFile};
+use hs_core::{Duration, Images, Machine, StateFile};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -52,6 +52,26 @@ pub(crate) fn chunk(state: &[u8], tag: &[u8; 4]) -> Vec<u8> {
         .ok()
         .and_then(|file| file.get(tag).map(<[u8]>::to_vec))
         .unwrap_or_default()
+}
+
+/// What the walker keeps without power. While the EEPROM writes a page, its
+/// cells hold neither the old bytes nor the new, so this lets a copy finish.
+pub(crate) fn images(machine: &Machine) -> Result<Images> {
+    if !machine.eeprom_busy() {
+        return Ok(machine.images());
+    }
+    let mut machine = machine.clone();
+    // Shorter than it takes the firmware to start another page.
+    let step = Duration::from_micros(10);
+    // A write takes 5 ms.
+    for _ in 0..1000 {
+        let end = machine.now().checked_add(step).context("Clock overflow")?;
+        machine.run_until(end, &[], &mut ())?;
+        if !machine.eeprom_busy() {
+            return Ok(machine.images());
+        }
+    }
+    anyhow::bail!("The EEPROM is still writing")
 }
 
 /// A walker from firmware and an EEPROM image. hachistep 0.7 and earlier kept
@@ -133,5 +153,42 @@ impl<'a> Borsh<'a> {
             1 => self.vec().map(Some),
             _ => anyhow::bail!("File is corrupt"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guest::Guest;
+    use hs_core::Time;
+
+    #[test]
+    fn a_page_being_written_is_kept_whole() {
+        let mut guest = Guest::new();
+        guest.write_eeprom(0x0100, b"walker");
+        guest.write_eeprom(0x0180, b"second");
+        let mut machine =
+            Machine::new(&Images::new(&guest.finish(0), &[0xFF; 65_536]).unwrap()).unwrap();
+        let (mut torn, mut now) = (0, Time::from_micros(0));
+        while machine.images().eeprom[0x180..0x186] != *b"second" || machine.eeprom_busy() {
+            now = now.checked_add(Duration::from_micros(100)).unwrap();
+            assert!(now < Time::from_micros(1_000_000), "the writes never ended");
+            if now <= machine.now() {
+                continue;
+            }
+            machine.run_until(now, &[], &mut ()).unwrap();
+            let (live, before) = (machine.images().eeprom, machine.now());
+            let kept = images(&machine).unwrap().eeprom;
+            for (at, bytes) in [(0x100, b"walker"), (0x180, b"second")] {
+                let whole = |image: &[u8]| {
+                    let page = &image[at..at + 6];
+                    page == bytes || page == [0xFF; 6]
+                };
+                assert!(whole(&kept[..]));
+                torn += u32::from(!whole(&live[..]));
+            }
+            assert_eq!(machine.now(), before);
+        }
+        assert!(torn > 10, "caught {torn} writes partway");
     }
 }

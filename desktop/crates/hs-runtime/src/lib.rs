@@ -1,6 +1,9 @@
 mod document;
 mod files;
 #[cfg(test)]
+#[path = "../tests/guest/mod.rs"]
+mod guest;
+#[cfg(test)]
 mod input_tests;
 mod melonds;
 mod motion;
@@ -1251,7 +1254,7 @@ impl Worker {
                 session.clear_audio(self.sound.rate)?;
             }
             Command::ExportEeprom(path) => {
-                let bytes = session.machine.images().eeprom.to_vec();
+                let bytes = document::images(&session.machine)?.eeprom.to_vec();
                 self.jobs.send(Job::Write { id, path, bytes })?;
             }
             Command::Metadata(metadata) => {
@@ -1430,7 +1433,7 @@ impl Worker {
             Reply::FirmwareLoaded { id, firmware, path } => {
                 let result = (|| -> Result<()> {
                     let session = self.sessions.get_mut(&id).context("Player closed")?;
-                    let current = session.machine.images();
+                    let current = document::images(&session.machine)?;
                     let mut images = hs_core::Images::new(&firmware, &current.eeprom[..])?;
                     images.eeprom_status = current.eeprom_status;
                     images.sensor_nonvolatile = current.sensor_nonvolatile;
